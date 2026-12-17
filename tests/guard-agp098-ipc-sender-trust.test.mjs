@@ -52,7 +52,10 @@ await test('get-machine-id: إطار غريب ⇒ مرفوض، وإطار الت
   assert.ok(channels.includes('get-machine-id'), 'القناة مش مسجّلة');
   const bad = await call({ senderFrame: { url: 'file://evil.example/app/dist/index.html' }, sender: {} }, 'get-machine-id');
   assert.equal(refused(bad), true, 'get-machine-id ردّ على إطار غريب: ' + JSON.stringify(bad).slice(0, 120));
-  const good = await call({ senderFrame: { url: appFrame }, sender: {} }, 'get-machine-id');
+  // القبول لازم يكون من نافذة البرنامج نفسها: عنوان التطبيق من مُرسِل غريب مرفوض برضه.
+  const spoofed = await call({ senderFrame: { url: appFrame }, sender: {} }, 'get-machine-id');
+  assert.equal(refused(spoofed), true, 'get-machine-id قبل عنوان التطبيق من مُرسِل غريب');
+  const good = await call({ senderFrame: { url: appFrame }, sender: ipc.mainWebContents() }, 'get-machine-id');
   assert.equal(refused(good), false, 'get-machine-id رفض إطار التطبيق نفسه');
   assert.ok(good !== undefined && good !== null, 'القناة ما ردّتش على إطار التطبيق');
 });

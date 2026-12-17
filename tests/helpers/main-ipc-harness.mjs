@@ -25,9 +25,11 @@ export async function loadMainIpc() {
   let messageBoxResult = 0;
   const printToPDFCalls = [];
   const printCalls = [];
+  const windows = [];
 
   class BrowserWindow {
     constructor(opts) {
+      windows.push(this);
       this.opts = opts;
       this.destroyed = false;
       this.webContents = {
@@ -75,6 +77,10 @@ export async function loadMainIpc() {
     },
     protocol: { handle: () => {}, registerSchemesAsPrivileged: () => {} },
     nativeTheme: { on: () => {}, shouldUseDarkColors: false },
+    // `updates/desktop.cjs` بيسجّل على powerMonitor وبيقرا net.isOnline عند الإقلاع —
+    // غيابهم كان بيوقع startDesktopUpdates وبيطبع «Desktop updater disabled».
+    powerMonitor: { on: () => {} },
+    net: { isOnline: () => false },
     Tray: class {}, Notification: class { show() {} }
   };
 
@@ -112,6 +118,16 @@ export async function loadMainIpc() {
       const h = handlers.get(name);
       if (!h) throw new Error('مفيش handler اسمه ' + name + ' — المتاح: ' + [...handlers.keys()].join(', '));
       return h(event, ...args);
+    },
+    /**
+     * webContents بتاع نافذة البرنامج الرئيسية كما أنشأها main.cjs — فحص المُرسِل
+     * (`ipcSenderIsTrusted`) بيرفض أي `sender` غيرها، فالحارس اللي بيقيس قبول
+     * إطار التطبيق لازم يبعت دي نفسها، مش كائن وهمي.
+     */
+    mainWebContents() {
+      const win = windows.find((w) => w.opts && w.opts.width === 1400) || windows[windows.length - 1];
+      if (!win) throw new Error('main.cjs ما أنشأش أي نافذة');
+      return win.webContents;
     },
     /** أسماء القنوات المسجّلة عبر `ipcMain.handle` كما وصلت لإلكترون. */
     channels() { return [...handlers.keys()]; },
