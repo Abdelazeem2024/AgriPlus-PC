@@ -1,0 +1,23 @@
+name: bootstrap
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.BOOTSTRAP_TOKEN }}
+      - name: Unpack source
+        run: |
+          unzip -q agri-plus-pc-1.7.42-source.zip
+          cp -a agri-plus-pc-1.7.42/. .
+          rm -rf agri-plus-pc-1.7.42 agri-plus-pc-1.7.42-source.zip .github/workflows/bootstrap.yml
+      - name: Commit
+        run: |
+          git config user.name "bootstrap"
+          git config user.email "bootstrap@local"
+          git add -A
+          git commit -m "Agri Plus PC 1.7.42 source"
+          git push
