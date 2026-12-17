@@ -1,0 +1,26 @@
+--- a/src/pages/NewInvoice.tsx
++++ b/src/pages/NewInvoice.tsx
+@@ -86,13 +86,16 @@
+       appAlert('أدخل سعر البيع');
+       return;
+     }
+-    const totalAlreadyInDraft = items
+-      .filter(i => i.productId === product.id)
+-      .reduce((s, i) => s + i.quantity, 0);
+-    if (product.currentStock < totalAlreadyInDraft + qty) {
+-      appAlert(`المخزون غير كافٍ. المتاح: ${product.currentStock}، والمضاف مسبقاً: ${totalAlreadyInDraft}`);
+-      return;
+-    }
++    // تدقيق مستقل (١.٧.٣٤): كان هنا رفض بلا سؤال (`المخزون غير كافٍ`) — يعني المحل ما يقدرش
++    // يسجّل بيعة حقيقية لصنف مخزونه في البرنامج أقل من المباع، ولا حتى بعد ما يأكد. ده عكس قرار
++    // المالك (١١ ديسمبر): البيع أكتر من المخزون **مسموح**، والمخزون ينزل للسالب، والتحذير بيسأل
++    // ويسمّي المتاح/المطلوب/الفرق — وده اللي شاشة التعديل بتعمله (`EditInvoice.tsx:139-141`)
++    // وطبقة البيانات بتسمح بيه (tip31-oversell-negative-stock). المصدر واحد: `stockShortageWarning`.
++    const draftShortage = stockShortageWarning(stockShortages(
++      [...items, { productId: product.id, quantity: qty }],
++      data.products
++    ));
++    if (draftShortage && !appConfirm(draftShortage)) return;
+     // فحص التكرار في مسار الفاتورة (طلب المالك، ١١ ديسمبر ١٤:٤٨): قبل الإضافة، لو نفس الصنف
+     // موجود في المسودة ⇒ اعتراض **بيسمّي السطر الموجود**. قبل كده كان بيتدمج بسكوت (نفس السعر)
+     // أو يبقى سطرين بلا سؤال (سعر مختلف).

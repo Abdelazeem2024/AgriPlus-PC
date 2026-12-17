@@ -1,0 +1,58 @@
+--- a/src/pages/EditInvoice.tsx
++++ b/src/pages/EditInvoice.tsx
+@@ -9,6 +9,7 @@
+ import { stockShortages, stockShortageWarning } from '../lib/stockShortage';
+ import SearchSelect from '../components/SearchSelect';
+ import NumberInput, { readFieldMoney, fieldTextHint } from '../components/NumberInput';
++import { customerCreditOnInvoice } from '../lib/invoiceCredit';
+ 
+ export default function EditInvoice() {
+   const { id } = useParams<{ id: string }>();
+@@ -66,6 +67,8 @@
+     .filter(c => c.invoiceId === invoice.id)
+     .reduce((sum, c) => sum + Number(c.amount || 0), 0);
+   const remainingAfterSave = Math.max(0, total - paidOnInvoice - (paidNow > 0 ? paidNow : 0));
++  // قرار المالك (١٣ ديسمبر): الرصيد الدائن يتعرض ويتسمّى — ما يتحذّرش وما يتحجبش.
++  const creditAfterSave = customerCreditOnInvoice(total, paidOnInvoice + (paidNow > 0 ? paidNow : 0));
+ 
+   const getAvailableForProduct = (productId: string) => {
+     const product = data.products.find(p => p.id === productId);
+@@ -327,6 +330,11 @@
+               <span className={`block text-xs font-bold ${remainingAfterSave > 0 ? 'text-danger' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                 المتبقي على العميل بعد الحفظ: {formatCurrency(remainingAfterSave)}
+               </span>
++              {creditAfterSave > 0 && (
++                <span className="block text-xs font-bold text-sky-700 dark:text-sky-300">
++                  رصيد دائن للعميل: {formatCurrency(creditAfterSave)}
++                </span>
++              )}
+             </div>
+             {/* م6-أ: الرقم صح ومش مفهوم. التكلفة المحفوظة على السطر مش بتتغيّر بتعديل الكمية أو
+                 السعر، فالربح بيتحرك بفرق السعر — والسطر ده بيقول كده للموظف بدل ما يسأل كل مرة. */}
+--- a/src/lib/invoiceCredit.ts
++++ b/src/lib/invoiceCredit.ts
+@@ -0,0 +1,24 @@
++/**
++ * رصيد دائن للعميل على فاتورة واحدة — قرار المالك (١٣ ديسمبر): **يتعرض، ما يتحذّرش، ما يتحجبش**.
++ *
++ * الرصيد الدائن حقيقة محاسبية: العميل دفع أكتر من قيمة الفاتورة (مثلاً بعد تخفيض الإجمالي).
++ * الغلط مش في الرقم، الغلط إنه يعدّي **بصامت**. فالرقم بيتسمّى بكلامه في شاشة التعديل وفي كشف
++ * العميل، وبلا سؤال وبلا منع — الحجب هنا هيخلّي تصحيح الغلط أصعب من الغلط نفسه.
++ */
++
++const CENT = 0.005;
++
++/** المبلغ المدفوع زيادة عن قيمة الفاتورة. صفر لو مش مدفوع زيادة (أو مسدَّد بالظبط). */
++export function customerCreditOnInvoice(total: number, paid: number): number {
++  const t = Number(total);
++  const p = Number(paid);
++  if (!Number.isFinite(t) || !Number.isFinite(p)) return 0;
++  const diff = Math.round((p - t) * 100) / 100;
++  return diff > CENT ? diff : 0;
++}
++
++/** سطر الشاشة: فاضي لو مفيش رصيد دائن — مفيش سطر «0.00 دائن» بلا معنى. */
++export function invoiceCreditLine(total: number, paid: number, format: (n: number) => string): string {
++  const credit = customerCreditOnInvoice(total, paid);
++  return credit > 0 ? `رصيد دائن للعميل: ${format(credit)}` : '';
++}

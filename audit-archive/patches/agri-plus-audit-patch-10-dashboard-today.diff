@@ -1,0 +1,43 @@
+--- a/src/pages/Dashboard.tsx
++++ b/src/pages/Dashboard.tsx
+@@ -1,6 +1,7 @@
+ import { Users, UserCheck, Package, TrendingUp, Wallet, RotateCcw, AlertTriangle, FileText, Sparkles, ArrowLeft } from 'lucide-react';
+ import { useApp } from '../store/AppContext';
+-import { formatCurrency, formatDate } from '../lib/utils';
++import { formatCurrency, formatDate, todayLocalDate } from '../lib/utils';
++import { sumAmounts } from '../lib/amounts';
+ import { getNetCollections, getCustomerBalance, collectCustomerUnreadableAmounts, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines } from '../lib/accounting';
+ import { whyCustomerBalance } from '../lib/whyBalance';
+ import { Link } from 'react-router-dom';
+@@ -48,6 +49,16 @@
+   );
+   const totalSales = salesScope.value;
+   const totalReturns = returnsScope.value;
++  // أرقام اليوم المحلي: نفس قارئ المبالغ، مفلترة بتاريخ المستند
++  const todayKey = todayLocalDate();
++  const todaySales = sumMoneyRows(
++    (data.invoices || []).filter((i) => String(i.date || '').slice(0, 10) === todayKey),
++    (i) => i.total, invoiceHasUnreadableAmount, countInvoiceUnreadableFields
++  ).value;
++  const todayCollections = sumAmounts(
++    (data.collections || []).filter((c: { date?: string }) => String(c.date || '').slice(0, 10) === todayKey),
++    (c: { amount?: unknown }) => c.amount
++  );
+   const lowStock = data.products.filter(p => p.currentStock <= p.minStock);
+ 
+   const cards = [
+@@ -140,7 +151,13 @@
+       </div>
+       <div>
+         <h2 className="text-2xl font-bold text-slate-800 dark:text-white">لوحة التحكم</h2>
+-        <p className="text-slate-500 dark:text-slate-400 text-sm mt-1">نظرة عامة على نشاطك اليوم</p>
++        <p className="text-slate-500 dark:text-slate-400 text-sm mt-1">نظرة عامة على كل الفترة المسجّلة — والأرقام تحت البطاقات تخص اليوم</p>
++        {/* تدقيق مستقل (١.٧.٣٦): كان العنوان بيقول «نشاطك اليوم» والبطاقات بتحسب كل الفترة
++            (مقيس: ١٧٠٠ بدل ١٥٧٠ لما فيه فاتورة قديمة). العنوان بقى صادقاً، وأرقام اليوم بقت
++            سطراً مستقلاً محسوباً بتاريخ اليوم المحلي. */}
++        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1" data-dashboard-today="1">
++          اليوم ({todayLocalDate()}): مبيعات {formatCurrency(todaySales)} · تحصيلات {formatCurrency(todayCollections)}
++        </p>
+       </div>
+ 
+       {/* زر/بطاقة الدخول للمساعد الذكي — نقطة الدخول الرئيسية له في البرنامج */}

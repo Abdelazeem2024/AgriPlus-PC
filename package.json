@@ -1,0 +1,149 @@
+{
+  "name": "agri-plus",
+  "private": true,
+  "version": "1.7.42",
+  "description": "Agri Plus - Professional Accounting for Agricultural Pesticide Stores (SQLite)",
+  "author": "Agri Plus",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run clean:tree && npm run verify:guards && npm run build:app",
+    "build:app": "npm run clean:tree && npm run verify:assets && npm run typecheck && node scripts/build-stamp.cjs && vite build && node scripts/build-integrity-manifest.cjs && npm run verify:manifest",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "electron:dev": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && cross-env NODE_ENV=development electron .\"",
+    "electron:build": "node scripts/update-key-gate.cjs --require && npm run verify:assets && npm run build && npm run verify:security-gate && node scripts/build-integrity-manifest.cjs && npm run verify:manifest && electron-builder",
+    "electron:build:win": "node scripts/update-key-gate.cjs --require && npm run verify:assets && npm run build && npm run verify:security-gate && node scripts/build-integrity-manifest.cjs && npm run verify:manifest && electron-builder --win --publish never",
+    "verify:assets": "node scripts/verify-build-assets.cjs",
+    "obfuscate:security": "node scripts/obfuscate-license.cjs",
+    "restore:security-src": "node scripts/restore-license-source.cjs",
+    "electron:build:secure": "node scripts/update-key-gate.cjs --require && npm run verify:assets && npm run build && npm run verify:security-gate && node scripts/build-integrity-manifest.cjs && npm run verify:manifest && electron-builder --win --publish never",
+    "db:generate": "drizzle-kit generate",
+    "db:push": "drizzle-kit push",
+    "postinstall": "electron-builder install-app-deps",
+    "typecheck": "tsc -b --pretty false",
+    "test": "node scripts/run-all-tests.mjs",
+    "verify:security-gate": "node tests/electron-security-gate.test.mjs",
+    "verify:guards": "node scripts/exec-count-gate.mjs",
+    "verify:manifest": "node scripts/assert-integrity-manifest.cjs",
+    "zip:verify": "node scripts/verify-zip-contents.mjs",
+    "zip:build": "sh scripts/build-release-zip.sh",
+    "clean:tree": "node scripts/clean-tree.cjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.7.0",
+    "clsx": "^2.1.1",
+    "date-fns": "^4.1.0",
+    "drizzle-orm": "^0.38.3",
+    "electron-updater": "6.8.11",
+    "file-saver": "^2.0.5",
+    "lucide-react": "^0.469.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-router-dom": "^7.1.1",
+    "tailwind-merge": "^2.6.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/file-saver": "^2.0.7",
+    "@types/node": "^22.10.5",
+    "@types/react": "^19.0.2",
+    "@types/react-dom": "^19.0.2",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "concurrently": "^9.1.2",
+    "cross-env": "^7.0.3",
+    "drizzle-kit": "^0.30.1",
+    "electron": "43.10.0",
+    "electron-builder": "^25.1.8",
+    "js-yaml": "^4.1.0",
+    "jsdom": "^31.2.0",
+    "postcss": "^8.4.49",
+    "puppeteer": "^26.1.0",
+    "tailwindcss": "^4.0.0",
+    "typescript": "~5.7.2",
+    "vite": "^6.0.6",
+    "wait-on": "^8.0.1"
+  },
+  "build": {
+    "appId": "com.agriplus.app",
+    "productName": "Agri Plus",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "public/**/*",
+      "electron/**/*",
+      "dist/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Agri Plus",
+      "uninstallDisplayName": "Agri Plus",
+      "deleteAppDataOnUninstall": false,
+      "include": "scripts/installer.nsh",
+      "installerLanguages": [
+        "ar",
+        "en_US"
+      ],
+      "language": "1033",
+      "artifactName": "AgriPlus-Setup-x64.exe"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "icon": "public/logo.png"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "icon": "public/logo.png"
+    },
+    "asarUnpack": [
+      "**/*.{node,dll}",
+      "**/better-sqlite3/**",
+      "**/node_modules/better-sqlite3/**"
+    ],
+    "extraResources": [
+      {
+        "from": "public/fonts",
+        "to": "fonts",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build/whisper-bin",
+        "to": "whisper-bin",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "npmRebuild": true,
+    "beforePack": "scripts/assert-integrity-manifest.cjs",
+    "publish": null
+  }
+}

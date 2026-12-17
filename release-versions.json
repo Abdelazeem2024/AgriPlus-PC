@@ -1,0 +1,218 @@
+{
+  "ملاحظة": "سجل الزيبات المسلَّمة — الحارس بيقارن رقم package.json بآخر رقم هنا. سطر لكل زيب مسلَّم.",
+  "delivered": [
+    {
+      "version": "1.7.6",
+      "commit": "e20ea598",
+      "zip": "agri-plus-src-e20ea598-clean.zip",
+      "sha256": "295d07ce264f4ec2f438c5e08e18d12080a7a1bbb7e9520b9100235ed7b70501"
+    },
+    {
+      "version": "1.7.6",
+      "commit": "9d7e88f1",
+      "zip": "agri-plus-src-9d7e88f1-clean.zip",
+      "sha256": "9c22b1bb27e7e99d547476a1b9682c87f5fd919d9ea69f90888a8b1a9c5b889d"
+    },
+    {
+      "version": "1.7.6",
+      "commit": "819b97de",
+      "zip": "agri-plus-src-819b97de-clean.zip",
+      "sha256": "64a97c181567b5125f744904f2a8488bb9b42c985cef26828eff53683d920998"
+    },
+    {
+      "version": "1.7.6",
+      "commit": "44e11475",
+      "zip": "agri-plus-src-44e11475-clean.zip",
+      "sha256": "a3fe9cbe78134cda061489a645051d46a7cec766808fd7b046a3b96160934dfa"
+    },
+    {
+      "version": "1.7.7",
+      "commit": "456b0e07",
+      "zip": "agri-plus-src-1.7.7-456b0e07-clean.zip",
+      "sha256": "3c1e3411992bff96120d094a631a71ed819c770020d7e30291ae12cce69b3f4d"
+    },
+    {
+      "version": "1.7.8",
+      "commit": "1dc9bc01",
+      "zip": "agri-plus-src-1.7.8-1dc9bc01-clean.zip",
+      "sha256": "7d7cd8af78bc961915e0e0750660de75d41dea8ae828a6d18c387e910a84b47b"
+    },
+    {
+      "version": "1.7.9",
+      "commit": "082a50b7",
+      "zip": "agri-plus-src-1.7.9-082a50b7-clean.zip",
+      "sha256": "fa412e5782c3a1d69d03344af7e2d1a83784e066c091e7487d6202999f4ad84f"
+    },
+    {
+      "version": "1.7.10",
+      "commit": "5b0d998b",
+      "zip": "agri-plus-src-1.7.10-5b0d998b-clean.zip",
+      "sha256": "da280e104e408c9b0e9a3da6783cb94b50f3eca1c2cc9e10c6aed0fca08d40e4"
+    },
+    {
+      "version": "1.7.11",
+      "commit": "e1603838",
+      "zip": "agri-plus-src-1.7.11-e1603838-clean.zip",
+      "sha256": "9134aacf673f266e5f4005c977deff8ccb51ac5da2a21788914c507c1ae3ea44"
+    },
+    {
+      "version": "1.7.12",
+      "commit": "1bac991e",
+      "zip": "agri-plus-src-1.7.12-1bac991e-clean.zip",
+      "sha256": "2222ddf9eb440dc3112ab580930a2bd8659228619b729c0ca0a63d55b1b64d0e"
+    },
+    {
+      "version": "1.7.13",
+      "commit": "d5a22f1b",
+      "zip": "agri-plus-src-1.7.13-d5a22f1b-clean.zip",
+      "sha256": "8ed13304a5e5cf9427dfed51cdf5a7a52bae48f723f8a09ef71f72b1906e6117"
+    },
+    {
+      "version": "1.7.14",
+      "commit": "ffdb64c0",
+      "zip": "agri-plus-src-1.7.14-ffdb64c0-clean.zip",
+      "sha256": "8ffbd75cf3f86e27138acc07cc84ed2450910c0f9d38840099b89592de412d74"
+    },
+    {
+      "version": "1.7.15",
+      "commit": "f57cc22f",
+      "zip": "agri-plus-src-1.7.15-f57cc22f-clean.zip",
+      "sha256": "e8fb9c3a9d7bb44c9a3018f6a9089f23e6350211a82bbffd5c4daae8e3d58a13",
+      "sent_as": "ap1715.zip"
+    },
+    {
+      "version": "1.7.16",
+      "commit": "7890203b",
+      "zip": "agri-plus-src-1.7.16-7890203b-clean.zip",
+      "sha256": "c599e0de4a019ffd18de972af6ae0a02d78a5f805480aba5c78f9d4c1d624350",
+      "sent_as": "ap1716.zip"
+    },
+    {
+      "version": "1.7.17",
+      "commit": "a99911f7",
+      "zip": "ap1717.zip",
+      "sha256": "089496275deb82c79387b2d5ccd40e4bd348aa7a38131548108c42f1243c2c5a"
+    },
+    {
+      "version": "1.7.18",
+      "commit": "053e072e",
+      "zip": "ap1718.zip",
+      "sha256": "ec742b2f141db4ebfbd60db814b9be545501558b0cc25567298dced83c114b98"
+    },
+    {
+      "version": "1.7.19",
+      "commit": "8a6e98b9",
+      "zip": "ap1719.zip",
+      "sha256": "ce51b6caaeae9fe2d71833221e1f6ced12f63ccd15d875a3c6805e215928841e"
+    },
+    {
+      "version": "1.7.20",
+      "commit": "7a633dd3",
+      "zip": "agri-plus-src-1.7.20-7a633dd3-clean.zip",
+      "sha256": "7e5d9f0d0275d2c8dbeb55e080fea48a3cea79ab43fa5f5075eddecdf88174f3",
+      "also_sent_as": "ap1720.zip"
+    },
+    {
+      "version": "1.7.21",
+      "commit": "629902fa",
+      "zip": "agri-plus-src-1.7.21-629902fa-clean.zip",
+      "sha256": "17bfb917ad3795d5d202b699d9d651f6c42c1e08dfe013f5834655acea6be2ad"
+    },
+    {
+      "version": "1.7.22",
+      "commit": "0f2c4de2",
+      "zip": "agri-plus-src-1.7.22-0f2c4de2-clean.zip",
+      "sha256": "635d15aeada4e2287c3550f0c6ed4956028edbe556aee160456e968577c6f508"
+    },
+    {
+      "version": "1.7.23",
+      "commit": "720a54aa976c",
+      "zip": "agri-plus-1.7.23.zip",
+      "sha256": "a6894e8fea53b6fb12956500992f5ebd42c099dccde85f272a72a4d824151162",
+      "bytes": 4959911,
+      "buildId": "1.7.23-9f4a951f08c0-g720a54aa976c"
+    },
+    {
+      "version": "1.7.24",
+      "commit": "230cd88a7934",
+      "zip": "agri-plus-1.7.24.zip",
+      "sha256": "291509fe5358a0f01173dc9aeed6322cf25e384c74138b8e777304d685fa9a8f",
+      "bytes": 4950113,
+      "buildId": "1.7.24-28d4e67614e4-g230cd88a7934"
+    },
+    {
+      "version": "1.7.25",
+      "commit": "243549dfbb43",
+      "zip": "agri-plus-1.7.25.zip",
+      "sha256": "3db4433bac10fb45dba3dc75825ed9489de5c83d8f4b9356f140c7f4ccdc2858",
+      "bytes": 4966318,
+      "buildId": "1.7.25-a9edb6b6c667-g243549dfbb43"
+    },
+    {
+      "version": "1.7.26",
+      "commit": "84c183966311",
+      "zip": "agri-plus-1.7.26.zip",
+      "sha256": "ae59f1cb2e76569a2d34624d1bc0ce235e2b68359c90d024cf44efafe78ef2de",
+      "bytes": 4968151,
+      "buildId": "1.7.26-9d9ed59923c0-g84c183966311"
+    },
+    {
+      "version": "1.7.27",
+      "commit": "4a6f239acca2",
+      "zip": "agri-plus-1.7.27.zip",
+      "sha256": "6199791ea32ea2ce9f5939985cc9d08ab716b82d573439e7d60e52c822db6a52",
+      "bytes": 4972737,
+      "buildId": "1.7.27-3b3c08d002c3-g4a6f239acca2"
+    },
+    {
+      "version": "1.7.28",
+      "commit": "f55168ce54b0",
+      "zip": "agri-plus-1.7.28.zip",
+      "sha256": "c6eb51c3c80dc52cd930d5c4bf9f1c0154b4d62fabe62f86b54890ae1775f4f2",
+      "bytes": 4980050,
+      "buildId": "1.7.28-20012cf92f6a-gf55168ce54b0"
+    },
+    {
+      "version": "1.7.29",
+      "commit": "e197c446c7c3",
+      "zip": "agri-plus-1.7.29.zip",
+      "sha256": "cca2a63a763ee8aba3cdd4feca272b633a49c4f1a2662a09a0a32a35fdabb7df",
+      "bytes": 4990605,
+      "buildId": "1.7.29-45a34c3859c0-ge197c446c7c3"
+    },
+    {
+      "version": "1.7.30",
+      "commit": "0bcbbcf32151",
+      "zip": "agri-plus-1.7.30.zip",
+      "sha256": "c2e92b1d0c1dac7f9b35f1f532b50c9c387ae32b72717efbefebd83ed4c99051",
+      "bytes": 4993105,
+      "buildId": "1.7.30-cddacac0339b-g0bcbbcf32151"
+    },
+    {
+      "version": "1.7.31",
+      "commit": "f397c707",
+      "zip": "agri-plus-1.7.31.zip",
+      "sha256": "16a7c29eed5e60155fd38c05c05635da5cb6afb63a0df82c6b2462599525a91c",
+      "bytes": 5043354,
+      "buildId": "1.7.31-0da9b2b68b23-gf397c707ed54"
+    },
+    {
+      "version": "1.7.32",
+      "commit": "b1c04bd0",
+      "zip": "agri-plus-src-1.7.32-b1c04bd0.zip",
+      "sha256": "5e88f861586149529efff26561e3ce74eafcefa711866bd448cfed9f4a52ea75",
+      "bytes": 5062209,
+      "buildId": "1.7.32-11a5325781fd-gb1c04bd0bd33",
+      "deliveredAs": "agri-plus-1.7.32.zip"
+    },
+    {
+      "version": "1.7.33",
+      "commit": "680a718e",
+      "zip": "agri-plus-src-1.7.33-680a718e.zip",
+      "sha256": "fcef30f421e6c8dc5ec7106b472f5261f7ac3e0a4290b2bc3d0c38a3c199dbc8",
+      "bytes": 5066218,
+      "buildId": "1.7.33-d35846dbadef-g680a718e3dfc",
+      "note": "الزيب المسلَّم اتبنى عند 680a718e قبل كوميت السجل 3cd90050، فنسخة السجل اللي جوه الزيب متأخرة بكوميت واحد. البصمة هنا هي بصمة الملف المسلَّم."
+    }
+  ]
+}

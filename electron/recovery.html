@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'">
+  <meta charset="UTF-8" />
+  <title>استعادة البيانات — أجري بلس</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #0F172A; color: #E2E8F0;
+      font-family: "Segoe UI", Tahoma, "Noto Naskh Arabic", sans-serif; font-size: 15px; }
+    main { max-width: 640px; margin: 0 auto; padding: 28px 22px 36px; }
+    h1 { font-size: 20px; font-weight: 600; margin: 0 0 10px; }
+    p { line-height: 1.9; margin: 0 0 12px; color: #CBD5E1; }
+    .box { background: #16233A; border: 1px solid #24334D; border-radius: 10px; padding: 16px 18px; margin: 18px 0; }
+    ul { list-style: none; margin: 0; padding: 0; }
+    li { display: flex; align-items: flex-start; gap: 10px; padding: 12px 0; border-bottom: 1px solid #22304A; }
+    li:last-child { border-bottom: 0; }
+    li label { flex: 1; cursor: pointer; }
+    .meta { color: #94A3B8; font-size: 13px; margin-top: 4px; }
+    .bad { color: #FCA5A5; font-size: 13px; margin-top: 4px; }
+    button { background: #2563EB; color: #fff; border: 0; border-radius: 8px;
+      padding: 11px 22px; font-size: 15px; font-family: inherit; cursor: pointer; }
+    button:disabled { background: #334155; color: #94A3B8; cursor: default; }
+    button.secondary { background: #334155; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 10px; }
+    .path { direction: ltr; text-align: left; font-family: Consolas, monospace; font-size: 13px;
+      background: #0B1424; border: 1px solid #22304A; border-radius: 6px; padding: 8px 10px;
+      color: #CBD5E1; word-break: break-all; margin-top: 8px; }
+    .note { font-size: 13px; color: #94A3B8; margin-top: 14px; }
+    .warn { color: #FCD34D; line-height: 1.9; margin: 0 0 14px; }
+    .keep { color: #A7F3D0; font-size: 13px; line-height: 1.9; margin: 10px 0 0; }
+    input[type="password"] { background: #0B1424; color: #E2E8F0; border: 1px solid #22304A;
+      border-radius: 8px; padding: 10px 12px; font-size: 15px; font-family: inherit; min-width: 220px; }
+    label.pwLabel { display: block; color: #CBD5E1; margin: 0 0 8px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>تعذّر فتح قاعدة البيانات</h1>
+    <p>البرنامج لم يستطع قراءة ملف بياناته. لا شيء تغيّر في الملف نفسه حتى الآن: لم يُكتب عليه ولم يُحذف.</p>
+    <p>إن كانت هناك نسخة سليمة، اخترها ثم اضغط زر الاستعادة. الاستعادة تضع النسخة مكان الملف الحالي بعد التأكد من سلامتها.</p>
+
+    <div class="box">
+      <ul id="list"></ul>
+      <p id="empty" hidden></p>
+    </div>
+
+    <div class="row">
+      <button id="pick" type="button" class="secondary">اختر ملف نسخة</button>
+      <span class="note" style="margin:0">نسخة في مجلد آخر أو على فلاشة؟ اخترها من هنا.</span>
+    </div>
+
+    <div class="box" id="pwBox" hidden>
+      <label class="pwLabel" for="pw">هذه النسخة محمية بكلمة مرور</label>
+      <div class="row">
+        <input id="pw" type="password" autocomplete="off" />
+        <button id="pwGo" type="button">افحص النسخة</button>
+      </div>
+    </div>
+
+    <p class="warn" id="lossNote" hidden></p>
+    <div class="box" id="confirmBox" hidden>
+      <p id="confirmFacts"></p>
+      <p class="keep" id="confirmKeep"></p>
+      <p class="warn" id="confirmEmpty" hidden>هذه النسخة لا تحتوي على أي فاتورة. الاستعادة منها ستترك الدفاتر فارغة.</p>
+      <div class="row">
+        <button id="confirmYes" type="button">نعم، استعد هذه النسخة</button>
+        <button id="confirmNo" type="button" class="secondary">تراجع</button>
+      </div>
+    </div>
+    <button id="restore" disabled>استعادة النسخة المختارة</button>
+    <p class="note" id="status"></p>
+    <div id="kept" hidden>
+      <p class="keep" id="keptText"></p>
+      <div class="path" id="keptPath"></div>
+    </div>
+
+    <p class="note" id="support"></p>
+  </main>
+
+  <script>
+    // رقم الدعم هو نفسه الرقم الذي يعرضه البرنامج في شاشته (واتساب 01037235921) — لا رقم مخترع هنا.
+    const SUPPORT_WHATSAPP = '01037235921';
+
+    const listEl = document.getElementById('list');
+    const emptyEl = document.getElementById('empty');
+    const btn = document.getElementById('restore');
+    const statusEl = document.getElementById('status');
+    const lossEl = document.getElementById('lossNote');
+    const pickBtn = document.getElementById('pick');
+    const pwBox = document.getElementById('pwBox');
+    const pwInput = document.getElementById('pw');
+    const pwGo = document.getElementById('pwGo');
+    const keptBox = document.getElementById('kept');
+    const keptText = document.getElementById('keptText');
+    const keptPath = document.getElementById('keptPath');
+    let chosen = null;
+    let candidates = [];
+    let chosenInfo = null;
+    let chosenPassword = '';
+
+    document.getElementById('support').textContent =
+      'إن احتجت مساعدة: تواصل مع الدعم الفني على واتساب ' + SUPPORT_WHATSAPP + ' قبل أن تحذف أو تنقل أي ملف.';
+
+    // لا رموز نظام في نص يقرأه صاحب المحل: ERR_ / EACCES / SQLITE_ تُحذف ويبقى المعنى.
+    function shopWords(text) {
+      const raw = String(text === undefined || text === null ? '' : text);
+      return raw
+        .replace(/\(\s*(ERR|SQLITE|E)[A-Z0-9_]*\s*\)/g, '')
+        .replace(/\b(ERR_[A-Z0-9_]+|SQLITE_[A-Z0-9_]+|[A-Z]{2,}[A-Z0-9]*_(?:[A-Z0-9_]+))\b/g, '')
+        .replace(/\s{2,}/g, ' ')
+        .replace(/[\s:،-]+$/, '')
+        .trim();
+    }
+
+    function fmtDate(iso) {
+      if (!iso) return 'تاريخ غير معروف';
+      try {
+        return new Intl.DateTimeFormat('ar-EG', { year: 'numeric', month: 'short', day: 'numeric' }).format(new Date(iso));
+      } catch { return String(iso).slice(0, 10); }
+    }
+    // AG-P1-ص2: الوقت لا التاريخ وحده — نسختان في يوم واحد (07:15 و18:40) كانتا تُقرآن متطابقتين،
+    // والاستعادة من نسخة الصباح تُسقط عمل المساء.
+    function fmtTime(iso) {
+      if (!iso) return '';
+      try {
+        const d = new Date(iso);
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        return hh + ':' + mm;
+      } catch { return ''; }
+    }
+    function fmtMoment(iso) {
+      if (!iso) return 'وقت غير معروف';
+      const time = fmtTime(iso);
+      return fmtDate(iso) + (time ? ' الساعة ' + time : '');
+    }
+    function fmtSize(bytes) {
+      const mb = Number(bytes || 0) / (1024 * 1024);
+      return mb >= 1 ? mb.toFixed(1) + ' ميجابايت' : Math.max(1, Math.round(Number(bytes || 0) / 1024)) + ' كيلوبايت';
+    }
+
+    function rowMoment(c) {
+      return c.createdAt || c.modifiedAt;
+    }
+
+    // AG-P1-ص2/3: صف النسخة الكاملة يقول ما داخلها. 196 كيلوبايت لا تقول شيئاً، و6 كيلوبايت
+    // بجانبها تُقرأ في الاتجاه الخطأ؛ والصف هو الذي يُختار سلفاً، فلا بد أن يفرّق بينهما بلا فتح.
+    function countInvoicesText(n) {
+      const num = Number(n) || 0;
+      if (num === 0) return 'لا فواتير';
+      if (num === 1) return 'فاتورة واحدة';
+      if (num === 2) return 'فاتورتان';
+      if (num >= 3 && num <= 10) return num + ' فواتير';
+      return num + ' فاتورة';
+    }
+    function archiveFactsText(c) {
+      if (c && c.factsNote) return c.factsNote;
+      if (c && c.invoices !== null && c.invoices !== undefined) return countInvoicesText(c.invoices);
+      return 'جارٍ الفحص...';
+    }
+
+    function renderRow(c) {
+      const li = document.createElement('li');
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'cand';
+      input.disabled = false;
+      input.value = c.path;
+      input.addEventListener('change', () => { selectCandidate(c); });
+
+      const label = document.createElement('label');
+      const title = document.createElement('div');
+      title.textContent = (c.label || 'نسخة') + ' — ' + fmtMoment(rowMoment(c));
+      label.appendChild(title);
+
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      const emptyCopy = c.invoices === 0;
+      const parts = [fmtSize(c.sizeBytes)];
+      if (c.isArchive) {
+        parts.push('نسخة كاملة من البرنامج');
+        parts.push(archiveFactsText(c));
+      }
+      if (!c.isArchive) {
+        if (c.invoices !== null && c.invoices !== undefined && !emptyCopy) parts.push(c.invoices + ' فاتورة');
+        if (c.customers !== null && c.customers !== undefined && !emptyCopy) parts.push(c.customers + ' عميل');
+      }
+      meta.textContent = parts.join(' — ');
+      label.appendChild(meta);
+
+      if (emptyCopy) {
+        // نسخة سليمة لكنها بلا فواتير: تُعرض ولا تُخفى، لكن لا يمرّ أحد عليها دون أن يراها.
+        const zero = document.createElement('div');
+        zero.className = 'bad';
+        zero.textContent = 'لا تحتوي على أي فاتورة';
+        label.appendChild(zero);
+      }
+      if (c.newestInvoiceDate || c.newestInvoiceNumber) {
+        const newest = document.createElement('div');
+        newest.className = 'meta';
+        newest.textContent = 'آخر فاتورة فيها'
+          + (c.newestInvoiceNumber ? ': رقم ' + c.newestInvoiceNumber : '')
+          + (c.newestInvoiceDate ? ' بتاريخ ' + fmtDate(c.newestInvoiceDate) : '');
+        label.appendChild(newest);
+      }
+      if (c.usable === false) {
+        const bad = document.createElement('div');
+        bad.className = 'bad';
+        bad.textContent = 'غير صالحة للاستعادة: ' + shopWords(c.reason || 'فحص السلامة لم ينجح');
+        label.appendChild(bad);
+      }
+      li.appendChild(input);
+      li.appendChild(label);
+      listEl.appendChild(li);
+      c.__li = li;
+      return li;
+    }
+
+    function renderAll() {
+      listEl.innerHTML = '';
+      for (const c of candidates) renderRow(c);
+    }
+
+    // يُملأ صف كل نسخة كاملة بعد رسم القائمة: الصف يظهر «جارٍ الفحص...» ثم يقول عدده وآخر فاتورة.
+    // واحدة في كل مرة: عشر نسخ تُقرأ معاً تُجمّد الشاشة في أسوأ صباح.
+    let factsRunning = false;
+    async function fillArchiveFacts() {
+      if (factsRunning) return;
+      factsRunning = true;
+      try {
+        for (const c of candidates) {
+          if (!c.isArchive || c.factsDone) continue;
+          if (c.invoices !== null && c.invoices !== undefined) { c.factsDone = true; continue; }
+          let info = {};
+          try {
+            const res = await window.electronAPI.dbRecoveryInspectFile(c.path, '');
+            info = (res && res.candidate) || {};
+          } catch { info = {}; }
+          c.factsDone = true;
+          if (info.needsPassword) {
+            c.factsNote = 'محمية بكلمة مرور — تُقرأ بعد إدخالها';
+          } else if (info.invoices === undefined || info.invoices === null) {
+            c.factsNote = 'لم يُقرأ عدد فواتيره';
+          } else {
+            c.invoices = info.invoices;
+            c.customers = info.customers === undefined ? null : info.customers;
+            c.newestInvoiceNumber = info.newestInvoiceNumber || null;
+            c.newestInvoiceDate = info.newestInvoiceDate || null;
+            if (!c.createdAt && info.createdAt) c.createdAt = info.createdAt;
+          }
+          const old = c.__li;
+          if (old && old.parentNode) old.parentNode.replaceChild(renderRow(c), old);
+        }
+      } finally {
+        factsRunning = false;
+      }
+    }
+
+    // حقائق النسخة المختارة: تُعاد في التأكيد، ولا يُفتح زر الاستعادة قبل فحصها.
+    function applyInfo(c, info) {
+      chosenInfo = info;
+      const moment = rowMoment(info) || rowMoment(c);
+      const parts = [
+        'هذه نسخة كُتبت في ' + fmtMoment(moment) + '.',
+        'لن تكون فيها الفواتير والتحصيلات والمرتجعات المسجّلة بعد هذه اللحظة، ولا يمكن استرجاعها.'
+      ];
+      if (info.newestInvoiceDate) parts.push('أحدث فاتورة فيها بتاريخ ' + fmtDate(info.newestInvoiceDate) + '.');
+      lossEl.hidden = false;
+      lossEl.textContent = parts.join(' ');
+      if (info.usable) {
+        btn.disabled = false;
+        statusEl.textContent = '';
+      } else {
+        btn.disabled = true;
+        statusEl.textContent = 'لا يمكن الاستعادة من هذه النسخة: ' + shopWords(info.reason || 'فحص السلامة لم ينجح');
+      }
+    }
+
+    async function selectCandidate(c) {
+      chosen = c.path;
+      chosenPassword = '';
+      pwBox.hidden = true;
+      btn.disabled = true;
+      document.getElementById('confirmBox').hidden = true;
+      if (!c.isArchive) { applyInfo(c, c); return; }
+      statusEl.textContent = 'جارٍ فحص النسخة...';
+      const res = await window.electronAPI.dbRecoveryInspectFile(c.path, '');
+      const info = (res && res.candidate) || { usable: false, reason: (res && res.error) || 'تعذّر فحص الملف' };
+      if (info.needsPassword) {
+        chosenInfo = null;
+        lossEl.hidden = true;
+        statusEl.textContent = 'هذه النسخة محمية بكلمة مرور. أدخل كلمة المرور ثم اضغط «افحص النسخة».';
+        pwBox.hidden = false;
+        pwInput.value = '';
+        pwInput.focus();
+        return;
+      }
+      applyInfo(c, info);
+    }
+
+    pwGo.addEventListener('click', async () => {
+      if (!chosen) return;
+      const password = pwInput.value || '';
+      if (!password) { statusEl.textContent = 'أدخل كلمة المرور أولاً.'; return; }
+      statusEl.textContent = 'جارٍ فحص النسخة...';
+      const res = await window.electronAPI.dbRecoveryInspectFile(chosen, password);
+      const info = (res && res.candidate) || { usable: false, reason: (res && res.error) || 'تعذّر فحص الملف' };
+      if (info.wrongPassword || (!info.usable && info.encrypted)) {
+        chosenInfo = null;
+        btn.disabled = true;
+        statusEl.textContent = info.wrongPassword ? 'كلمة المرور غير صحيحة.' : shopWords(info.reason || 'تعذّر فحص النسخة');
+        return;
+      }
+      chosenPassword = password;
+      pwBox.hidden = true;
+      const c = candidates.find((x) => x.path === chosen) || { path: chosen };
+      applyInfo(c, info);
+    });
+
+    pickBtn.addEventListener('click', async () => {
+      const picked = await window.electronAPI.dbRecoveryPickFile();
+      if (!picked || picked.canceled || !picked.filePath) return;
+      const filePath = picked.filePath;
+      const existing = candidates.find((x) => x.path === filePath);
+      if (existing) {
+        renderAll();
+        const input = listEl.querySelector('input[value="' + CSS.escape(filePath) + '"]');
+        if (input) { input.checked = true; }
+        await selectCandidate(existing);
+        return;
+      }
+      const isArchive = filePath.toLowerCase().endsWith('.agpbackup');
+      const res = await window.electronAPI.dbRecoveryInspectFile(filePath, '');
+      const info = (res && res.candidate) || { usable: false, reason: (res && res.error) || 'تعذّر فحص الملف' };
+      const c = {
+        path: filePath,
+        label: 'النسخة التي اخترتها',
+        isArchive,
+        sizeBytes: info.sizeBytes || 0,
+        modifiedAt: info.modifiedAt || null,
+        createdAt: info.createdAt || null,
+        usable: info.usable,
+        invoices: info.invoices === undefined ? null : info.invoices,
+        customers: info.customers === undefined ? null : info.customers,
+        newestInvoiceDate: info.newestInvoiceDate || null,
+        newestInvoiceNumber: info.newestInvoiceNumber || null,
+        reason: info.reason || ''
+      };
+      candidates.unshift(c);
+      renderAll();
+      fillArchiveFacts();
+      const input = listEl.querySelector('input[value="' + CSS.escape(filePath) + '"]');
+      if (input) { input.checked = true; }
+      await selectCandidate(c);
+    });
+
+    async function load() {
+      const res = await window.electronAPI.dbRecoveryOptions();
+      if (!res || res.success === false) {
+        emptyEl.hidden = false;
+        emptyEl.textContent = 'تعذّر قراءة قائمة النسخ: ' + shopWords((res && res.error) || 'سبب غير معروف');
+        return;
+      }
+      const all = res.candidates || [];
+      candidates = all;
+      if (all.length === 0) {
+        emptyEl.hidden = false;
+        emptyEl.textContent = 'لا توجد نسخة يمكن الاستعادة منها على هذا الجهاز.';
+        const p = document.createElement('div');
+        p.className = 'path';
+        p.textContent = res.liveDbPath || '';
+        emptyEl.appendChild(p);
+        const n = document.createElement('p');
+        n.className = 'note';
+        n.textContent = res.backupFolder
+          ? 'النسخ التلقائية يحفظها البرنامج في المجلد: ' + res.backupFolder + ' — ولم يوجد فيه ملف نسخة. إن كان عندك ملف نسخة في مجلد آخر أو على فلاشة، اضغط «اختر ملف نسخة».'
+          : 'إن كان عندك ملف نسخة احتياطية في مجلد آخر أو على فلاشة، اضغط «اختر ملف نسخة».';
+        emptyEl.appendChild(n);
+        return;
+      }
+      renderAll();
+      fillArchiveFacts();
+      // AG-P1-ص2: أحدث نسخة صالحة محدَّدة سلفاً — الخيار الآمن جاهز حين يكون من يفتح الشاشة في أسوأ صباح.
+      const firstUsable = all.find((c) => c.usable);
+      if (firstUsable) {
+        const input = listEl.querySelector('input[value="' + CSS.escape(firstUsable.path) + '"]');
+        if (input) { input.checked = true; }
+        await selectCandidate(firstUsable);
+      }
+      if (!res.usableCount) {
+        const note = document.createElement('p');
+        note.className = 'note';
+        note.textContent = 'كل النسخ الموجودة غير صالحة. إن كان عندك ملف نسخة احتياطية في مجلد آخر أو على فلاشة، اضغط «اختر ملف نسخة».';
+        listEl.appendChild(note);
+        const p = document.createElement('div');
+        p.className = 'path';
+        p.textContent = res.liveDbPath || '';
+        listEl.appendChild(p);
+      }
+    }
+
+    // AG-P1-ص2: خطوة تأكيد تعيد قول الوقائع التي قرأها المحل، لا سؤال «هل أنت متأكد».
+    const confirmBox = document.getElementById('confirmBox');
+    const confirmFacts = document.getElementById('confirmFacts');
+    const confirmKeep = document.getElementById('confirmKeep');
+    const confirmEmpty = document.getElementById('confirmEmpty');
+    const confirmYes = document.getElementById('confirmYes');
+    const confirmNo = document.getElementById('confirmNo');
+
+    btn.addEventListener('click', () => {
+      const c = candidates.find((x) => x.path === chosen);
+      if (!c || !chosenInfo) return;
+      const moment = rowMoment(chosenInfo) || rowMoment(c);
+      const facts = [
+        'ستُستبدل قاعدة البيانات الحالية بنسخة كُتبت في ' + fmtMoment(moment) + '.',
+        'أي فاتورة أو تحصيل أو مرتجع سُجّل بعد هذه اللحظة لن يكون موجوداً بعد الاستعادة.',
+        chosenInfo.newestInvoiceNumber ? 'آخر فاتورة في هذه النسخة: رقم ' + chosenInfo.newestInvoiceNumber + (chosenInfo.newestInvoiceDate ? ' بتاريخ ' + fmtDate(chosenInfo.newestInvoiceDate) : '') + '.' : '',
+        chosenInfo.invoices === null || chosenInfo.invoices === undefined ? '' : 'عدد فواتيرها: ' + chosenInfo.invoices + '.'
+      ].filter(Boolean);
+      confirmFacts.textContent = facts.join(' ');
+      // الملف التالف الحالي يُحفظ قبل الاستبدال؛ إن لم تُحفظ نسخته لا تتم الاستعادة أصلاً.
+      confirmKeep.textContent = 'الملف الحالي (التالف) تُحفظ منه نسخة في مجلد النسخ على هذا الجهاز قبل الاستبدال، ويمكن الرجوع إليها.';
+      confirmEmpty.hidden = chosenInfo.invoices !== 0;
+      confirmBox.hidden = false;
+      btn.disabled = true;
+    });
+
+    confirmNo.addEventListener('click', () => {
+      confirmBox.hidden = true;
+      btn.disabled = false;
+    });
+
+    confirmYes.addEventListener('click', async () => {
+      if (!chosen) return;
+      const c = candidates.find((x) => x.path === chosen) || {};
+      confirmYes.disabled = true;
+      statusEl.textContent = 'جارٍ الاستعادة...';
+      const res = c.isArchive
+        ? await window.electronAPI.dbRecoverFromArchive(chosen, chosenPassword)
+        : await window.electronAPI.dbRecoverFromFile(chosen);
+      if (res && res.success) {
+        statusEl.textContent = 'تمت الاستعادة. سيفتح البرنامج الآن.';
+        if (res.corruptCopy) {
+          keptBox.hidden = false;
+          keptText.textContent = 'نسخة الملف التالف محفوظة، ويمكن الرجوع إليها من:';
+          keptPath.textContent = res.corruptCopy;
+        }
+        if (res.logWarning) {
+          statusEl.textContent += ' ' + shopWords(res.logWarning);
+        }
+      } else {
+        statusEl.textContent = 'لم تتم الاستعادة: ' + shopWords((res && res.error) || 'سبب غير معروف');
+        confirmYes.disabled = false;
+        confirmBox.hidden = true;
+        btn.disabled = false;
+      }
+    });
+
+    load();
+  </script>
+</body>
+</html>

@@ -1,0 +1,83 @@
+--- a/src/store/AppContext.tsx
++++ b/src/store/AppContext.tsx
+@@ -1396,6 +1396,25 @@
+       ? `نقل الفاتورة ${oldInv.number} من العميل ${oldInv.customerName} إلى العميل ${nextCustomerName}${movedPaid > 0 ? ` — التحصيل المرتبط ${movedPaid}` : ''}`
+       : undefined;
+ 
++    // بند ١٧ (نسخة ٢، بعد مراجعة الدمج): التحصيل بيتحفظ في **نفس حفظة التعديل** — مش نداء كتابة
++    // تاني. لو الحفظة فشلت ما بيتسجلش تحصيل، ولو نجحت الفاتورة والتحصيل بيتكتبوا مع بعض في معاملة
++    // واحدة. النسخة الأولى كانت بتعمل `updateInvoice` وبعدها `addCollection` — نداءين، فحفظة تنجح
++    // والتانية تفشل تسيب فاتورة معدّلة بلا تحصيل (أو تحصيل بلا تعديل).
++    const collectionsBase = customerChanged ? collectionsAfterMove : (cur.collections || []);
++    const paidNowCollection = payingNow > 0 ? {
++      id: generateId(),
++      customerId: (updates.customerId as string) || oldInv.customerId,
++      customerName: nextCustomerName || oldInv.customerName,
++      amount: payingNow,
++      invoiceId: id,
++      date: updates.date || oldInv.date || todayLocalDate(),
++      notes: `سداد مع تعديل الفاتورة ${oldInv.number}`,
++      createdAt: new Date().toISOString()
++    } : null;
++    const collectionsForSave = paidNowCollection
++      ? [...collectionsBase, paidNowCollection]
++      : (customerChanged ? collectionsBase : null);
++
+     // إذا لم تتغير البنود — تحديث بسيط للحقول الأخرى مع إعادة حساب الصافي لو تغيّر الخصم
+     if (!updates.items) {
+       let wanted = oldInv.discount;
+@@ -1420,7 +1439,7 @@
+       const nextTotal = Math.max(0, roundMoney(oldInv.subtotal - nextDiscount));
+       const saved = await persist({
+         ...cur,
+-        ...(customerChanged ? { collections: collectionsAfterMove } : {}),
++        ...(collectionsForSave ? { collections: collectionsForSave } : {}),
+         invoices: cur.invoices.map(i => i.id === id ? {
+           ...i,
+           ...updates,
+@@ -1614,7 +1633,7 @@
+       ...cur,
+       // TX-01: التحصيل المرتبط بالفاتورة بينتقل معاها في مسار تعديل الأصناف كمان، زي مسار
+       // تعديل الحقول. الحوار بيوعد بالنقل، والوعد ده لازم يتحفظ في نفس الحفظة.
+-      ...(customerChanged ? { collections: collectionsAfterMove } : {}),
++      ...(collectionsForSave ? { collections: collectionsForSave } : {}),
+       products,
+       inventoryLayers: layers,
+       stockMovements: [...newMovements, ...(cur.stockMovements || [])],
+--- a/src/pages/EditInvoice.tsx
++++ b/src/pages/EditInvoice.tsx
+@@ -13,7 +13,7 @@
+ 
+ export default function EditInvoice() {
+   const { id } = useParams<{ id: string }>();
+-  const { data, updateInvoice, addCollection } = useApp();
++  const { data, updateInvoice } = useApp();
+   const navigate = useNavigate();
+   const invoice = data.invoices.find(i => i.id === id);
+ 
+@@ -174,25 +174,6 @@
+       items: items.map((_, i) => lineRaws[i] || {}),
+       paidAmount: paidNowRaw ?? (paidNow > 0 ? String(paidNow) : undefined)
+     });
+-      // التحصيل بيتسجّل بعد نجاح التعديل، وفي نفس العميل — سطر تحصيل مرتبط بالفاتورة زي فاتورة البيع.
+-      if (ok && paidNow > 0) {
+-        const collected = await addCollection({
+-          customerId: invoice.customerId,
+-          customerName: customer?.name || invoice.customerName,
+-          amount: paidNow,
+-          invoiceId: invoice.id,
+-          date,
+-          notes: `سداد مع تعديل الفاتورة ${invoice.number}`
+-        });
+-        if (!collected) {
+-          appAlert('التعديل اتحفظ، لكن تسجيل المبلغ المسدد فشل — سجّله من شاشة التحصيل عشان دين العميل يبان صح.');
+-          navigate('/invoices');
+-          return;
+-        }
+-      }
+-    } catch (e) {
+-      appAlert(`تعذّر الحفظ: ${String((e as any)?.message || e)}` + '\nلم يُحفظ شيء.');
+-    }
+     if (ok) navigate('/invoices');
+   };
+ 

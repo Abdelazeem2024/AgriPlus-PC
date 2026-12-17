@@ -1,0 +1,460 @@
+--- a/src/lib/returnCancel.ts
++++ b/src/lib/returnCancel.ts
+@@ -0,0 +1,59 @@
++/**
++ * إلغاء مرتجع بحركة تصحيح — قرار المالك (١٣ ديسمبر، الخيار ٢): المرتجع **ما بيتمسحش أبداً**.
++ * بيفضل ظاهر موسوم «ملغي» مع حركة تصحيح مسمّاة تصلّح رصيد العميل والمخزون.
++ *
++ * ليه مش حذف: المرتجع الغلط اللي البضاعة بتاعته اتباعت تاني كان بيقف قدام الحذف، فيفضل على رصيد
++ * العميل بلا علاج. والإلغاء لازم يبقى متاح دايماً — حتى لو البضاعة اتباعت — لأن سجل بيتقال
++ * فيه «مرتجع اترجع» وهو مش حاصل أسوأ من تصحيح مسمّى.
++ *
++ * الوسم بيتكتب في `notes` لأن ده العمود الوحيد الحر في جدول المرتجعات، وبيعيش عبر الحفظ والتحميل
++ * (`db.cjs` بيقرا `notes` ويرجّعه). مفيش عمود جديد ومفيش هجرة قاعدة — القاعدة ومخططها خارج نطاق
++ * تعديلي، وأي لمس لـ`db.cjs` بيخلّي ملف السلامة يقول «متلاعب به» ويقفل الحفظ كله.
++ */
++
++const MARKER = '[ملغي';
++
++export interface ReturnCancellation {
++  cancelled: true;
++  /** التاريخ كما اتكتب في الوسم (نص حر) */
++  at: string;
++  /** السبب كما كتبه المستخدم */
++  reason: string;
++}
++
++/** نص الملاحظات بعد الإلغاء: الأصل زي ما هو + وسم واحد مسمّى. */
++export function cancellationNotes(originalNotes: string, reason: string, at: string): string {
++  const base = String(originalNotes || '').trim();
++  const tail = `${MARKER} ${at}] ${String(reason || '').trim()}`.trim();
++  return base ? `${base}\n${tail}` : tail;
++}
++
++export function isCancelledReturn(ret: { notes?: unknown } | null | undefined): boolean {
++  return String((ret && (ret as any).notes) || '').includes(MARKER);
++}
++
++/** تفاصيل الإلغاء للعرض — تاريخ وسبب. بترجع null لو المرتجع مش ملغي. */
++export function returnCancellation(ret: { notes?: unknown } | null | undefined): ReturnCancellation | null {
++  const notes = String((ret && (ret as any).notes) || '');
++  const at = notes.indexOf(MARKER);
++  if (at < 0) return null;
++  const close = notes.indexOf(']', at);
++  const head = close > at ? notes.slice(at + MARKER.length, close).trim() : '';
++  const reason = (close > at ? notes.slice(close + 1) : '').trim();
++  return { cancelled: true, at: head, reason };
++}
++
++/** سطر العرض: «ملغي 13/12/2026 — السبب» */
++export function cancellationLabel(ret: { notes?: unknown } | null | undefined): string {
++  const info = returnCancellation(ret);
++  if (!info) return '';
++  return info.reason ? `ملغي ${info.at} — ${info.reason}` : `ملغي ${info.at}`;
++}
++
++/**
++ * المرتجعات السارية فقط — اللي بتتحسب في رصيد العميل وتقييم المخزون وتقارير المرتجعات.
++ * المرتجع الملغي بيفضل في السجل للعرض والتدقيق، وبس.
++ */
++export function liveReturns<T extends { notes?: unknown }>(returns: T[] | null | undefined): T[] {
++  return (returns || []).filter((r) => !isCancelledReturn(r));
++}
+--- a/src/store/AppContext.tsx
++++ b/src/store/AppContext.tsx
+@@ -29,6 +29,7 @@
+ import { allocateDiscountByLine, alreadyReturnedByLine, netReturnTotalForInvoice, assertDiscountSharesSum } from '../lib/discount';
+ import { storedTotalDiffNotice } from '../lib/arabicCount';
+ import { productAuditDetails, zeroPurchaseWarning, purchasePriceBecameZero } from '../lib/productAudit';
++import { cancellationNotes, isCancelledReturn, liveReturns } from '../lib/returnCancel';
+ 
+ /**
+  * AG-P1-3: هل هذا «تعديل» لا يغيّر شيئاً؟ (فتح فاتورة والضغط على حفظ)
+@@ -110,6 +111,8 @@
+   // Returns
+   addReturn: (r: Omit<Return, 'id' | 'createdAt' | 'totalCost'>, raws?: ReturnInputRaws) => Promise<boolean>;
+   deleteReturn: (id: string) => void;
++  /** إلغاء مرتجع بحركة تصحيح — المرتجع بيفضل موسوم «ملغي» (قرار المالك ١٣ ديسمبر). */
++  cancelReturn: (id: string, reason: string) => Promise<boolean>;
+   // Stock Receipts
+   addStockReceipt: (s: Omit<StockReceipt, 'id' | 'createdAt' | 'totalValue'> & { paidAmount?: number }) => Promise<boolean>;
+   deleteStockReceipt: (id: string, options?: { silent?: boolean }) => Promise<boolean>;
+@@ -1920,7 +1923,7 @@
+     // إرجاع كل السطور يرد إجمالي الفاتورة بالضبط: 30 سطراً بمئة وخصم 5.00 ترجع 2,995.00 لا 2,994.90.
+     let netTotal = grossTotal;
+     if (invoice && invoice.discount > 0 && (invoice.items || []).length > 0) {
+-      const priorReturns = (cur.returns || []).filter(ret => ret.invoiceId === invoice.id);
++      const priorReturns = liveReturns(cur.returns).filter(ret => ret.invoiceId === invoice.id);
+       const priorByLine = alreadyReturnedByLine(invoice.items, priorReturns);
+       const { netPi } = netReturnTotalForInvoice(invoice.items, invoice.discount, pricedItems, priorByLine);
+       netTotal = Math.max(0, Math.min(grossTotal, Math.round(netPi) / 100));
+@@ -1994,34 +1997,58 @@
+ 
+ 
+ 
+-  const deleteReturn = async (id: string) => {
++  /**
++   * إلغاء مرتجع بحركة تصحيح (قرار المالك ١٣ ديسمبر، الخيار ٢).
++   *
++   * المرتجع **ما بيتمسحش**: بيفضل في السجل بنفس بياناته وبنوده وتكلفته، وبيتوسم «ملغي» في ملاحظاته
++   * (الوسم بيعيش عبر الحفظ لأنه عمود `notes` الوحيد الحر — مفيش عمود جديد ومفيش هجرة قاعدة).
++   * والتصحيح حركة مسمّاة تصلّح الأثر المادي بنفس التكلفة اللي اتقيّم بيها المرتجع ساعتها:
++   *  ١) المخزون بينزل بكمية المرتجع (حركة «out» باسم «إلغاء مرتجع»).
++   *  ٢) طبقة المرتجع نفسها (`ret-<id>`) بتتسحب الأول بنفس تكلفتها؛ اللي فضل بعد البيع بيتسحب FIFO.
++   *  ٣) رصيد العميل: المرتجع الملغي بيخرج من كل قارئ (`liveReturns`) فمش بيقلّل مديونيته.
++   *  ٤) سطر تدقيق فيه السبب — مين لغى وإمتى وليه.
++   * الإلغاء متاح دايماً، حتى لو البضاعة اتباعت تاني: المخزون ممكن ينزل سالب (مسموح بقرار المالك)
++   * والتحذير بيتسمّى قبل الحفظ. الحجب هنا كان بيخلّي الغلط القديم بلا علاج.
++   */
++  const cancelReturn = async (id: string, reason: string): Promise<boolean> => {
+     const cur = dataRef.current;
+-    const ret = cur.returns.find(r => r.id === id);
+-    if (!ret) return;
++    const ret = (cur.returns || []).find(r => r.id === id);
++    if (!ret) {
++      appAlert('المرتجع غير موجود — أعد تحميل الشاشة.');
++      return false;
++    }
++    if (isCancelledReturn(ret)) {
++      appAlert('المرتجع ده ملغي بالفعل — مفيش تصحيح تاني على نفس المرتجع.');
++      return false;
++    }
+ 
+-    // تجميع الكميات المطلوب خصمها عند إلغاء المرتجع
+     const qtyByProduct: Record<string, number> = {};
+-    for (const item of ret.items) {
++    for (const item of ret.items || []) {
+       qtyByProduct[item.productId] = (qtyByProduct[item.productId] || 0) + item.quantity;
+     }
+-    for (const [productId, needed] of Object.entries(qtyByProduct)) {
+-      const product = cur.products.find(p => p.id === productId);
+-      const available = product?.currentStock ?? 0;
+-      if (available < needed) {
+-        appAlert(`لا يمكن حذف المرتجع: المخزون الحالي للصنف "${product?.name || productId}" هو ${available} أقل من كمية المرتجع ${needed}.`);
+-        return;
+-      }
++    const shortages = Object.entries(qtyByProduct)
++      .map(([productId, needed]) => {
++        const product = cur.products.find(p => p.id === productId);
++        const available = product?.currentStock ?? 0;
++        return available < needed ? `${product?.name || productId}: المتاح ${available} والمطلوب ${needed}` : '';
++      })
++      .filter(Boolean);
++    if (shortages.length > 0) {
++      // مش حجب — تحذير مسمّى. الإلغاء بيمشي والمخزون بينزل سالب، والسبب بيتقال قبل الحفظ.
++      const goOn = appConfirm(
++        `⚠️ البضاعة دي اتباعت تاني بعد المرتجع، فالمخزون هينزل سالب بعد الإلغاء:\n${shortages.join('\n')}\n\n`
++        + 'المرتجع هيتوسم «ملغي» ويفضل في السجل، والتصحيح هيتسجل باسمه. هل تكمّل؟'
++      );
++      if (!goOn) return false;
+     }
+-    if (!appConfirm('حذف المرتجع سيخصم الكميات من المخزون مرة أخرى. هل أنت متأكد؟')) return;
+ 
+     let products = [...cur.products];
+     let layers: InventoryLayer[] = [...(cur.inventoryLayers || [])];
+     const today = todayLocalDate();
+     const cancelMovements: AppData['stockMovements'] = [];
+ 
+-    for (const item of ret.items) {
++    for (const item of ret.items || []) {
+       const product = products.find(p => p.id === item.productId);
+-      // اسحب أولاً من الطبقة التي أُنشئت لهذا المرتجع ثم من بقية الطبقات بنظام FIFO
+       let rem = item.quantity;
+       const cloned = layers.map(l => ({ ...l }));
+       for (const layer of cloned) {
+@@ -2054,14 +2081,33 @@
+       });
+     }
+ 
+-    await persist({
++    const cleanReason = String(reason || '').trim();
++    const saved = await persist({
+       ...cur,
+-      returns: cur.returns.filter(r => r.id !== id),
++      returns: (cur.returns || []).map(r => r.id === id
++        ? { ...r, notes: cancellationNotes(r.notes, cleanReason || 'بلا سبب مكتوب', today) }
++        : r),
+       products,
+       inventoryLayers: layers,
+       stockMovements: [...cancelMovements, ...(cur.stockMovements || [])]
+-    }, { action: 'delete', entity: 'return', entityId: id, details: `العميل: ${ret.customerName} | معرّف العميل: ${ret.customerId} | القيمة: ${ret.total}` });
++    }, {
++      action: 'cancel_return',
++      entity: 'return',
++      entityId: id,
++      details: `إلغاء مرتجع | العميل: ${ret.customerName} | القيمة: ${ret.total} | السبب: ${cleanReason || 'بلا سبب مكتوب'}`
++    });
+ 
++    return saved.ok;
++  };
++
++  /**
++   * الحذف ممنوع (قرار المالك ١٣ ديسمبر): «مافيش مسار يمسح السجل — لا من الشاشة ولا من الستور
++   * ولا من أي واجهة داخلية». الزر بيسمّي البديل بدل ما يختفي بلا كلام.
++   */
++  const deleteReturn = async (id: string) => {
++    const ret = (dataRef.current.returns || []).find(r => r.id === id);
++    if (!ret) return;
++    appAlert('المرتجع ما بيتمسحش. استخدم «إلغاء المرتجع» — بيفضل في السجل موسوم «ملغي» ورصيد العميل والمخزون بيتصلّحوا بحركة تصحيح مسمّاة.');
+   };
+ 
+   // استلام بضاعة + طبقات FIFO + مبلغ مسدد اختياري
+@@ -3334,7 +3380,7 @@
+       addProduct: serialized(addProduct), updateProduct: serialized(updateProduct), deleteProduct: serialized(deleteProduct),
+       addInvoice: serialized(addInvoice), updateInvoice: serialized(updateInvoice), markInvoicePrinted: serialized(markInvoicePrinted), deleteInvoice: serialized(deleteInvoice),
+       addCollection: serialized(addCollection), deleteCollection: serialized(deleteCollection),
+-      addReturn: serialized(addReturn), deleteReturn: serialized(deleteReturn),
++      addReturn: serialized(addReturn), deleteReturn: serialized(deleteReturn), cancelReturn: serialized(cancelReturn),
+       addStockReceipt: serialized(addStockReceipt), deleteStockReceipt: serialized(deleteStockReceipt), updateStockReceipt: serialized(updateStockReceipt), addPayment: serialized(addPayment), deletePayment: serialized(deletePayment), updatePayment: serialized(updatePayment),
+       addRepresentativeReturn: serialized(addRepresentativeReturn), deleteRepresentativeReturn: serialized(deleteRepresentativeReturn),
+       saveOpeningDraft: serialized(saveOpeningDraft), deleteOpeningDraft: serialized(deleteOpeningDraft), approveOpeningInventory: serialized(approveOpeningInventory), addOpeningAdjustment: serialized(addOpeningAdjustment), addQuickProducts: serialized(addQuickProducts),
+--- a/src/lib/accounting.ts
++++ b/src/lib/accounting.ts
+@@ -12,6 +12,7 @@
+ import { generateId, roundMoney } from './utils';
+ import { readOpeningLineCost } from './lineCost';
+ import { toAmount, sumAmounts, isAmountUnreadable, isAmountMissing } from './amounts';
++import { liveReturns } from './returnCancel';
+ 
+ export interface AccountingDataSlice {
+   customers: Customer[];
+@@ -40,7 +41,7 @@
+     (data.collections || []).filter(c => c.customerId === customer.id && !collectionHasUnreadableAmount(c)),
+     c => c.amount
+   );
+-  const customerReturns = (data.returns || []).filter(r => r.customerId === customer.id && !returnHasUnreadableAmount(r));
++  const customerReturns = liveReturns(data.returns).filter(r => r.customerId === customer.id && !returnHasUnreadableAmount(r));
+   const returnsTotal = sumAmounts(customerReturns, r => r.total);
+   const refundsTotal = sumAmounts(customerReturns, r => r.refundAmount);
+   return roundMoney(opening + invoicesTotal - collectionsTotal - returnsTotal + refundsTotal);
+@@ -55,7 +56,7 @@
+   // كانت `data.returns.filter` بترمي على أي `data` بلا `returns`، فالفاتورة ما تتطبعش خالص.
+   const invoices = (data.invoices || []).filter(i => i.customerId === customer.id && invoiceHasUnreadableAmount(i));
+   const collections = (data.collections || []).filter(c => c.customerId === customer.id && collectionHasUnreadableAmount(c));
+-  const returns = (data.returns || []).filter(r => r.customerId === customer.id && returnHasUnreadableAmount(r));
++  const returns = liveReturns(data.returns).filter(r => r.customerId === customer.id && returnHasUnreadableAmount(r));
+   // قرار ١١ ديسمبر (HWCSE): الغياب (NULL في القاعدة) مش صفر. كان `db.cjs` بيحوّل `NULL` لصفر عند
+   // حدّ القراءة، فرصيد عميل مدين كان يختفي من الشاشة والكشف بلا أي إشارة. دلوقتي الغياب بيوصل
+   // `null`، والمكان ده بيسمّيه «رصيد افتتاحي غير معروف» زي النص غير المقروء بالظبط.
+@@ -557,7 +558,7 @@
+       addName((item as any).productName || (product ? product.name : ''));
+     }
+   }
+-  for (const ret of returns) {
++  for (const ret of liveReturns(returns)) {
+     if (returnHasUnreadableAmount(ret)) {
+       unreadableCount += 1;
+       addUnreadable((ret as any).number || (ret as any).id);
+@@ -655,7 +656,7 @@
+     if (invoiceHasUnreadableAmount(inv) || (inv as any).dataDamaged === true) continue;
+     for (const item of inv.items || []) add(item);
+   }
+-  for (const ret of returns || []) {
++  for (const ret of liveReturns(returns)) {
+     if (returnHasUnreadableAmount(ret) || (ret as any).dataDamaged === true) continue;
+     for (const item of ret.items || []) add(item);
+   }
+@@ -819,7 +820,7 @@
+   // ١٢ ديسمبر (المراجع): السبب لازم يفرّق — ائتمان من مرتجع أكبر مش «تحصيلات أكبر».
+   const invoicesTotal = roundMoney(invoices.reduce((sum: number, i: any) => sum + toAmount(i.total), 0));
+   const collectionsTotal = roundMoney(collections.reduce((sum: number, c: any) => sum + toAmount(c.amount), 0));
+-  const returnsTotal = roundMoney((input.returns || []).reduce((sum: number, r: any) => sum + toAmount(r.total), 0));
++  const returnsTotal = roundMoney(liveReturns(input.returns).reduce((sum: number, r: any) => sum + toAmount(r.total), 0));
+   if (returnsTotal > 0 && collectionsTotal <= invoicesTotal + 0.005) {
+     return { text: `سبب الرصيد الدائن: المرتجعات أكبر من المستحق بـ ${money(Math.abs(balance))} — راجع مرتجعات العميل.`, orphanCount: 0, orphanValue: 0 };
+   }
+@@ -1192,7 +1193,7 @@
+     }
+   }
+ 
+-  for (const ret of returns || []) {
++  for (const ret of liveReturns(returns)) {
+     const key = String((ret as any).customerId || (ret as any).customerName || '');
+     const row = ensure(key, ret as any);
+     if (returnHasUnreadableAmount(ret)) {
+@@ -1625,7 +1626,7 @@
+   // مالوش سبب مسمّى. بيتضاف كأصل زي مستند أول المدة بالظبط — مرة واحدة بس، ومش بيتعدّ مرتين
+   // لو الطبقة `ret-<id>` موجودة (البرنامج بيكتبها في مسار المرتجع العادي).
+   const returnLayerKeys = new Set(layers.map((l) => `${String((l as any).receiptId || '')}|${String((l as any).productId || '')}`));
+-  for (const ret of params.returns || []) {
++  for (const ret of liveReturns(params.returns)) {
+     if (!ret || (ret as any).dataDamaged === true) continue;
+     const retId = String((ret as any).id || '');
+     for (const it of ((ret as any).items || [])) {
+--- a/src/lib/whyBalance.ts
++++ b/src/lib/whyBalance.ts
+@@ -1,4 +1,5 @@
+ import { toAmount, roundMoneyValue as roundMoney } from './amounts';
++import { liveReturns } from './returnCancel';
+ import type { Customer } from '../types';
+ 
+ /**
+@@ -24,7 +25,7 @@
+   const invoicesTotal = roundMoney(invoices.reduce((s: number, i: any) => s + toAmount(i.total), 0));
+   const collections = (data.collections || []).filter((c: any) => c.customerId === customer.id);
+   const collectionsTotal = roundMoney(collections.reduce((s: number, c: any) => s + toAmount(c.amount), 0));
+-  const returns = (data.returns || []).filter((r: any) => r.customerId === customer.id);
++  const returns = liveReturns(data.returns).filter((r: any) => r.customerId === customer.id);
+   const returnsTotal = roundMoney(returns.reduce((s: number, r: any) => s + toAmount(r.total), 0));
+   const refundsTotal = roundMoney(returns.reduce((s: number, r: any) => s + toAmount(r.refundAmount), 0));
+ 
+--- a/src/lib/invoicePrint.ts
++++ b/src/lib/invoicePrint.ts
+@@ -1,4 +1,5 @@
+ import type { Invoice, InvoicePaperSize } from '../types';
++import { liveReturns } from './returnCancel';
+ // بند 14: `AppData` مصدره `src/db/storage` زي باقي الملفات (types ما بيصدّرهوش).
+ import type { AppData } from '../db/storage';
+ import { formatCurrency, formatMoney, formatDate } from './utils';
+@@ -452,7 +453,7 @@
+     const unreadable = (v: unknown) => !readMoney(v).ok;
+     const myInvoices = (data.invoices || []).filter((i: any) => String(i.customerId) === String(inv.customerId));
+     const myCollections = (data.collections || []).filter((c: any) => String(c.customerId) === String(inv.customerId));
+-    const myReturns = (data.returns || []).filter((r: any) => String(r.customerId) === String(inv.customerId));
++    const myReturns = liveReturns(data.returns).filter((r: any) => String(r.customerId) === String(inv.customerId));
+     const total = readable((customerRow as any).openingBalance) + myInvoices.filter((i: any) => !unreadable(i.total)).reduce((s: number, i: any) => s + readable(i.total), 0);
+     const paid = myCollections.filter((c: any) => !unreadable(c.amount)).reduce((s: number, c: any) => s + readable(c.amount), 0);
+     const returnsTotal = myReturns.filter((r: any) => !unreadable(r.total)).reduce((s: number, r: any) => s + readable(r.total), 0);
+--- a/src/pages/CustomerReturns.tsx
++++ b/src/pages/CustomerReturns.tsx
+@@ -8,7 +8,8 @@
+ import { getCustomerBalance, collectCustomerUnreadableAmounts } from '../lib/accounting';
+ import { moneyCellText } from '../lib/amounts';
+ import type { InvoiceItem } from '../types';
+-import { appAlert } from '../lib/dialogs';
++import { appAlert, appConfirm } from '../lib/dialogs';
++import { isCancelledReturn, cancellationLabel, liveReturns } from '../lib/returnCancel';
+ import SearchSelect from '../components/SearchSelect';
+ import NumberInput, { readFieldMoney, fieldTextHint } from '../components/NumberInput';
+ 
+@@ -20,7 +21,7 @@
+  */
+ export default function CustomerReturns() {
+   const submitWrite = useWriteForm();
+-  const { data, addReturn, deleteReturn } = useApp();
++  const { data, addReturn, deleteReturn, cancelReturn } = useApp();
+   const [search, setSearch] = useState('');
+   const [showForm, setShowForm] = useState(false);
+   useUnsavedWork(showForm);
+@@ -114,7 +115,7 @@
+         selectedInvoice.items,
+         selectedInvoice.discount,
+         items,
+-        alreadyReturnedByLine(selectedInvoice.items, data.returns.filter(r => r.invoiceId === selectedInvoice.id))
++        alreadyReturnedByLine(selectedInvoice.items, liveReturns(data.returns).filter(r => r.invoiceId === selectedInvoice.id))
+       )
+     : { netPi: Math.round(grossTotal * 100), grossPi: Math.round(grossTotal * 100), discountPi: 0 };
+   const discountShare = invoiceDiscountAlloc.discountPi / 100;
+@@ -161,7 +162,7 @@
+     if (invoiceId) {
+       const invoice = data.invoices.find(i => i.id === invoiceId);
+       if (invoice) {
+-        const previousReturns = data.returns.filter(r => r.invoiceId === invoiceId);
++        const previousReturns = liveReturns(data.returns).filter(r => r.invoiceId === invoiceId);
+         const returningQtyByProduct: Record<string, number> = {};
+         for (const item of items) {
+           returningQtyByProduct[item.productId] = (returningQtyByProduct[item.productId] || 0) + item.quantity;
+@@ -245,6 +246,11 @@
+                   {r.customerName}
+                   {/* tip25 (حكم المالك): مرتجع بنوده ما اتقرأتش مستند تكلفته غير معروفة — يُسمّى هنا
+                       بنفس صيغة الفاتورة التالفة، وإلا شاف المحل 450 ومفيش حاجة تقول له ليه. */}
++                  {isCancelledReturn(r) && (
++                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200 font-bold" data-cancelled-return="1">
++                      ملغي
++                    </span>
++                  )}
+                   {(r as any).dataDamaged === true && (
+                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 font-bold" data-damaged-return="1">
+                       بنودها لا تُقرأ — تكلفتها غير معروفة
+@@ -256,12 +262,34 @@
+                   {r.items.map(i => `${i.productName} (${i.quantity})`).join('، ')}
+                 </td>
+                 <td className="p-4 font-bold text-blue-600">{moneyCellText(r.total)}</td>
+-                <td className="p-4 text-slate-500">{r.notes || '—'}</td>
++                <td className="p-4 text-slate-500">
++                  {isCancelledReturn(r) && (
++                    <span className="block text-xs font-bold text-slate-600 dark:text-slate-300">{cancellationLabel(r)}</span>
++                  )}
++                  {r.notes || '—'}
++                </td>
+                 <td className="p-4">
+-                  <button onClick={() => submitWrite('deleteReturn:' + r.id, async write => write(() => deleteReturn(r.id)))}
+-                    className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/30">
+-                    <Trash2 className="w-4 h-4 text-danger" />
+-                  </button>
++                  {/* قرار المالك (١٣ ديسمبر): المرتجع ما بيتمسحش — بيتلغى بحركة تصحيح ويفضل موسوم «ملغي». */}
++                  {isCancelledReturn(r) ? (
++                    <span className="text-xs text-slate-400">ملغي — مفيش إجراء</span>
++                  ) : (
++                    <button
++                      onClick={() => {
++                        const reason = window.prompt('سبب إلغاء المرتجع (بيتكتب في سجل التدقيق وفي ملاحظات المرتجع):', '');
++                        if (reason === null) return;
++                        const clean = String(reason || '').trim();
++                        if (!clean) {
++                          appAlert('اكتب سبب الإلغاء — السجل لازم يقول ليه المرتجع اتلغى.');
++                          return;
++                        }
++                        if (!appConfirm(`إلغاء المرتجع هيرجّع كمية ${r.items.map(i => `${i.productName} (${i.quantity})`).join('، ')} من المخزون، ويصلّح رصيد العميل. المرتجع بيفضل في السجل موسوم «ملغي». هل تكمّل؟`)) return;
++                        submitWrite('cancelReturn:' + r.id, async write => write(() => cancelReturn(r.id, clean)));
++                      }}
++                      className="px-2 py-1 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-700 hover:bg-red-50 dark:hover:bg-red-900/30 text-danger"
++                      title="إلغاء المرتجع بحركة تصحيح — السجل بيفضل">
++                      إلغاء المرتجع
++                    </button>
++                  )}
+                 </td>
+               </tr>
+             ))}
+--- a/src/pages/CustomerStatement.tsx
++++ b/src/pages/CustomerStatement.tsx
+@@ -1,4 +1,5 @@
+ import { useMemo, useState } from 'react';
++import { liveReturns } from '../lib/returnCancel';
+ import { useParams, Link } from 'react-router-dom';
+ import { ArrowRight, Printer, FileDown } from 'lucide-react';
+ import { useApp } from '../store/AppContext';
+@@ -87,7 +88,7 @@
+       });
+     }
+ 
+-    for (const ret of data.returns.filter(r => r.customerId === customer.id)) {
++    for (const ret of liveReturns(data.returns).filter(r => r.customerId === customer.id)) {
+       const itemsDetail = ret.items.map(it => `${it.productName} (${it.quantity})`).join(' — ');
+       const unreadableReturn = returnHasUnreadableAmount(ret);
+       // tip25 (حكم المالك): مرتجع بنوده ما اتقرأتش مستند تكلفته غير معروفة — الكشف بيسمّيه،
+@@ -133,7 +134,7 @@
+     balance: (statement as any)?.balance ?? 0,
+     collections: (data.collections || []).filter((c: any) => c.customerId === id),
+     invoices: (data.invoices || []).filter((i: any) => i.customerId === id),
+-    returns: (data.returns || []).filter((r: any) => r.customerId === id)
++    returns: liveReturns(data.returns).filter((r: any) => r.customerId === id)
+   }), [data, id, statement]);
+ 
+ 
+@@ -152,7 +153,7 @@
+     const collectionScope = sumMoneyRows(
+       data.collections.filter(c => c.customerId === customer.id), c => c.amount, collectionHasUnreadableAmount, countCollectionUnreadableFields
+     );
+-    const customerReturns = data.returns.filter(r => r.customerId === customer.id);
++    const customerReturns = liveReturns(data.returns).filter(r => r.customerId === customer.id);
+     const returnScope = sumMoneyRows(customerReturns, r => r.total, returnHasUnreadableAmount, countReturnUnreadableFields);
+     const refundScope = sumMoneyRows(customerReturns, r => r.refundAmount, returnHasUnreadableAmount, countReturnUnreadableFields);
+     return {
+--- a/src/pages/Dashboard.tsx
++++ b/src/pages/Dashboard.tsx
+@@ -1,4 +1,5 @@
+ import { Users, UserCheck, Package, TrendingUp, Wallet, RotateCcw, AlertTriangle, FileText, Sparkles, ArrowLeft } from 'lucide-react';
++import { liveReturns } from '../lib/returnCancel';
+ import { useApp } from '../store/AppContext';
+ import { formatCurrency, formatDate, todayLocalDate } from '../lib/utils';
+ import { sumAmounts } from '../lib/amounts';
+@@ -42,7 +43,7 @@
+     (inv) => collectUnreadableAmounts([inv], [], {})
+   );
+   const totalCollections = getNetCollections(data.collections, data.returns);
+-  const returnsScope = sumMoneyRows(data.returns, r => r.total, returnHasUnreadableAmount, countReturnUnreadableFields);
++  const returnsScope = sumMoneyRows(liveReturns(data.returns), r => r.total, returnHasUnreadableAmount, countReturnUnreadableFields);
+   const returnsExcludedNames = namedExclusionLines(
+     returnsScope.excluded, (ret) => `مرتجع ${ret.id}`,
+     (ret) => collectUnreadableAmounts([], [ret], {})

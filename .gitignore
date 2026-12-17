@@ -1,0 +1,30 @@
+node_modules/
+dist/
+release/
+license-generator/keys/
+license-generator/issued/
+*.pem
+*.key
+electron/.security-src/
+.env
+.env.*
+*.log
+
+# ملفات أدوات مؤقتة (حزم esbuild أثناء الفحص البصري)
+/NotoNaskhArabic-*.ttf
+*.bundle.mjs
+.scene*
+
+# بيان سلامة الملفات: يتولّد جوه البناء وميتتبّعش.
+# بيان متتبَّع بيقدم مع أول تعديل على أي ملف، والبيان القديم = تصريح سلامة كاذب.
+electron/integrity-manifest.json
+
+# أثر تنقيح esbuild من جلسة tip30-7 — مش كود منتج، ومايتشحنش
+.tip30dlg-*.mjs
+
+# مخلفات حراس بيكتبوها في جذر الشجرة أثناء التشغيل (مش كود منتج، وما تتشحنش)
+.print-truth-*.mjs
+.ssr-shell-*/
+.paper-*/
+.jsdom-app-*/
+.tmp-*

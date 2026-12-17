@@ -1,0 +1,196 @@
+--- a/src/store/AppContext.tsx
++++ b/src/store/AppContext.tsx
+@@ -1058,7 +1058,40 @@
+   };
+ 
+   // Invoices - FIFO cost layers + منع المخزون السالب + ترقيم تسلسلي غير متكرر
+-  const addInvoice = async (inv: Omit<Invoice, 'id' | 'number' | 'createdAt' | 'updatedAt'>, paidAmount?: number, raws?: InvoiceInputRaws): Promise<boolean> => {
++  /**
++   * حارس الضغط المكرر (قرار المالك ١٣ ديسمبر).
++   *
++   * العيب المقيس على 1.7.35: دبل كليك سريع على «حفظ» في فاتورة بيع، أو Enter مرتين، أو جهاز
++   * بطيء والحفظ بياخد جزء من الثانية ⇒ **فاتورتان على القرص** برقمين مختلفين، والمخزون نزل
++   * مرتين (٥٠ ← ٤٦ لبيع ٢)، ورصيد العميل اتضاعف. مقيس بـPromise.all على نفس الحمولة مع تأخير
++   * ١٢٠ مللي في الحفظ: فاتورتان، حركتان، ٢٤٥. الحماية في الشاشة وحدها بتنهار لو الحفظ بطيء،
++   * فالحارس هنا: نفس الحمولة داخل نافذة قصيرة = حفظ واحد، والتاني بيستنى نتيجة الأول.
++   */
++  const recentCreateRef = useRef(new Map<string, { at: number; pending: Promise<boolean> | null }>());
++  const DUPLICATE_CREATE_WINDOW_MS = 5000;
++  const beginCreate = (key: string) => {
++    const map = recentCreateRef.current;
++    const now = Date.now();
++    const prev = map.get(key);
++    if (prev && (prev.pending || now - prev.at < DUPLICATE_CREATE_WINDOW_MS)) {
++      return { duplicate: true as const, wait: prev.pending };
++    }
++    let resolve!: (v: boolean) => void;
++    const pending = new Promise<boolean>((r) => { resolve = r; });
++    map.set(key, { at: now, pending });
++    return {
++      duplicate: false as const,
++      done: (value: boolean) => {
++        map.set(key, { at: Date.now(), pending: null });
++        resolve(value);
++      }
++    };
++  };
++  const createKey = (kind: string, payload: unknown) => {
++    try { return kind + '|' + JSON.stringify(payload); } catch { return kind + '|' + String(payload); }
++  };
++
++  const addInvoiceOnce = async (inv: Omit<Invoice, 'id' | 'number' | 'createdAt' | 'updatedAt'>, paidAmount?: number, raws?: InvoiceInputRaws): Promise<boolean> => {
+     // ١٢ ديسمبر (قارئ F): تاريخ مطلوب — الحفظ بلا تاريخ كان بيكتب يوم UTC صامتاً.
+     const dateCheck = documentDateCheckIfProvided(inv.date, 'تاريخ الفاتورة');
+     if (!dateCheck.ok) { appAlert(dateCheck.message); return false; }
+@@ -1258,6 +1291,20 @@
+     return true;
+   };
+ 
++
++  const addInvoice = async (inv: Omit<Invoice, 'id' | 'number' | 'createdAt' | 'updatedAt'>, paidAmount?: number, raws?: InvoiceInputRaws): Promise<boolean> => {
++    const guard = beginCreate(createKey('invoice', { inv, paidAmount, raws }));
++    if (guard.duplicate) return guard.wait ?? true;
++    try {
++      const saved = await addInvoiceOnce(inv, paidAmount, raws);
++      guard.done(saved);
++      return saved;
++    } catch (err) {
++      guard.done(false);
++      throw err;
++    }
++  };
++
+   // قرار المالك (١١/١٢): نختم وقت الطبع بعد نجاحه، فتعديل بعده يبان على الورق.
+   // ما بيمسّش أي حقل تاني في الفاتورة.
+   const markInvoicePrinted = async (id: string): Promise<boolean> => {
+@@ -1644,7 +1691,7 @@
+   };
+ 
+   // Collections
+-  const addCollection = async (c: Omit<Collection, 'id' | 'createdAt'>): Promise<boolean> => {
++  const addCollectionOnce = async (c: Omit<Collection, 'id' | 'createdAt'>): Promise<boolean> => {
+     // ١٢ ديسمبر (قارئ F): تاريخ مطلوب — الحفظ بلا تاريخ كان بيكتب يوم UTC صامتاً.
+     const dateCheck = documentDateCheckIfProvided(c.date, 'تاريخ التحصيل');
+     if (!dateCheck.ok) { appAlert(dateCheck.message); return false; }
+@@ -1674,6 +1721,20 @@
+     return true;
+   };
+ 
++
++  const addCollection = async (c: Omit<Collection, 'id' | 'createdAt'>): Promise<boolean> => {
++    const guard = beginCreate(createKey('collection', c));
++    if (guard.duplicate) return guard.wait ?? true;
++    try {
++      const saved = await addCollectionOnce(c);
++      guard.done(saved);
++      return saved;
++    } catch (err) {
++      guard.done(false);
++      throw err;
++    }
++  };
++
+   const deleteCollection = async (id: string) => {
+     const cur = dataRef.current;
+     const target = cur.collections.find(c => c.id === id);
+@@ -1683,7 +1744,7 @@
+   };
+ 
+   // Returns - restore stock & FIFO layers + تكلفة من الفاتورة الأصلية + خصم نسبي
+-  const addReturn = async (r: Omit<Return, 'id' | 'createdAt' | 'totalCost'>, raws?: ReturnInputRaws): Promise<boolean> => {
++  const addReturnOnce = async (r: Omit<Return, 'id' | 'createdAt' | 'totalCost'>, raws?: ReturnInputRaws): Promise<boolean> => {
+     // ١٢ ديسمبر (قارئ F): تاريخ مطلوب — الحفظ بلا تاريخ كان بيكتب يوم UTC صامتاً.
+     const dateCheck = documentDateCheckIfProvided(r.date, 'تاريخ المرتجع');
+     if (!dateCheck.ok) { appAlert(dateCheck.message); return false; }
+@@ -1913,6 +1974,20 @@
+     return true;
+   };
+ 
++
++  const addReturn = async (r: Omit<Return, 'id' | 'createdAt' | 'totalCost'>, raws?: ReturnInputRaws): Promise<boolean> => {
++    const guard = beginCreate(createKey('return', { r, raws }));
++    if (guard.duplicate) return guard.wait ?? true;
++    try {
++      const saved = await addReturnOnce(r, raws);
++      guard.done(saved);
++      return saved;
++    } catch (err) {
++      guard.done(false);
++      throw err;
++    }
++  };
++
+   const deleteReturn = async (id: string) => {
+     const cur = dataRef.current;
+     const ret = cur.returns.find(r => r.id === id);
+@@ -2017,7 +2092,7 @@
+     );
+   };
+ 
+-  const addStockReceipt = async (s: Omit<StockReceipt, 'id' | 'createdAt' | 'totalValue'>): Promise<boolean> => {
++  const addStockReceiptOnce = async (s: Omit<StockReceipt, 'id' | 'createdAt' | 'totalValue'>): Promise<boolean> => {
+     // ١٢ ديسمبر (قارئ F): تاريخ مطلوب — الحفظ بلا تاريخ كان بيكتب يوم UTC صامتاً.
+     const dateCheck = documentDateCheckIfProvided(s.date, 'تاريخ الاستلام');
+     if (!dateCheck.ok) { appAlert(dateCheck.message); return false; }
+@@ -2135,6 +2210,20 @@
+   };
+ 
+   // Payments
++
++  const addStockReceipt = async (s: Omit<StockReceipt, 'id' | 'createdAt' | 'totalValue'>): Promise<boolean> => {
++    const guard = beginCreate(createKey('stockReceipt', s));
++    if (guard.duplicate) return guard.wait ?? true;
++    try {
++      const saved = await addStockReceiptOnce(s);
++      guard.done(saved);
++      return saved;
++    } catch (err) {
++      guard.done(false);
++      throw err;
++    }
++  };
++
+   const addPayment = async (p: Omit<Payment, 'id' | 'createdAt'>): Promise<boolean> => {
+     // ١٢ ديسمبر (قارئ F): تاريخ مطلوب — الحفظ بلا تاريخ كان بيكتب يوم UTC صامتاً.
+     const dateCheck = documentDateCheckIfProvided(p.date, 'تاريخ الدفعة');
+@@ -3165,8 +3254,39 @@
+   // AG-P2-M19/N1: الحركات تُنفَّذ واحدة بعد الأخرى. حركتان تبدآن في نفس اللحظة (دبل كليك، أو فاتورة
+   // ثم عميل قبل أن تُؤكَّد الأولى) كانتا تقرآن نفس الحالة قبل وصول أي حفظ، فتُبنى الحمولة الثانية على
+   // أساس قديم ويُكتب الأخير وحده — فيضيع ما قبله بصمت. الطابور لا يغيّر عدد الكتابات ولا زمنها.
++  //
++  // قرار المالك (١٣ ديسمبر): كل مسار كتابة محصّن ضد الضغط المكرر **في أعمق طبقة**، مش في الزر.
++  // العيب المقيس: نداءين متطابقين في نفس اللحظة (دبل كليك/Enter مرتين/جهاز بطيء) كانوا بيسجّلوا
++  // سجلين — فاتورتان برقمين مختلفين، مخزون نزل مرتين، رصيد اتضاعف. الحارس هنا في الغلاف الواحد
++  // اللي **كل** حركة في الـstore بتمر منه (فواتير، تحصيلات، مرتجعات، استلام، أول المدة، أصناف،
++  // عملاء، مندوبين، إعدادات…)، فأي شاشة جديدة تاخد الحماية من غير ما حد يفتكر.
++  // النافذة قصيرة عن قصد (١٢٠٠ مللي بعد نهاية الأول): دبل الكليك والـEnter المكرر أقل من كده،
++  // وتسجيل عمليتين متطابقتين بيد المستخدم بياخد أكتر من كده — فالسماح الحقيقي مش بيتقفل.
++  const mutationKeysRef = useRef(new Map<string, { at: number; pending: Promise<any> | null }>());
++  const DUPLICATE_MUTATION_WINDOW_MS = 1200;
++  const mutationKeyOf = (fn: (...a: any[]) => any, args: any[]) => {
++    const name = (fn && (fn as any).name) || 'mutation';
++    let payload: string;
++    try { payload = JSON.stringify(args); } catch { payload = String(args); }
++    return name + '|' + payload;
++  };
+   const serialized = <T extends (...args: any[]) => any>(fn: T): T =>
+-    ((...args: any[]) => withMutationLock(() => fn(...args))) as unknown as T;
++    ((...args: any[]) => {
++      const map = mutationKeysRef.current;
++      const key = mutationKeyOf(fn, args);
++      const now = Date.now();
++      const prev = map.get(key);
++      if (prev && (prev.pending || now - prev.at < DUPLICATE_MUTATION_WINDOW_MS)) {
++        return prev.pending ?? Promise.resolve(true as any);
++      }
++      let release!: (value: any) => void;
++      const pending = new Promise<any>((resolve) => { release = resolve; });
++      map.set(key, { at: now, pending });
++      return withMutationLock(() => fn(...args)).then(
++        (value) => { map.set(key, { at: Date.now(), pending: null }); release(value); return value; },
++        (err) => { map.set(key, { at: Date.now(), pending: null }); release(false); throw err; }
++      );
++    }) as unknown as T;
+ 
+   // ── ربط الموبايل: تطبيق طابور العمليات ────────────────────────────────
+   // السيرفر ما بيكتبش في جداول الشغل (ورقة التصميم §2): بيحط العملية في الطابور، وهنا بنطبّقها

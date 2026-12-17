@@ -1,0 +1,27 @@
+--- a/src/lib/accounting.ts
++++ b/src/lib/accounting.ts
+@@ -1595,6 +1595,24 @@
+     const unknown = (l as any).costUnknown === true || !(cost > 0);
+     events.push({ date: String(l.date || '').slice(0, 10), order: Number(l.seq ?? 0), kind: 'in', productId: pid, qty, cost, unknown, layerId: String(l.id || '') });
+   }
++  // تدقيق مستقل (١٣ ديسمبر، 1.7.38): الاستلام اللي **طبقته اتستهلكت بالكامل** (اتشالت من جدول
++  // الطبقات لما خلصت) كان بيختفي من الأصل خالص — فالبيع اللي استهلكه بيتخصم من الاستلام اللي بعده،
++  // والتقييم يطلع أقل من الحقيقة لحد ما يوصل صفر. مقاس: استلامان 5@60 و5@70 ثم بيع 5 ⇒ الطبقات
++  // على الرف 5×70 = 350 والتقييم بيرجع 0؛ وبيع 3 (أقدم طبقة فاضل منها) ⇒ 470 صح.
++  // المستند نفسه أصل زي مستند أول المدة بالظبط: بيتضاف مرة واحدة لما ميكونش له طبقة.
++  const receiptLayerKeys = new Set(layers.map((l) => `${String((l as any).receiptId || '')}|${String(l.productId || '')}`));
++  for (const r of params.receipts || []) {
++    if (!r || !r.id) continue;
++    for (const it of ((r as any).items || [])) {
++      const pid = String(it?.productId || '');
++      const qty = Number(it?.quantity) || 0;
++      if (!pid || !(qty > 0)) continue;
++      if (receiptLayerKeys.has(`${String(r.id)}|${pid}`)) continue; // ليه طبقة — الطبقة هي الأصل
++      const cost = Number(it?.unitCost) || 0;
++      const unknown = (it as any)?.costUnknown === true || !(cost > 0);
++      events.push({ date: String((r as any).date || '').slice(0, 10), order: 0, kind: 'in', productId: pid, qty, cost, unknown });
++    }
++  }
+   // tip30-١١ (حكم المالك، 11 ديسمبر): مستند أول المدة اللي **مالوش طبقة** كان قيمته بتضيع في صمت
+   // في التقييم المفلتر، والمعادلة كانت بتقفل على صفر وهي ناقصة. المستند بيدخل كأصل (كمية + تكلفة)
+   // زي الاستلام بالظبط — مرة واحدة بس، وحدود الفترة هي اللي تحدد يقع في أول المدة ولا في الوارد.

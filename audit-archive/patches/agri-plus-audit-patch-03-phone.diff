@@ -1,0 +1,214 @@
+--- a/src (pages + store)
++++ b/src (pages + store)
+--- a/src/pages/NewInvoice.tsx	2026-12-13 13:21:39.664708621 +0200
++++ b/src/pages/NewInvoice.tsx	2026-12-13 13:21:45.377031481 +0200
+@@ -4,7 +4,7 @@
+ import { useApp } from '../store/AppContext';
+ import activeProducts from '../lib/productList';
+ import activeCustomers from '../lib/customerList';
+-import { formatCurrency } from '../lib/utils';
++import { formatCurrency, localDateString } from '../lib/utils';
+ import type { InvoiceItem } from '../types';
+ import { appAlert, appConfirm } from '../lib/dialogs';
+ 
+@@ -15,7 +15,7 @@
+   const [customerSearch, setCustomerSearch] = useState('');
+   const [customerId, setCustomerId] = useState('');
+   const [customerName, setCustomerName] = useState('');
+-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
++  const [date, setDate] = useState(localDateString());
+   const [discount, setDiscount] = useState(0);
+   const [paidNow, setPaidNow] = useState(0);
+   const [notes, setNotes] = useState('');
+--- a/src/pages/CustomerReturns.tsx	2026-12-13 13:21:39.664697381 +0200
++++ b/src/pages/CustomerReturns.tsx	2026-12-13 13:21:45.376645800 +0200
+@@ -1,7 +1,7 @@
+ import { useState, useRef } from 'react';
+ import { Plus, Search, Trash2, RotateCcw } from 'lucide-react';
+ import { useApp } from '../store/AppContext';
+-import { formatCurrency, formatDate } from '../lib/utils';
++import { formatCurrency, formatDate , localDateString } from '../lib/utils';
+ import type { InvoiceItem } from '../types';
+ import { appAlert, appConfirm } from '../lib/dialogs';
+ import { priceReturnItems } from '../lib/returnPricing';
+@@ -23,7 +23,7 @@
+ 
+   const [customerId, setCustomerId] = useState('');
+   const [invoiceId, setInvoiceId] = useState('');
+-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
++  const [date, setDate] = useState(localDateString());
+   const [notes, setNotes] = useState('');
+   // المبلغ اللي اتدفع نقداً للعميل مع المرتجع (E24)
+   const [refundAmount, setRefundAmount] = useState(0);
+--- a/src/pages/RepPayments.tsx	2026-12-13 13:21:39.664719301 +0200
++++ b/src/pages/RepPayments.tsx	2026-12-13 13:21:45.377348929 +0200
+@@ -1,7 +1,7 @@
+ import { useState } from 'react';
+ import { Plus, Search, Trash2, Banknote, Pencil } from 'lucide-react';
+ import { useApp } from '../store/AppContext';
+-import { formatCurrency, formatDate } from '../lib/utils';
++import { formatCurrency, formatDate , localDateString } from '../lib/utils';
+ import type { Payment } from '../types';
+ import { appAlert, appConfirm } from '../lib/dialogs';
+ 
+@@ -12,7 +12,7 @@
+   const [editing, setEditing] = useState<Payment | null>(null);
+   const [repId, setRepId] = useState('');
+   const [amount, setAmount] = useState(0);
+-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
++  const [date, setDate] = useState(localDateString());
+   const [notes, setNotes] = useState('');
+ 
+   const list = (data.payments || [])
+@@ -23,7 +23,7 @@
+     setEditing(null);
+     setRepId('');
+     setAmount(0);
+-    setDate(new Date().toISOString().split('T')[0]);
++    setDate(localDateString());
+     setNotes('');
+   };
+ 
+--- a/src/pages/Collections.tsx	2026-12-13 13:21:39.664728163 +0200
++++ b/src/pages/Collections.tsx	2026-12-13 13:21:45.376583826 +0200
+@@ -1,7 +1,7 @@
+ import { useState } from 'react';
+ import { Plus, Search, Trash2, Wallet } from 'lucide-react';
+ import { useApp } from '../store/AppContext';
+-import { formatCurrency, formatDate } from '../lib/utils';
++import { formatCurrency, formatDate , localDateString } from '../lib/utils';
+ import { appAlert, appConfirm } from '../lib/dialogs';
+ 
+ export default function Collections() {
+@@ -10,7 +10,7 @@
+   const [show, setShow] = useState(false);
+   const [customerId, setCustomerId] = useState('');
+   const [amount, setAmount] = useState(0);
+-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
++  const [date, setDate] = useState(localDateString());
+   const [notes, setNotes] = useState('');
+ 
+   const list = data.collections
+--- a/src/pages/RepresentativeReturns.tsx	2026-12-13 13:21:39.664786333 +0200
++++ b/src/pages/RepresentativeReturns.tsx	2026-12-13 13:21:45.377456785 +0200
+@@ -1,7 +1,7 @@
+ import { useState } from 'react';
+ import { Plus, Search, Trash2, RotateCcw } from 'lucide-react';
+ import { useApp } from '../store/AppContext';
+-import { formatCurrency, formatDate } from '../lib/utils';
++import { formatCurrency, formatDate , localDateString } from '../lib/utils';
+ import { appAlert, appConfirm } from '../lib/dialogs';
+ import SearchSelect from '../components/SearchSelect';
+ import NumberInput from '../components/NumberInput';
+@@ -18,7 +18,7 @@
+ 
+   // Form state
+   const [repId, setRepId] = useState('');
+-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
++  const [date, setDate] = useState(localDateString());
+   const [notes, setNotes] = useState('');
+   const [items, setItems] = useState<{ productId: string; productName: string; quantity: number; unitPrice: number }[]>([]);
+   const [productSearch, setProductSearch] = useState('');
+--- a/src/pages/StockReceipts.tsx	2026-12-13 13:21:39.664845868 +0200
++++ b/src/pages/StockReceipts.tsx	2026-12-13 13:21:45.377767684 +0200
+@@ -2,7 +2,7 @@
+ import { Plus, Search, Trash2, PackagePlus, ClipboardList } from 'lucide-react';
+ import { Link } from 'react-router-dom';
+ import { useApp } from '../store/AppContext';
+-import { formatCurrency, formatDate } from '../lib/utils';
++import { formatCurrency, formatDate , localDateString } from '../lib/utils';
+ import { appAlert, appConfirm } from '../lib/dialogs';
+ 
+ type Line = { productId: string; productName: string; quantity: number; unitCost: number };
+@@ -12,7 +12,7 @@
+   const [search, setSearch] = useState('');
+   const [show, setShow] = useState(false);
+   const [repId, setRepId] = useState('');
+-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
++  const [date, setDate] = useState(localDateString());
+   const [notes, setNotes] = useState('');
+   const [paidAmount, setPaidAmount] = useState(0);
+   const [items, setItems] = useState<Line[]>([]);
+@@ -65,7 +65,7 @@
+ 
+   const reset = () => {
+     setRepId('');
+-    setDate(new Date().toISOString().split('T')[0]);
++    setDate(localDateString());
+     setNotes('');
+     setPaidAmount(0);
+     setItems([]);
+--- a/src/store/AppContext.tsx	2026-12-13 13:21:39.665382962 +0200
++++ b/src/store/AppContext.tsx	2026-12-13 13:21:42.814651874 +0200
+@@ -11,7 +11,7 @@
+   StockReceipt, Payment, RepresentativeReturn, CompanySettings, InventoryLayer,
+   OpeningStockDoc, OpeningStockLine, OpeningStockAdjustment, OpeningStockTakeRow, OpeningEntryMode
+ } from '../types';
+-import { generateId, generateInvoiceNumber } from '../lib/utils';
++import { generateId, generateInvoiceNumber, localDateString } from '../lib/utils';
+ import { appAlert, appConfirm } from '../lib/dialogs';
+ import { normalizeNote, legacyPaymentNote, linkedCollectionsFor, linkedReturnsFor } from '../lib/legacyLink';
+ import { verifyPassword } from '../lib/password';
+@@ -650,7 +650,7 @@
+ 
+     let products = [...data.products];
+     const movements = [...data.stockMovements];
+-    const today = new Date().toISOString().split('T')[0];
++    const today = localDateString();
+     const ref = oldInv.id || oldInv.number;
+ 
+     // 1) إرجاع كميات الفاتورة القديمة
+@@ -737,7 +737,7 @@
+     let products = [...data.products];
+     const movements = [...data.stockMovements];
+     let layers: InventoryLayer[] = [...(data.inventoryLayers || [])];
+-    const today = new Date().toISOString().split('T')[0];
++    const today = localDateString();
+ 
+     for (const item of invoice.items) {
+       const product = data.products.find(p => p.id === item.productId);
+@@ -883,7 +883,7 @@
+         type: 'out',
+         quantity: item.quantity,
+         reference: ret.id + '-REV',
+-        date: new Date().toISOString().split('T')[0],
++        date: localDateString(),
+         notes: 'إلغاء مرتجع عميل'
+       });
+     }
+@@ -1029,7 +1029,7 @@
+         type: 'out',
+         quantity: item.quantity,
+         reference: receipt.id,
+-        date: new Date().toISOString().split('T')[0],
++        date: localDateString(),
+         notes: 'إلغاء استلام من مندوب'
+       });
+     }
+@@ -1103,7 +1103,7 @@
+     };
+ 
+     let movements = [...(data.stockMovements || [])].filter(m => m.reference !== old.id);
+-    const today = new Date().toISOString().split('T')[0];
++    const today = localDateString();
+     for (const item of old.items) {
+       movements.push({
+         id: generateId(),
+@@ -1556,7 +1556,7 @@
+         quantity: item.quantity,
+         unitCost: product?.purchasePrice || 0,
+         receiptId: 'repret-' + ret.id,
+-        date: new Date().toISOString().split('T')[0]
++        date: localDateString()
+       });
+       movements.push({
+         id: generateId(),
+@@ -1566,7 +1566,7 @@
+         type: 'in' as const,
+         quantity: item.quantity,
+         reference: ret.id + '-REV',
+-        date: new Date().toISOString().split('T')[0],
++        date: localDateString(),
+         notes: 'إلغاء مرتجع مندوب - إعادة مخزون'
+       });
+     }

@@ -1,0 +1,11 @@
+# 1.7.35 Windows updater review candidate
+
+No production update key, signed production manifest, or Windows installation test is included. The application intentionally disables this feature unless the owner embeds their public key; private keys are kept out of source, builds and shared artifacts. Do not deliver to customers until the attached Windows runbook has been completed and independently reviewed.
+
+- New guards: manifest signature, expiry, file size/hash, allowed source URL/platform, replay sequence, daily/reconnect scheduling, no write on offline or failed cached check, no background download, banner persistence, flush authorization, and last-use installer gate. The installer guard uses the pinned updater library with the Windows process spawn mocked.
+- SQLite test is a synthetic fixture reopening the real database logic across separate processes, not Windows migration proof. Baseline/after: one invoice, subtotal/total 300; one collection, amount 100. Schema, settings row, sentinel file and fixture backup digest matched. Existing activation guards cover reboot/record recovery with test activation; existing print-font and backup guards exercise the Linux code paths.
+- Windows remains responsible for true NSIS/ABI builds, actual 1.7.35 → 1.7.36 test, live activation, printers, intact data/archives following actual install, and one-click PowerShell tool smoke test. Electrical or OS power loss while NSIS is replacing files is NOT covered by this design. See `windows-acceptance-ar.md`.
+
+This revision enforces the installed version's sequence floor, a stored high-water mark and monotonic dismissal. An offline/static feed cannot prove global freshness: a host could still withhold an update or replay a valid above-floor statement the client has not superseded. Renew the same approved artifacts before expiry. A check is due on a new local date with at least a 12-hour gap; manual searches are explicit exceptions.
+
+The Windows job runs a file-sharing validation against the actual generated EXE, demonstrating write/rename refusal at the launch site, without actually installing on the runner. Actual Windows launch, whether the process image loader accepts the lock, elevation paths and interactive upgrade must be tested separately.

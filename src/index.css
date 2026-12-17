@@ -1,0 +1,208 @@
+@import "tailwindcss";
+
+/*
+  tip30-غامق: التطبيق بيبدّل الوضع بـكلاس `.dark` على <html> (AppContext.tsx:340)،
+  وTailwind v4 الافتراضي بيربط `dark:` بـ`prefers-color-scheme` بتاع النظام. النتيجة
+  كانت إن الـ155 يوتيليتي `dark:` كلهم جوّه `@media` و`:where()`، يعني ميتين على ويندوز
+  فاتح والتطبيق غامق (أبيض على أبيض في كشف العميل)، وشغالين بالغلط على ويندوز غامق
+  والتطبيق فاتح. السطر ده بيوصّل `dark:` بالكلاس اللي التطبيق بيستخدمه أصلاً.
+*/
+@custom-variant dark (&:where(.dark, .dark *));
+
+@font-face {
+  font-family: "Cairo Local";
+  src: url("./assets/fonts/NotoNaskhArabic-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@theme {
+  --color-primary: #0F172A;
+  --color-secondary: #059669;
+  /* ٣٤ (الوضع الداكن): الزمردي كخلفية لازم درجة أغمق. أبيض على #059669 = ٣٫٧٧ في الوضعين
+     (التوكن مش متعرَّف في .dark)، وعلى #047857 = ٥٫٤٨. النص والأيقونات تفضل على
+     --color-secondary #059669، والخلفية الزمردية تاخد --color-accent-bg. */
+  --color-accent-bg: #047857;
+  --color-background: #F8FAFC;
+  --color-surface: #FFFFFF;
+  --color-success: #16A34A;
+  --color-danger: #DC2626;
+  /* 31: الخط محزوم مع البرنامج، مش بيتحمّل من الإنترنت في كل تشغيل. محل بلا نت كان بياخد
+     خط تاني وشكل تاني. Noto Naskh Arabic هو نفس الخط المحزوم للتقارير أصلاً. */
+  --font-cairo: "Cairo Local", "Cairo", "Segoe UI", system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-cairo);
+}
+
+body {
+  background-color: var(--color-background);
+  color: #1e293b;
+  direction: rtl;
+}
+
+/* ٣٤: الخلفية الزمردية بتوكن أغمق — النص عليها أبيض، وأبيض على #059669 = ٣٫٧٧ في الوضعين.
+   مكتوبة صريحة عشان ما تعتمدش على توليد Tailwind للكلاس (الشجرة هنا بلا مُصرِّف). */
+.bg-accent-bg { background-color: var(--color-accent-bg); }
+.hover\:bg-accent-bg:hover { background-color: var(--color-accent-bg); }
+.to-accent-bg { --tw-gradient-to: var(--color-accent-bg); }
+
+/* Dark mode — نصوص واضحة دائماً */
+.dark {
+  --color-background: #0f172a;
+  --color-surface: #1e293b;
+  color: #f1f5f9;
+}
+
+.dark body,
+.dark #root {
+  background-color: #0f172a;
+  color: #f1f5f9;
+}
+
+.dark .bg-surface {
+  background-color: #1e293b !important;
+  color: #f1f5f9 !important;
+}
+
+.dark h1, .dark h2, .dark h3, .dark h4,
+.dark p, .dark label,
+.dark .text-slate-800, .dark .text-slate-700, .dark .text-slate-900,
+.dark .text-gray-800, .dark .text-gray-900, .dark .text-black {
+  color: #f1f5f9 !important;
+}
+
+/*
+  span/td/th/li مقصودة بقاعدة منفصلة أضيق: أي عنصر منها له خلفية فاتحة خاصة به
+  (شارة/رقعة ملوّنة مثل "نشط"، تنبيه، إلخ) يُستثنى تماماً من فرض اللون الأبيض،
+  حتى لا يتكرر خطأ "نص أبيض على خلفية بيضاء" الذي حدث سابقاً مع شارات الحالة
+  وأزرار hover الفاتحة. أي عنصر بلا خلفية فاتحة خاصة يأخذ اللون الفاتح كالمعتاد.
+*/
+.dark span:not([class*="bg-"]):not([class*="hover:bg-"]),
+.dark td:not([class*="bg-"]):not([class*="hover:bg-"]),
+.dark th:not([class*="bg-"]):not([class*="hover:bg-"]),
+.dark li:not([class*="bg-"]):not([class*="hover:bg-"]) {
+  color: #f1f5f9 !important;
+}
+
+.dark .text-slate-500, .dark .text-slate-400, .dark .text-slate-600,
+.dark .text-gray-500, .dark .text-gray-400 {
+  color: #94a3b8 !important;
+}
+
+/* العنصر اللي شايل `text-slate-500 dark:text-slate-300` كان القاعدة اللي فوق بتغلبه: نفس
+   التخصيص (0,2,0) و`!important`، واليوتيليتي `dark:` بتاع Tailwind تخصيصه أقل (`:where`)،
+   فاللون بيفضل #94a3b8 (4.04 على #334155). القاعدة دي بعدها بنفس التخصيص فبتكسب بالترتيب،
+   واللون هو نفس `slate-300` الأصلي — فالعناصر اللي بتستخدمه ما بتتغيّرش. (تعديل المالك) */
+.dark .text-slate-300,
+/* العنصر بيلبس `dark:text-slate-300` — وده كلاس اسمه `dark\:text-slate-300`، مش `.text-slate-300`.
+   من غير السطر ده القاعدة فوقه ما بتطابقش عليه أصلاً. */
+.dark .dark\:text-slate-300 {
+  color: #cbd5e1 !important;
+}
+
+.dark input, .dark textarea, .dark select {
+  color: #f8fafc !important;
+  background-color: #0f172a !important;
+  border-color: #475569 !important;
+}
+
+.dark input::placeholder,
+.dark textarea::placeholder {
+  color: #94a3b8 !important;
+}
+
+.dark table th {
+  color: #e2e8f0 !important;
+}
+
+.dark .border-slate-100,
+.dark .border-slate-200 {
+  border-color: #334155 !important;
+}
+
+.text-danger { color: #ef4444 !important; }
+/* ٣٤: الزمردي كنص على سطح غامق: #059669 على #1e293b = ٣٫٨٨ ⇒ #34d399 = ٧٫٦١.
+   قاعدة عادية بتخصيص أعلى من اليوتيليتي، بلا !important. */
+/* الوضع الداكن: السايدبار navy في الوضعين، فالتدرّج الفاتح (amber-400) كان بيقع على 1.67
+   مع الأبيض. الطرفين هنا #b45309 = 5.02 و --color-accent-bg (#047857) = 5.48 — يعدّوا
+   مع الأبيض في الفاتح والغامق. (تعديل المالك، 11 ديسمبر) */
+.sidebar-active-grad { background-image: linear-gradient(to left, #b45309, var(--color-accent-bg)); }
+
+.dark .text-secondary { color: #34d399; }
+
+.dark .text-danger { color: #f87171 !important; }
+
+.dark .bg-slate-50 { background-color: #1e293b !important; }
+.dark .bg-slate-100 { background-color: #334155 !important; color: #f1f5f9 !important; }
+
+/* تظليل هادئ ومحدود لصفوف صفحة العملاء عند مرور الماوس دون التأثير على بقية الصفحات */
+.customer-row:hover {
+  background-color: #f8fafc;
+}
+.dark .customer-row:hover {
+  background-color: rgba(255, 255, 255, 0.05);
+}
+.customer-row:focus-visible {
+  outline: 2px solid var(--color-secondary);
+  outline-offset: -2px;
+}
+.customer-action-blue:hover { background-color: #eff6ff; }
+.customer-action-neutral:hover { background-color: #f1f5f9; }
+.customer-action-red:hover { background-color: #fef2f2; }
+.dark .customer-action-blue:hover { background-color: rgba(59, 130, 246, 0.16); }
+.dark .customer-action-neutral:hover { background-color: rgba(255, 255, 255, 0.08); }
+.dark .customer-action-red:hover { background-color: rgba(239, 68, 68, 0.16); }
+
+input, textarea, select, button { pointer-events: auto; }
+
+/* Raqnova glow */
+.raqnova-glow {
+  text-shadow: 0 0 8px rgba(34, 211, 238, 0.7), 0 0 16px rgba(34, 211, 238, 0.4);
+  animation: raqnovaPulse 2.5s ease-in-out infinite;
+}
+@keyframes raqnovaPulse {
+  0%, 100% { text-shadow: 0 0 6px rgba(34, 211, 238, 0.5); }
+  50% { text-shadow: 0 0 14px rgba(34, 211, 238, 0.95), 0 0 28px rgba(6, 182, 212, 0.6); }
+}
+.raqnova-ray::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -40%;
+  width: 40%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, rgba(34, 211, 238, 0.35), transparent);
+  animation: raqnovaSweep 2.8s ease-in-out infinite;
+}
+@keyframes raqnovaSweep {
+  0% { left: -40%; }
+  100% { left: 120%; }
+}
+
+/* tip26 — تباين: في Tailwind v4 الـdark: بتتولّد جوه @media (prefers-color-scheme: dark)، والتطبيق
+   بيبدّل الثيم بصنف .dark على html، فقواعد dark: ما بتطابقش أبداً جوه البرنامج. البلوكات دي
+   بتاخد خلفيتها من قاعدة .dark صريحة (أعلى تخصيصاً من bg-*-50)، فبتشتغل في الوضعين بلا dark:. */
+/* كل صبغة بتعلن خلفية ولون معاً: أي نص عارٍ جوه البلوك (مش جوه <p>/<span>/<li>) ما بيرجعش
+   للون الفاتح. القاعدة اللي كانت ناقصة: tint-amber وtint-sky كانوا خلفية بلا لون، وإشعار
+   التلف في الأرباح نصه عقدة عارية، فقعد 1.84 في الدارك. اللون = نفس اللي كان مقصود في
+   dark:text-*-200 اللي Tailwind v4 ما بيولّدهاش لصنف .dark. */
+.dark .tint-sky { background-color: rgba(8, 47, 73, 0.55); color: #bae6fd; }
+.dark .tint-amber { background-color: rgba(69, 26, 3, 0.55); color: #fde68a; }
+.dark .tint-red { background-color: rgba(127, 29, 29, 0.30); color: #fca5a5; }
+/* شاشة «الحفظ متوقف»: صبغة مستقلة عشان ما تتشاركش مع زرار أحمر تاني بنص عارٍ — كل صبغة
+   ليها معنى واحد، والحصر بيمسك التشارك ده. */
+.dark .tint-stop { background-color: rgba(127, 29, 29, 0.30); color: #fca5a5; }
+/* tip27 (مقاس بالبكسل ١٦ ديسمبر): قاعدة `.dark p` فوق بتفرض #f1f5f9 على أي <p>، فالتنبيه الواحد
+   كان بيطلع بلونين نص في الوضع الليلي — نص عارٍ بلون الصبغة (#fca5a5) ونص جوه <p> أبيض (#f1f5f9).
+   القاعدة دي بتخلي النص جوه الصبغة يورّث لون الصبغة، ما عدا أي عنصر معلن لونه بنفسه (`text-*`). */
+.dark :is(.tint-red, .tint-amber, .tint-sky, .tint-stop) :is(p, label, span, li, strong, b):not([class*="text-"]) {
+  color: inherit !important;
+}

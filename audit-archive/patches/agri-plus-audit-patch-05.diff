@@ -1,0 +1,86 @@
+--- a/src/lib/accounting.ts
++++ b/src/lib/accounting.ts
+@@ -1530,6 +1530,12 @@
+   invoices?: any[];
+   receipts?: any[];
+   openingDocs?: any[];
++  /**
++   * تدقيق مستقل (١.٧.٣٤): المرتجعات اللي رجعت للمخزون. مش لازم تكون طبقتها موجودة —
++   * استعادة نسخة قديمة أو استيراد JSON بدون جدول الطبقات بيسيب مرتجعاً بلا طبقة، والتقييم
++   * كان بيتجاهله فيطلع ناقصاً بقيمته (مقاس: ١٨٠٠ بدل ١٩٠٠ على مرتجع ١٠٠).
++   */
++  returns?: any[];
+   products?: Product[];
+   /** تاريخ الحد بصيغة YYYY-MM-DD */
+   date: string;
+@@ -1614,6 +1620,24 @@
+       events.push({ date: String(inv.date || '').slice(0, 10), order: 0, kind: 'out', productId: pid, qty, cost: 0, unknown: false });
+     }
+   }
++  // تدقيق مستقل (١.٧.٣٤): المرتجع اللي **مالوش طبقة مستعادة** (استعادة/استيراد قديم/جدول طبقات
++  // ناقص) كان بيضيع من التقييم: الكمية على الرف والورقة ناقصة بقيمتها، والمعادلة بتفتح بفرق
++  // مالوش سبب مسمّى. بيتضاف كأصل زي مستند أول المدة بالظبط — مرة واحدة بس، ومش بيتعدّ مرتين
++  // لو الطبقة `ret-<id>` موجودة (البرنامج بيكتبها في مسار المرتجع العادي).
++  const returnLayerKeys = new Set(layers.map((l) => `${String((l as any).receiptId || '')}|${String((l as any).productId || '')}`));
++  for (const ret of params.returns || []) {
++    if (!ret || (ret as any).dataDamaged === true) continue;
++    const retId = String((ret as any).id || '');
++    for (const it of ((ret as any).items || [])) {
++      const pid = String(it?.productId || '');
++      const qty = Number(it?.quantity) || 0;
++      if (!pid || !(qty > 0)) continue;
++      if (retId && returnLayerKeys.has(`ret-${retId}|${pid}`)) continue;
++      const cost = Number(it?.costAtSale) || 0;
++      const unknown = it?.costUnknown === true || !(cost > 0);
++      events.push({ date: String((ret as any).date || '').slice(0, 10), order: 0, kind: 'in', productId: pid, qty, cost, unknown });
++    }
++  }
+   // نفس اليوم: الداخل قبل الخارج (استلام وبيع في نفس اليوم = البيع بياخد من الاستلام)
+   events.sort((a, b) => (a.date || '').localeCompare(b.date || '')
+     || (a.kind === b.kind ? a.order - b.order : (a.kind === 'in' ? -1 : 1))
+@@ -1680,6 +1704,7 @@
+   products?: Product[];
+   receipts?: any[];
+   openingDocs?: any[];
++  returns?: any[];
+   fromDate?: string;
+   toDate?: string;
+ }): {
+@@ -1694,7 +1719,8 @@
+   if (!from && !to) return { rebuilt: false, opening: null, closing: null };
+   const base = {
+     layers: params.layers, invoices: params.invoices, products: params.products,
+-    receipts: (params as any).receipts, openingDocs: (params as any).openingDocs
++    receipts: (params as any).receipts, openingDocs: (params as any).openingDocs,
++    returns: (params as any).returns
+   };
+   const opening = from ? getInventoryValuationAsOf({ ...base, date: from, boundary: 'start' }) : null;
+   const closing = to ? getInventoryValuationAsOf({ ...base, date: to, boundary: 'end' }) : null;
+
+--- a/src/pages/Reports.tsx
++++ b/src/pages/Reports.tsx
+@@ -304,9 +304,10 @@
+   const basisInfo = useMemo(
+     () => getPeriodValuationBasis({
+       layers: data.inventoryLayers || [], invoices: data.invoices || [], products: data.products || [], receipts: data.stockReceipts || [], openingDocs: data.openingInventoryDocs || [],
++      returns: data.returns || [],
+       fromDate, toDate
+     }),
+-    [fromDate, toDate, data.inventoryLayers, data.invoices, data.products]
++    [fromDate, toDate, data.inventoryLayers, data.invoices, data.products, data.returns]
+   );
+   const periodBasis = basisInfo.rebuilt ? { start: basisInfo.opening, end: basisInfo.closing } : null;
+   const sheetOpening = periodBasis
+@@ -346,10 +347,11 @@
+     const all = getInventoryValuationAsOf({
+       layers: data.inventoryLayers || [], invoices: data.invoices || [], products: data.products || [],
+       receipts: data.stockReceipts || [], openingDocs: data.openingInventoryDocs || [],
++      returns: data.returns || [],
+       date: '', boundary: 'end'
+     });
+     return Math.round(all.fifoCostOfSales * 100) / 100;
+-  }, [basisInfo, data.inventoryLayers, data.invoices, data.products, data.stockReceipts, data.openingInventoryDocs]);
++  }, [basisInfo, data.inventoryLayers, data.invoices, data.products, data.stockReceipts, data.openingInventoryDocs, data.returns]);
+   // tip30-١٤: الاستلامات المحذوفة في نطاق الورق — من سجل التدقيق نفسه، مش من الذاكرة
+   const deletedReceipts = useMemo(() => {
+     const rows: Array<{ label: string; date: string; details: string }> = [];

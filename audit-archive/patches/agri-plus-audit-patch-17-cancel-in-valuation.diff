@@ -1,0 +1,11 @@
+--- a/src/lib/accounting.ts
++++ b/src/lib/accounting.ts
+@@ -1626,7 +1626,7 @@
+   // مالوش سبب مسمّى. بيتضاف كأصل زي مستند أول المدة بالظبط — مرة واحدة بس، ومش بيتعدّ مرتين
+   // لو الطبقة `ret-<id>` موجودة (البرنامج بيكتبها في مسار المرتجع العادي).
+   const returnLayerKeys = new Set(layers.map((l) => `${String((l as any).receiptId || '')}|${String((l as any).productId || '')}`));
+-  for (const ret of params.returns || []) {
++  for (const ret of liveReturns(params.returns)) {
+     if (!ret || (ret as any).dataDamaged === true) continue;
+     const retId = String((ret as any).id || '');
+     for (const it of ((ret as any).items || [])) {

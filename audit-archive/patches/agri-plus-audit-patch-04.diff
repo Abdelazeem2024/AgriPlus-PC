@@ -1,0 +1,24 @@
+--- a/src/store/AppContext.tsx
++++ b/src/store/AppContext.tsx
+@@ -2477,11 +2477,19 @@
+       stockMap[item.productId] = (stockMap[item.productId] || 0) + item.quantity;
+     }
+     for (const [productId, afterQty] of Object.entries(stockMap)) {
+-      if (afterQty < -0.00001) {
+-        const product = cur.products.find(p => p.id === productId);
++      if (afterQty >= -0.00001) continue;
++      const product = cur.products.find(p => p.id === productId);
++      const beforeQty = Number(product?.currentStock || 0);
++      // تدقيق مستقل (١.٧.٣٤): الرصيد السالب **حالة مسموحة** من البيع (قرار المالك ١١ ديسمبر،
++      // وAppContext في مسار البيع بيسيبه ينزل للسالب). كان الحارس هنا بيرفض أي تعديل استلام
++      // لصنف رصيده سالب أصلاً — يعني محل باع زيادة ما يقدرش يصلّح كمية أو تكلفة استلام قديم
++      // لحد ما يستلم بضاعة جديدة. الرفض بقى لما **التعديل نفسه** هو اللي بينزل الرصيد تحت الصفر
++      // (رصيد غير سالب ⇒ سالب)، وقيد الكمية المستهلكة فوق لسه هو الحارس الحقيقي على الطبقات.
++      if (beforeQty >= -0.00001) {
+         appAlert(`لا يمكن التعديل: مخزون "${product?.name || productId}" سيصبح سالباً (${afterQty}).`);
+         return false;
+       }
++      if (!appConfirm(`رصيد "${product?.name || productId}" سالب بالفعل (${beforeQty}) من بيع زيادة، والتعديل هينزّله ${afterQty}.\n\nالرصيد السالب مسموح، والصنف بيظهر «رصيد سالب — محتاج جرد». تحب تكمل التعديل؟`)) return false;
+     }
+ 
+     const totalValue = roundMoney(itemsWithCost.reduce((sum, i) => sum + i.quantity * i.unitCost, 0));

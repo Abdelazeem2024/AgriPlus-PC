@@ -1,0 +1,51 @@
+--- a/src/lib/syncApply.ts
++++ b/src/lib/syncApply.ts
+@@ -4,7 +4,7 @@
+  * الواجهة هي اللي بتطبّق العمليات (مش السيرفر) لأن الحفظ في Agri Plus بيستبدل الجداول من
+  * الذاكرة — راجع ورقة التصميم §2. الملف ده نقي: بيبني المدخلات بس، والتنفيذ في AppContext.
+  */
+-import { roundMoney } from './utils';
++import { roundMoney, localDateKey, todayLocalDate } from './utils';
+ 
+ export interface SyncOp {
+   opId: string;
+@@ -28,11 +28,35 @@
+   paidAmount: number;
+ }
+ 
++/**
++ * يوم المستند من قيمة وصلت من الموبايل — **اليوم المحلي**، مش يوم UTC.
++ *
++ * العيب المقيس (تدقيق مستقل ١.٧.٣٤، ١٣ ديسمبر): كان `toISOString().slice(0,10)`، فبيعة
++ * ١٢ ديسمبر ٠١:٣٠ ص (القاهرة، ‎+٢) بتتسجّل «2026-12-11»، وبيعة ١ ديسمبر ١٢:٢٠ ص بتقع في
++ * **شهر نوفمبر** — فتقارير اليوم والشهر بتغلط والمبلغ صح. ونفس السطر كان بيرجّع يوم UTC لما
++ * التاريخ يوصل غير مقروء.
++ *
++ * القانون: تاريخ مجرّد `YYYY-MM-DD` (اللي الموبايل بيبعته) يفضل كما هو — هو يوم محلي أصلاً؛
++ * وأي طابع زمني (ISO بإزاحة أو بـUTC، أو رقم) بيتحوّل لليوم المحلي بنفس دالة المشروع
++ * `localDateKey`؛ والغياب أو التالف ⇒ يوم الجهاز المحلي `todayLocalDate`.
++ */
+ function dateOf(op: SyncOp, value: any): string {
+-  const raw = typeof value === 'string' && value.trim() ? value : (op.at || '');
+-  const parsed = Date.parse(raw);
+-  if (!Number.isFinite(parsed)) return new Date().toISOString().slice(0, 10);
+-  return new Date(parsed).toISOString().slice(0, 10);
++  const raw = typeof value === 'string' && value.trim()
++    ? value.trim()
++    : (typeof value === 'number' && Number.isFinite(value) ? String(value) : (op.at || ''));
++  const bare = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(raw));
++  if (bare) return `${bare[1]}-${bare[2]}-${bare[3]}`;
++  // رقم أو نص رقمي طويل = طابع زمني بالمللي ثانية (الموبايل ممكن يبعته كده)
++  const numeric = typeof value === 'number' && Number.isFinite(value)
++    ? value
++    : (/^\d{10,}$/.test(String(raw)) ? Number(raw) : null);
++  if (numeric !== null && Number.isFinite(numeric)) {
++    return localDateKey(new Date(numeric).toISOString()) || todayLocalDate();
++  }
++  const parsed = Date.parse(String(raw));
++  if (!Number.isFinite(parsed)) return todayLocalDate();
++  const local = localDateKey(String(raw));
++  return local || todayLocalDate();
+ }
+ 
+ function lines(items: any[]) {

@@ -1,0 +1,2538 @@
+import type {
+  Customer,
+  Invoice,
+  Return,
+  Product,
+  InventoryLayer,
+  StockReceipt,
+  RepresentativeReturn,
+  Payment,
+  Collection
+} from '../types';
+import { generateId, roundMoney, todayLocalDate } from './utils';
+import { readOpeningLineCost } from './lineCost';
+import { toAmount, sumAmounts, isAmountUnreadable, isAmountMissing } from './amounts';
+import { liveReturns, cashKeptByCustomer, cashKeptOf } from './returnCancel';
+
+export interface AccountingDataSlice {
+  customers: Customer[];
+  products: Product[];
+  invoices: Invoice[];
+  collections: Collection[];
+  returns: Return[];
+  stockReceipts: StockReceipt[];
+  representativeReturns?: RepresentativeReturn[];
+  payments: Payment[];
+  representatives?: any[];
+}
+
+/**
+ * الرصيد المستحق على العميل (موجب = مديونية على العميل، سالب = رصيد دائن للعميل)
+ * المعادلة الموحدة: الرصيد الافتتاحي + المبيعات - التحصيلات - المرتجعات + المسترد النقدي
+ */
+/**
+ * ١٥ ديسمبر (كسر المحاكي — موبايل↔كمبيوتر): مستند باسم العميل بمعرّف مش موجود على الجهاز ده.
+ * الكشف كان بيعرض «فواتير البيع (0)» ورصيد مقلوب بلا تحذير — رقم غلط موسوم إنه صح.
+ * القاعدة: المستندات دي بتتسمّى بالعدد والنوع والاسم، والرصيد ما بيتغيّرش بالاسم (مفيش اختراع).
+ */
+export function orphanDocumentsForCustomer(
+  customer: { id?: string; name?: string } | null | undefined,
+  data: { invoices?: any[]; returns?: any[]; collections?: any[]; customers?: any[] }
+): { count: number; invoices: number; returns: number; collections: number; net: number; names: string[] } {
+  const name = String(customer?.name || '').trim();
+  const ids = new Set((data.customers || []).map((c: any) => String(c?.id || '')));
+  const out = { count: 0, invoices: 0, returns: 0, collections: 0, net: 0, names: [] as string[] };
+  if (!name) return out;
+  const belongs = (doc: any) => {
+    const cid = String(doc?.customerId || '');
+    const docName = String(doc?.customerName || '').trim();
+    if (cid && ids.has(cid)) return false;
+    return docName === name;
+  };
+  for (const inv of data.invoices || []) {
+    if (!belongs(inv)) continue;
+    out.invoices += 1; out.count += 1;
+    out.net += toAmount(inv?.total);
+    if (!out.names.includes(name)) out.names.push(name);
+  }
+  for (const ret of liveReturns((data.returns || []) as any[]) as any[]) {
+    if (!belongs(ret)) continue;
+    out.returns += 1; out.count += 1;
+    out.net -= toAmount(ret?.total);
+    if (!out.names.includes(name)) out.names.push(name);
+  }
+  for (const col of data.collections || []) {
+    if (!belongs(col)) continue;
+    out.collections += 1; out.count += 1;
+    out.net -= toAmount(col?.amount);
+    if (!out.names.includes(name)) out.names.push(name);
+  }
+  return out;
+}
+
+/** نص التحذير: بيسمّي العدد والنوع والاسم ويقول إنها مش محسوبة — مش صفراً كأنه حقيقة. */
+export function orphanCustomerWarning(o: { count: number; invoices: number; returns: number; collections: number; names: string[] }): string | null {
+  if (!o || !o.count) return null;
+  const parts: string[] = [];
+  if (o.invoices) parts.push(`${o.invoices} فاتورة`);
+  if (o.returns) parts.push(`${o.returns} مرتجع`);
+  if (o.collections) parts.push(`${o.collections} تحصيل`);
+  const who = (o.names || []).filter(Boolean).join('، ');
+  return `${parts.join(' · ')} باسم ${who || 'العميل'} معرّفها مش موجود في قايمة العملاء — مش محسوبة في الرصيد، ومش صفر.`;
+}
+
+export function getCustomerBalance(customer: Customer, data: AccountingDataSlice): number {
+  const opening = toAmount(customer.openingBalance);
+  // AG-P2: صف فيه مبلغ غير مقروء لا يدخل الرصيد بصفر — يُستبعد ويُسمّى على شاشة الرصيد
+  // بيانات ناقصة (نسخة قديمة/كائن مبني) ما توقعش الرصيد ولا الطبع: المصفوفة الغايبة = فاضية.
+  const invoicesTotal = sumAmounts(
+    (data.invoices || []).filter(i => i.customerId === customer.id && !invoiceHasUnreadableAmount(i)),
+    i => i.total
+  );
+  const collectionsTotal = sumAmounts(
+    (data.collections || []).filter(c => c.customerId === customer.id && !collectionHasUnreadableAmount(c)),
+    c => c.amount
+  );
+  const customerReturns = liveReturns(data.returns).filter(r => r.customerId === customer.id && !returnHasUnreadableAmount(r));
+  const returnsTotal = sumAmounts(customerReturns, r => r.total);
+  const refundsTotal = sumAmounts(customerReturns, r => r.refundAmount);
+  // بند ٣: كاش اتدفع للعميل وقت مرتجع اتلغى وما رجعش ⇒ مديونية عليه (مش بيتحسب في المرتجع الساري).
+  const cashKept = cashKeptByCustomer(data.returns, customer.id);
+  return roundMoney(opening + invoicesTotal - collectionsTotal - returnsTotal + refundsTotal + cashKept);
+}
+
+/**
+ * AG-P2: ما استُبعد من رصيد عميل واحد بسبب مبلغ غير مقروء — بالعدد والنص، لكل جدول على حدة،
+ * حتى تقول شاشة الرصيد ما الذي تغطيه (تحصيلات؟ فواتير؟ مرتجعات؟).
+ */
+export function collectCustomerUnreadableAmounts(customer: Customer, data: AccountingDataSlice) {
+  // بيانات ناقصة (نسخة قديمة/كائن مبني في اختبار) ما توقعش الطبع: المصفوفة الغايبة = فاضية.
+  // كانت `data.returns.filter` بترمي على أي `data` بلا `returns`، فالفاتورة ما تتطبعش خالص.
+  const invoices = (data.invoices || []).filter(i => i.customerId === customer.id && invoiceHasUnreadableAmount(i));
+  const collections = (data.collections || []).filter(c => c.customerId === customer.id && collectionHasUnreadableAmount(c));
+  const returns = liveReturns(data.returns).filter(r => r.customerId === customer.id && returnHasUnreadableAmount(r));
+  // قرار ١١ ديسمبر (HWCSE): الغياب (NULL في القاعدة) مش صفر. كان `db.cjs` بيحوّل `NULL` لصفر عند
+  // حدّ القراءة، فرصيد عميل مدين كان يختفي من الشاشة والكشف بلا أي إشارة. دلوقتي الغياب بيوصل
+  // `null`، والمكان ده بيسمّيه «رصيد افتتاحي غير معروف» زي النص غير المقروء بالظبط.
+  const openingRaw = (customer as any).openingBalance;
+  // الرصيد الافتتاحي NULL = «ما اتسجّلش» ⇒ صفر (افتراضي، مش خطأ)؛ النص اللي فشل في القراءة هو المجهول.
+  const openingUnreadable = isAmountUnreadable(openingRaw);
+  const rows = [
+    ...invoices.map(i => ({ table: 'invoices' as const, id: String(i.id), label: 'فاتورة', raw: String((i as any).total) })),
+    ...collections.map(c => ({ table: 'collections' as const, id: String(c.id), label: 'تحصيل', raw: String((c as any).amount) })),
+    ...returns.map(r => ({ table: 'returns' as const, id: String(r.id), label: 'مرتجع', raw: String((r as any).total) }))
+  ];
+  return {
+    invoices: invoices.length,
+    collections: collections.length,
+    returns: returns.length,
+    openingBalanceUnreadable: openingUnreadable,
+    total: rows.length + (openingUnreadable ? 1 : 0),
+    rows
+  };
+}
+
+/**
+ * tip25 (حكم المالك): بند استلام تكلفته غير معروفة إلا لو جايب unitCost مقروء أكبر من صفر.
+ * سعر شراء الصنف النهارده مش تكلفة استلام فات — نفس قاعدة سطر البيع وسطر المرتجع، جدول واحد بعيد.
+ * (كان `item.unitCost != null ? ... : purchasePrice`، فاستلام قديم بلا unitCost اتقيّم بسعر
+ * النهارده 1500.00 بينما طبقته نفسها في المخزون اتقيّمت صفر — فرق 1500 على نفس المستند.)
+ */
+/**
+ * tip25 (حكم المالك، 10 ديسمبر): تعريف واحد لتكلفة الوحدة المعروفة — كل قارئ يقرأ منه.
+ * معروفة فقط لو الرقم مقروء (toAmount يوحّد «٨٠٠» و«1,200») وأكبر من صفر والبند غير موسوم
+ * costUnknown. الصفر ليس تكلفة معروفة، والنص غير المقروء («150-200») يُقرأ 0 أي مجهول.
+ */
+export function isKnownUnitCost(raw: any, costUnknownFlag?: any): boolean {
+  if (costUnknownFlag === true) return false;
+  if (raw === null || raw === undefined) return false;
+  return toAmount(raw) > 0;
+}
+
+export function receiptItemCostIsUnknown(item: any): boolean {
+  if (!item) return true;
+  // tip26 (حكم المالك، 10 ديسمبر): نفس قانون تكلفة السطر — رقم مكتوب غير صفر بيكسب الوسم.
+  // كان isKnownUnitCost بيرجّع «مجهول» لمجرد وجود الوسم ولو معاه رقم مكتوب، فيرمي التكلفة المكتوبة.
+  return readOpeningLineCost(item).kind !== 'number';
+}
+
+/**
+ * بنود استلام بتكلفة غير معروفة — تُعدّ وتُسمّى بدل ما تُقيَّم بسعر اليوم أو بصفر.
+ * الاسم يُؤخذ من السطر نفسه، وإلا من الصنف بمعرّفه (الاستلامات القديمة قد تكون بلا اسم)،
+ * وإلا فالمعرّف نفسه — عدّ بلا اسم هو نفس عطل «1 بند … بمبلغ صفر»: يقول للمحل إن هناك
+ * شيئاً ولا يدلّه عليه.
+ */
+export function getStockReceiptUnknownCostLines(
+  receipts: StockReceipt[],
+  products: Product[] = []
+): { count: number; names: string[] } {
+  const names: string[] = [];
+  let count = 0;
+  for (const rec of receipts || []) {
+    for (const item of rec.items || []) {
+      if (!receiptItemCostIsUnknown(item)) continue;
+      count += 1;
+      const productId = String((item as any).productId || '').trim();
+      const name = String((item as any).productName || '').trim()
+        || String((products || []).find(p => p && p.id === productId)?.name || '').trim()
+        || productId
+        || 'بند بلا صنف';
+      if (name && !names.includes(name)) names.push(name);
+    }
+  }
+  return { count, names };
+}
+
+
+/**
+ * tip25 (حكم المالك 17:26): الرقم المخزَّن "مقروء" لما يكون رقم محدود أو نص رقمي صريح.
+ * النص الغامض («150-200») مش رقم مقروء، والصفر المخزَّن مش قيمة متحصّلة.
+ */
+function storedMoneyIsReadable(raw: unknown): boolean {
+  if (raw == null) return false;
+  if (typeof raw === 'number') return Number.isFinite(raw);
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return false;
+    // نفس محوّل التطبيق: «١٥٠٠» و«1,500» أرقام مقروءة، و«150-200» نص غامض مش رقم
+    return !isAmountUnreadable(raw) && Number.isFinite(toAmount(raw));
+  }
+  return false;
+}
+
+/**
+ * tip25 (بند V): قيمة فاتورة الاستلام — تعريف واحد يقرأ منه كل سطح، ومعه بيان من أين جاءت القيمة.
+ *
+ * الترتيب: الإجمالي المخزَّن على المستند إن وُجد (تعبير المحل عن مستنده)، وإلا مجموع السطور.
+ * فاتورة v1 مستعادة من باكاب قديم ما فيهاش `totalValue`، فقيمتها في سطورها — وقراءة `totalValue`
+ * مباشرة على سطح تعني صفراً على مستند الملف بيقيّمه 14,000.
+ *
+ * والبند اللي تكلفته غير مقروء يُستبعد من مجموع السطور ويُعدّ ويُسمّى (`unknownLines`/`unknownNames`)،
+ * لأن قيمة مشتقة من سطور ناقصة وساكتة تُقرأ قيمة كاملة. `source` بيقول القيمة دي جاية من المستند
+ * ولا محسوبة من سطور، و`excluded` بتبقى true فقط لما يكون فيه سطر مستبعد فعلاً من القيمة المعروضة.
+ */
+export function getStockReceiptValueBreakdown(
+  rec: StockReceipt,
+  products: Product[] = []
+): { value: number | null; source: 'stored' | 'lines' | 'unknown'; unknownLines: number; unknownNames: string[]; linesValue: number; excluded: boolean } {
+  const storedTotal = toAmount(rec.totalValue);
+  const unknownNames: string[] = [];
+  let unknownLines = 0;
+  let linesValue = 0;
+  for (const item of rec.items || []) {
+    if (receiptItemCostIsUnknown(item)) {
+      unknownLines += 1;
+      const productId = String((item as any).productId || '').trim();
+      const name = String((item as any).productName || '').trim()
+        || String((products || []).find(p => p && p.id === productId)?.name || '').trim()
+        || productId;
+      if (name && !unknownNames.includes(name)) unknownNames.push(name);
+      continue;
+    }
+    linesValue += toAmount(item.unitCost) * toAmount(item.quantity);
+  }
+  // tip25 (حكم المالك 17:26، يفصل الحالتين):
+  // 1) المخزَّن رقم مقروء موجب → المستند معلوم بالقيمة المخزَّنة، والسطر الناقص/غير المقروء
+  //    يتسمّى كملاحظة ولا يغيّر القيمة (الرقم اتحسب واتكتب والسطور كانت كاملة وقتها).
+  // 2) المخزَّن نص غير مقروء أو NULL/صفر وفيه سطر بلا تكلفة → المستند مجهول كله، مش مجموع جزئي.
+  // 3) مستند بلا سطور → صفر معلوم.
+  const storedReadable = storedMoneyIsReadable((rec as any).totalValue);
+  if (storedReadable && storedTotal > 0) {
+    return { value: roundMoney(storedTotal), source: 'stored', unknownLines, unknownNames, linesValue: roundMoney(linesValue), excluded: false };
+  }
+  if (unknownLines > 0) {
+    return { value: null, source: 'unknown', unknownLines, unknownNames, linesValue: roundMoney(linesValue), excluded: true };
+  }
+  return { value: roundMoney(linesValue), source: 'lines', unknownLines, unknownNames, linesValue: roundMoney(linesValue), excluded: false };
+}
+
+/**
+ * tip25 (خطوة 1): قيمة مرتجع المندوب — تعريف واحد على شكل تعريف الاستلام بالظبط.
+ *
+ * مرتجع المندوب كان مالوش تعريف أصلاً: ستة أسطح كانت بتقرا `totalValue` خام، فمرتجع قديم
+ * مخزَّنه NULL وسطوره فيها السعر كان بيترندر صفراً — رصيد المندوب والتقارير والكشف كلهم
+ * بيقولوا رقم أقل من الحقيقة. القيمة هنا مشتقة من السطور، والمجهولة بس لو سطر مفيهوش سعر.
+ *
+ * الترتيب: المخزَّن الموجب هو اللي يتقدّم (تعبير المحل عن مستنده)، وإلا مجموع السطور.
+ * سطر سعره غير مقروء (أو صفر) يُستبعد ويُعدّ ويُسمّى، ولا يُقرأ صفراً ولا يُقاس بسعر اليوم.
+ */
+export function repReturnItemValueIsUnknown(item: any): boolean {
+  if (!item) return true;
+  const raw = (item as any).unitPrice;
+  if ((item as any).costUnknown === true) return true;
+  if (raw === null || raw === undefined) return true;
+  if (typeof raw === 'string' && raw.trim() === '') return true;
+  const n = toAmount(raw);
+  return !Number.isFinite(n) || n <= 0;
+}
+
+export function getRepresentativeReturnValueBreakdown(
+  ret: RepresentativeReturn,
+  products: Product[] = []
+): { value: number | null; source: 'stored' | 'lines' | 'unknown'; unknownLines: number; unknownNames: string[]; linesValue: number; excluded: boolean } {
+  const storedTotal = toAmount(ret.totalValue);
+  const unknownNames: string[] = [];
+  let unknownLines = 0;
+  let linesValue = 0;
+  for (const item of ret.items || []) {
+    if (repReturnItemValueIsUnknown(item)) {
+      unknownLines += 1;
+      const productId = String((item as any).productId || '').trim();
+      const name = String((item as any).productName || '').trim()
+        || String((products || []).find(p => p && p.id === productId)?.name || '').trim()
+        || productId
+        || 'بند بلا صنف';
+      if (name && !unknownNames.includes(name)) unknownNames.push(name);
+      continue;
+    }
+    linesValue += toAmount((item as any).unitPrice) * toAmount(item.quantity);
+  }
+  // tip25 (حكم المالك 17:26): نفس الترتيب — المخزَّن المقروء الموجب يتقدّم ويبقى المستند معلوم،
+  // والغياب/النص الغامض مع سطر بلا سعر يخلّي المستند مجهولاً كله، ومستند بلا سطور صفر معلوم.
+  const storedReadable = storedMoneyIsReadable((ret as any).totalValue);
+  if (storedReadable && storedTotal > 0) {
+    return { value: roundMoney(storedTotal), source: 'stored', unknownLines, unknownNames, linesValue: roundMoney(linesValue), excluded: false };
+  }
+  if (unknownLines > 0) {
+    return { value: null, source: 'unknown', unknownLines, unknownNames, linesValue: roundMoney(linesValue), excluded: true };
+  }
+  return { value: roundMoney(linesValue), source: 'lines', unknownLines, unknownNames, linesValue: roundMoney(linesValue), excluded: false };
+}
+
+/** قيمة مرتجع المندوب — غلاف حول التعريف الواحد */
+export function getRepresentativeReturnValue(ret: RepresentativeReturn, products: Product[] = []): number | null {
+  return getRepresentativeReturnValueBreakdown(ret, products).value;
+}
+
+/** قيمة فاتورة الاستلام — غلاف حول التعريف الواحد، عشان ما يبقاش فيه تعريفين يتباعدوا */
+export function getStockReceiptValue(rec: StockReceipt, products: Product[] = []): number | null {
+  return getStockReceiptValueBreakdown(rec, products).value;
+}
+
+/**
+ * رصيد المندوب (موجب = مستحق للمندوب على المحل)
+ * المعادلة الموحدة: البضاعة المستلمة - مرتجعات المندوب - المدفوعات
+ */
+export function getRepresentativeBalance(repId: string, data: AccountingDataSlice) {
+  const receipts = (data.stockReceipts || []).filter(s => s.representativeId === repId);
+  const returns = (data.representativeReturns || []).filter(r => r.representativeId === repId);
+  const payments = (data.payments || []).filter(p => p.representativeId === repId);
+
+  const receivedValues = receipts.map((rec) => getStockReceiptValue(rec, data.products));
+  const receivedValue = receivedValues.reduce((s: number, v) => s + (typeof v === 'number' ? v : 0), 0);
+  // tip25 (خطوة 1): قيمة المرتجع من التعريف الواحد، لا من totalValue خام
+  const returnedValues = returns.map((r) => getRepresentativeReturnValue(r, data.products));
+  const returnedValue = roundMoney(returnedValues.reduce((s: number, v) => s + (typeof v === 'number' ? v : 0), 0));
+  const paid = sumAmounts(payments, p => p.amount);
+  // R-048: دفعة غير مقروءة تُعدّ وتُسمّى، لا ترفع الرصيد صامتًا.
+  const unknownPayments = payments.filter(p => isAmountUnreadable((p as any).amount)).length;
+  // N2-17: رصيد افتتاحي للمندوب/المورد (موجب = مستحق له على المحل).
+  const repRow = ((data as any).representatives || []).find((r: any) => String(r?.id || '') === String(repId));
+  const openingBalance = roundMoney(toAmount(repRow?.openingBalance));
+
+  return {
+    receivedValue: roundMoney(receivedValue),
+    unknownReceipts: receivedValues.filter((v) => typeof v !== 'number').length,
+    unknownReturns: returnedValues.filter((v) => typeof v !== 'number').length,
+    unknownPayments,
+    openingBalance,
+    returnedValue: roundMoney(returnedValue),
+    paid: roundMoney(paid),
+    balance: roundMoney(openingBalance + receivedValue - returnedValue - paid)
+  };
+}
+
+/**
+ * تكلفة فاتورة واحدة — من `costAtSale` وقت البيع فقط، بلا أي سقوط لسعر شراء الصنف.
+ *
+ * tip25 (حكم المالك): سعر شراء اليوم مش تكلفة بيع فات. بند بلا `costAtSale` تكلفته مجهولة:
+ * يُعدّ ويُسمّى في `unknownCostLines` ويُستبعد من الربح المعروف، ولا يُقدَّر بصفر ولا بسعر
+ * الشراء الحالي. التعريف واحد: `isLineCostUnknown` — نفس ما بيعدّ السطور المجهولة ويستبعدها.
+ * (الكومنت القديم كان بيوصف fallback لسعر الشراء؛ الجسم تحته ما بيعملوش من tip25.)
+ */
+export function getInvoiceCost(inv: Invoice, products: Product[]): number {
+  // tip25 (حكم المالك): سعر شراء اليوم مش تكلفة بيع فات — في أي دالة وعلى أي مسار.
+  // بند بلا costAtSale تكلفته مجهولة: ما تُقدَّرش بسعر الشراء الحالي ولا بصفر معلوم،
+  // ويُستبعد ويُسمّى في unknownCostLines. (كان fallback لسعر الشراء، وده اللي كان
+  // بيطلّع تكلفة 750 لفاتورة قديمة 5×200 وسعر شراء النهارده 150.)
+  // تعريف واحد: نفس isLineCostUnknown الذي يعدّ السطور المجهولة ويستبعدها من الربح المعروف
+  return (inv.items || []).reduce((sum, item) => {
+    if (isLineCostUnknown(item)) return sum;
+    return sum + toAmount(item.costAtSale) * toAmount(item.quantity);
+  }, 0);
+}
+
+/**
+ * tip25: هل المرتجع مجهول التكلفة؟ الوسم ممكن يكون على المرتجع أو على بنوده.
+ * البنود محفوظة في items_json، فالوسم بيعيش لفة الحفظ/التحميل حتى لو جدول المرتجعات مافيهوش عمود ليه.
+ */
+export function returnCostIsUnknown(ret: Return): boolean {
+  if ((ret as any).costUnknown) return true;
+  // tip30: بنود المرتجع التالفة (`dataDamaged`) مش دليل على تكلفة معروفة. المجموع المخزَّن
+  // رقم مكتوب، لكن البنود اللي تفسّره مش موجودة — فالقارئ بيقول «مجهول» زي ما العدّاد بيقول،
+  // بدل ما سطر واحد ياخد حكمين. (r2: بنود `[]` سليمة ⇒ تفضل معروفة.)
+  if ((ret as any).dataDamaged === true) return true;
+  return (ret.items || []).some((it: any) => it && it.costUnknown === true);
+}
+
+/**
+ * تكلفة مرتجع عميل — بترجّع `{ cost, unknown }` مش رقماً.
+ * الشكل ده مقصود (tip30-mب-ج): رقم مجرّد معناه «تكلفة معروفة»، فأي منادي بيجمعه في إجمالي
+ * بيحوّل المجهول صفراً معلوم. الوسم المرفوع ⇒ `cost: 0` و`unknown: true`، والمنادي يستبعد
+ * ويسمّي بدل ما يجمع.
+ * **تصحيح (١١ ديسمبر):** كان مكتوب هنا «tip25 (حكم المالك): لا سقوط لسعر شراء اليوم» — وده **ادعاء
+ * بلا مصدر**: بحث في سجل رسائل المالك (٢٣ نوفمبر ← ١١ ديسمبر) ما لقيش حكم بالكلام ده، والمعامل
+ * `_products` نفسه مكانش مستخدم في الدالة أصلاً. الحكم الحقيقي (المالك، ١١ ديسمبر): تكلفة المرتجع
+ * بسعر الشراء على الصنف — **وقت الشراء لو متسجل**، وإلا **سعر النهاردة بوسم «تقديري»**، والتقديري
+ * ما يتحسبش رقم مؤكد في الربح. **اللي منفَّذ ومقيس:** مفيش سقوط لسعر شراء النهاردة — لا في
+ * `getInvoiceCost` ولا في `isLineCostUnknown` (الصفر مش تكلفة). **واللي لسه مش منفَّذ:** النص التاني
+ * بس — سعر النهاردة **موسوم «تقديري»** وخارج الربح المؤكد، ومحتاج حقل `costEstimated` على السطر +
+ * استبعاده من الربح + وسمه على الشاشة والورق (المعيار: `PHASE4-ACCEPTANCE-CRITERIA.md` §١٩).
+ * لحد ما يتنفذ، المجهول بيفضل مجهولاً — ومفيش صفر تقديري صامت، ومفيش fallback لسعر النهاردة.
+ * المرتجع المختلط تُقيَّم بنوده المعروفة وتُسمّى المجهولة (نفس getInvoiceCost).
+ */
+export function getReturnCost(ret: Return, _products: Product[] = []): { cost: number; unknown: boolean } {
+  const items = ret.items || [];
+  if (items.length === 0) {
+    // بلا بنود: الرقم الوحيد المتاح هو totalCost — ويبقى مجهولاً لو المرتجع موسوم مجهولاً،
+    // حتى لو الرقم مكتوب (500 مثلاً). الكتابة الموسومة مش دليل على التكلفة.
+    if (returnCostIsUnknown(ret)) return { cost: 0, unknown: true };
+    // tip30: خلية مخزَّنة NULL أو مقروءة كلاماً ⇒ مجهول، مش صفر. أما **غياب الحقل** من الكائن
+    // فمش حكم قراءة: القارئ (db.cjs:1316) بيوسم المرتجع القديم `costUnknown` لما `total_cost`
+    // يكون NULL وبنوده [] — فالوسم هو اللي بيحكم، وغياب الحقل في كائن مبني باليد ما يقلبش
+    // رقم شاشة اتقبل (قياس: صف العميل كان بيطلع ١٠٠٠ بدل ٥٠٠ على مرتجع بلا حقل تكلفة).
+    if (ret.totalCost === null || (ret as any).totalCostUnreadable === true) {
+      return { cost: 0, unknown: true };
+    }
+    // §٢٠: الصفر مش تكلفة معروفة. مرتجع بلا بنود وتكلفته صفر مفيهوش حاجة تثبت إن الصفر تكلفة
+    // حقيقية، فبيتعامل مجهولاً ويُعدّ ويُسمّى بدل ما يدخل الربح المعروف كأنه رقم.
+    // §٢٠ (حكم القارئ، ١١ ديسمبر): الإصلاح في **القارئ** (`electron/db.cjs` — الصفر بلا بنود وبلا
+    // وسم بيوصل هنا موسوماً)، مش هنا. الدالة دي بتستقبل كائنات مبنية باليد في تستات قائمة، وغياب
+    // الحقل من كائن مبني باليد مش حكم قراءة — قياس موثَّق: صف العميل طلع ١٠٠٠ بدل ٥٠٠ لما اعتبرناه مجهولاً.
+    // H864: نص غير مقروء في `totalCost` كان بيتحوّل صفر «معلوم» عند حدّ القراية.
+    // المجهول يفضل مجهولاً، مش صفر.
+    if (isAmountUnreadable(ret.totalCost)) return { cost: 0, unknown: true };
+    return { cost: toAmount(ret.totalCost), unknown: false };
+  }
+  const cost = items.reduce((sum, item) => {
+    if (isLineCostUnknown(item)) return sum;
+    return sum + toAmount(item.costAtSale) * toAmount(item.quantity);
+  }, 0);
+  // tip30: سطور كلها موسومة ومفيش ولا سطر معروف ⇒ مفيش رقم. الرجوع بـ`{0, false}` بيقول
+  // «تكلفتها صفر» بينما الوسم بيقول «مش عارفها» — نفس السطر بحكمين.
+  if (items.every((item) => isLineCostUnknown(item))) return { cost: 0, unknown: true };
+  return { cost, unknown: false };
+}
+
+/**
+ * tip25 (الجولة الثانية، بند 3): مطابقة كميات الطبقات مع رصيد الصنف.
+ * الرصيد والطبقات مصدران لنفس الحقيقة؛ إن اختلفا فالمحل يرى رقماً في الشاشة ورقماً في
+ * التكلفة بلا أن يدري. هنا يُقاس الفرق ويُسمّى صنفاً صنفاً — قبل أي تغيير في السلوك.
+ */
+/**
+ * tip30-١٣ (حكم المالك، 11 ديسمبر): وحدات مستندات أول المدة اللي **مالهاش طبقة**. الرصيد المعدود
+ * بيعدّها (هي على الرف فعلاً)، والطبقات مابتعدهاش، فمطابقة الرصيد مع الطبقات كانت بترمي إنذار
+ * كاذب على كل مستند من النوع ده — وإنذار كاذب بيعوّد المحاسب على تجاهل الإنذارات.
+ */
+export function getOpeningDocUnitsWithoutLayers(
+  openingDocs: any[] | undefined,
+  layers: any[] | undefined,
+  products?: any[]
+): Map<string, number> {
+  // ١٢ ديسمبر (قارئ الاستخدام): طبقة أول المدة بتتكتب بـ`receiptId = 'opening:' + doc.id`
+  // (openingInventory.ts:558)، والمقارنة كانت بـ`doc.id` وحده — فالمطابقة ما كانتش بتحصل أبداً،
+  // وكل وحدات المستند المعتمد كانت بتنضاف فوق الطبقات الحقيقية في getStockLayerDrift،
+  // والإنذار الكاذب «رصيد 40 وطبقاته 80» كان بيطبع في ورقة التكلفة كمان.
+  const layerDocKey = (receiptId: unknown) => String(receiptId || '').replace(/^opening:/, '');
+  const keys = new Set((layers || []).map((l) => `${layerDocKey((l as any)?.receiptId)}|${String((l as any)?.productId || '')}`));
+  const out = new Map<string, number>();
+  for (const d of openingDocs || []) {
+    if (!d || !d.id || (d.status && d.status !== 'approved')) continue;
+    for (const it of (d.items || [])) {
+      const pid = String(it?.productId || '');
+      if (!pid) continue;
+      if (keys.has(`${String(d.id)}|${pid}`)) continue;
+      const qty = Number(it?.quantity) || 0;
+      if (!(qty > 0)) continue;
+      out.set(pid, (out.get(pid) || 0) + qty);
+    }
+  }
+  // R-061: وحدات مستند بيعت كلها لا تُضاف — السقف هو فجوة الرصيد عن الطبقات فعلاً.
+  if (products && products.length) {
+    const layerQty = new Map<string, number>();
+    for (const l of layers || []) {
+      const pid = String((l as any)?.productId || '');
+      if (pid) layerQty.set(pid, (layerQty.get(pid) || 0) + toAmount((l as any)?.quantity));
+    }
+    for (const [pid, qty] of [...out]) {
+      const prod = products.find((x: any) => String(x?.id || '') === pid);
+      if (!prod) continue;
+      const gap = Math.max(0, toAmount(prod.currentStock) - (layerQty.get(pid) || 0));
+      if (gap <= 0.000001) out.delete(pid);
+      else if (qty > gap) out.set(pid, gap);
+    }
+  }
+  return out;
+}
+
+export function getStockLayerDrift(
+  products: Product[] = [],
+  layers: any[] = [],
+  options: { docUnitsByProduct?: Map<string, number>; explainedShortfallByProduct?: Map<string, number> } = {}
+): {
+  products: number;
+  totalDifference: number;
+  rows: Array<{ productId: string; name: string; currentStock: number; layerQuantity: number; difference: number; explainedShortfall?: number }>;
+  /** tip25: طبقات لصنف اتمسح — كانت خارج المطابقة تماماً لأن الحلقة كانت على الأصناف وحدها */
+  orphanLayers: Array<{ productId: string; quantity: number }>;
+  orphanQuantity: number;
+  /** وحدات مستندات أول المدة اللي مالهاش طبقة — داخلة في المقارنة ومسمّاة */
+  docOnlyUnits: number;
+} {
+  const byProduct = new Map<string, number>();
+  for (const l of layers || []) {
+    const id = String((l as any)?.productId || '');
+    if (!id) continue;
+    byProduct.set(id, (byProduct.get(id) || 0) + (Number((l as any)?.quantity) || 0));
+  }
+  let docOnlyUnits = 0;
+  for (const [id, qty] of options.docUnitsByProduct || []) {
+    byProduct.set(id, (byProduct.get(id) || 0) + (Number(qty) || 0));
+    docOnlyUnits += Number(qty) || 0;
+  }
+  const rows: Array<{ productId: string; name: string; currentStock: number; layerQuantity: number; difference: number; explainedShortfall?: number }> = [];
+  let totalDifference = 0;
+  for (const p of products || []) {
+    const id = String((p as any)?.id || '');
+    const stock = roundMoney(Number((p as any)?.currentStock) || 0);
+    const layerQuantity = roundMoney(byProduct.get(id) || 0);
+    const difference = roundMoney(stock - layerQuantity);
+    // قرار المالك (١١/١٢): البيع الزيادة مسموح، فالرصيد ينزل تحت الطبقات. النقص المسجَّل وقت
+    // البيع **يفسّر** الفرق، وما يبقاش انحرافاً — وإلا العلامة تصرخ على حالة إحنا قصدناها
+    // والفرق الحقيقي يغرق في الضوضاء. الفرق اللي مالوش تفسير يفضل انحرافاً بعلامته.
+    const explained = roundMoney(Math.max(0, Number((options.explainedShortfallByProduct || new Map()).get(id)) || 0));
+    const unexplained = explained > 0 && difference < 0
+      ? roundMoney(Math.min(0, difference + explained))
+      : difference;
+    if (Math.abs(unexplained) < 0.00005) continue;
+    totalDifference = roundMoney(totalDifference + unexplained);
+    rows.push({ productId: id, name: String((p as any)?.name || id), currentStock: stock, layerQuantity, difference: unexplained, ...(explained > 0 ? { explainedShortfall: explained } : {}) });
+  }
+  // tip25 (حمرة p2-stock-layer-drift/D3): الحلقة فوق كانت على الأصناف، فطبقة صنف اتمسح ما كانتش
+  // بتظهر في التقرير خالص — لا في العدّ ولا في الفرق. الكمية موجودة على الرف والصنف مش موجود،
+  // وده بالظبط اللي لازم يُسمّى بدل ما يختفي.
+  const knownProductIds = new Set((products || []).map(p => String((p as any)?.id || '')));
+  const orphanRows: Array<{ productId: string; quantity: number }> = [];
+  let orphanQuantity = 0;
+  for (const [productId, quantity] of byProduct) {
+    if (knownProductIds.has(productId)) continue;
+    const q = roundMoney(quantity);
+    if (Math.abs(q) < 0.00005) continue;
+    orphanRows.push({ productId, quantity: q });
+    orphanQuantity = roundMoney(orphanQuantity + q);
+  }
+  return { products: rows.length, totalDifference, rows, orphanLayers: orphanRows, orphanQuantity, docOnlyUnits: roundMoney(docOnlyUnits) };
+}
+
+/** ملخص الأرباح الموحد لفترة معينة */
+/**
+ * AG-P2-M4: تكلفة البند غير معروفة (لا costAtSale ولا سعر شراء للصنف).
+ * البيع بتكلفة غير معروفة لا يُقرأ ربحاً كاملاً — يُعرض على أنه غير معروف ويُحسب على حدة.
+ */
+/**
+ * tip25-ج: أسطر فاتورة سعرها غير مقروء — تُعدّ وتُسمّى، وإجماليها غير معروف.
+ * السطر الموسوم `priceUnreadable` أو الذي سعره نص لا يُقرأ كمعدَّل يدخل هنا؛ الحكم واحد للشاشة
+ * والورقة والمجاميع، لا ثلاث نسخ تتباعد.
+ */
+export function getInvoiceUnreadablePriceLines(invoice: any): { count: number; names: string[]; totalUnreadable: boolean } {
+  const names: string[] = [];
+  let count = 0;
+  for (const item of (invoice && invoice.items) || []) {
+    if (!item) continue;
+    const flagged = item.priceUnreadable === true;
+    const textPrice = typeof item.unitPrice === 'string' && !(toAmount(item.unitPrice) > 0) && String(item.unitPrice).trim() !== '';
+    if (!flagged && !textPrice) continue;
+    count += 1;
+    const name = String(item.productName || '').trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return { count, names, totalUnreadable: count > 0 || (invoice && invoice.priceUnreadable === true) };
+}
+
+export function isLineCostUnknown(item: any, _product?: Product | null): boolean {
+  // tip25 (حكم المالك، 10 ديسمبر): تعريف واحد للتكلفة المعروفة، وكل الدوال بتقرأ منه:
+  // التكلفة معروفة فقط لو costAtSale رقم منتهٍ أكبر من صفر، والبند غير موسوم costUnknown.
+  // الوسم وحده يكفي للحكم بالجهل مهما قال costAtSale؛ والصفر ليس تكلفة معروفة — لأن مسار
+  // الكتابة نفسه بيكتب costAtSale: 0 مع الوسم لما التكلفة مجهولة، وسطر صفر بلا وسم هو
+  // بالظبط اللي البج بيكتبه. الخطأ في اتجاه «مجهول» ظاهر وآمن؛ الخطأ في اتجاه «معروف»
+  // ربح كامل صامت على بضاعة ما نعرفش تكلفتها.
+  if (!item) return true;
+  if (item.costUnknown === true) return true;
+  const atSale = item.costAtSale;
+  if (atSale === null || atSale === undefined) return true;
+  // toAmount يوحّد الأرقام العربية وفواصل الآلاف («٨٠٠» = 800)، و«150-200» و«غير محدد» تُقرأ 0
+  // أي مجهولة. الرقم الصريح وحده يعدّ التكلفة معروفة، وبشرط أكبر من صفر.
+  return !(toAmount(atSale) > 0);
+}
+
+/**
+ * AG-P2-M75: تكلفة **مقدَّرة** — رقم موجود لكنه مش مقاس: كمية ملهاش طبقة ولا فاتورة شراء،
+ * اتقيّمت بسعر وقت البيع (سعر شراء الصنف) عشان السطر ما يقعدش بلا رقم.
+ *
+ * الفرق عن المجهول: المجهول مفيهوش رقم، والمقدَّر فيه رقم **مش مؤكد** — فالربح المؤكد بيستبعده
+ * وبيسمّيه، بدل ما الصفر يمسح الرقم (قاعدة المالك: الكتابة عمرها ما تستبدل نصاً مخزَّناً بصفر)
+ * وبدل ما التقدير يتقرا تكلفة مقاسة.
+ */
+export function isLineCostEstimated(item: any): boolean {
+  if (!item || (item as any).costEstimated !== true) return false;
+  return !isLineCostUnknown(item);
+}
+
+/**
+ * AG-P2-س5: بنود البيع والمرتجع اللي تكلفتها غير معروفة — عددها وأسماء أصنافها.
+ * الورقة المطبوعة لازم تسمّي اللي استبعدته من تكلفة المبيعات: محاسب بيقرأ 200.00 مش عارف
+ * إذا كانت التكلفة غطّت كل سطر بيع ولا لأ، مش محاسب مطمَّن.
+ */
+export function getUnknownCostSaleLines(
+  invoices: Invoice[],
+  returns: Return[],
+  products: Product[]
+): { count: number; names: string[]; value: number; unreadableCount: number; unreadableNames: string[] } {
+  const names: string[] = [];
+  let count = 0;
+  let value = 0;
+  // ١١ ديسمبر (كسر المدقق على tip34): الفاتورة اللي مبلغها غير مقروء بتخرج من تكلفة المبيعات
+  // كلها (إيرادها وتكلفتها)، وكانت بتخرج **بلا ما تتسمّى** — فالورق يقول «لا سطور مستبعدة»
+  // وهو مستبعد. دلوقتي بتتعدّ وتتسمّى برقمها في سطر لوحدها، لأن سببها مختلف: مش تكلفة مجهولة،
+  // دي ورقة كاملة ما تتقراش.
+  let unreadableCount = 0;
+  const unreadableNames: string[] = [];
+  const addUnreadable = (raw?: string) => {
+    const name = String(raw || '').trim();
+    if (name && !unreadableNames.includes(name)) unreadableNames.push(name);
+  };
+  const addName = (raw?: string) => {
+    const name = String(raw || '').trim();
+    if (name && !names.includes(name)) names.push(name);
+  };
+  for (const inv of invoices) {
+    if (invoiceHasUnreadableAmount(inv)) {
+      unreadableCount += 1;
+      addUnreadable((inv as any).number || (inv as any).id);
+      continue;
+    }
+    // tip30-٢: المستند اللي بنوده لا تُقرأ تكلفته غير معروفة كسطر بلا تكلفة — يُعدّ ويُسمّى
+    // برقمه ومبلغه، وإلا طبع الورق «لا سطور مستبعدة» وهو مستبعد.
+    if ((inv as any).dataDamaged === true) {
+      count += 1;
+      value += toAmount((inv as any).total);
+      addName((inv as any).number || (inv as any).id);
+      continue;
+    }
+    for (const item of inv.items || []) {
+      const product = products.find(p => p.id === item.productId);
+      if (!isLineCostUnknown(item, product)) continue;
+      count += 1;
+      addName((item as any).productName || (product ? product.name : ''));
+    }
+  }
+  for (const ret of liveReturns(returns)) {
+    if (returnHasUnreadableAmount(ret)) {
+      unreadableCount += 1;
+      addUnreadable((ret as any).number || (ret as any).id);
+      continue;
+    }
+    if ((ret as any).dataDamaged === true) {
+      count += 1;
+      value += toAmount((ret as any).total);
+      addName((ret as any).number || (ret as any).id);
+      continue;
+    }
+    // tip25: البند المجهول وحده يُعدّ ويُسمّى — بند معروف في مرتجع موسوم ليس مجهولاً
+    for (const item of ret.items || []) {
+      if (!isLineCostUnknown(item)) continue;
+      count += 1;
+      value += toAmount((item as any).total);
+      addName((item as any).productName);
+    }
+  }
+  return { count, names, value: roundMoney(value), unreadableCount, unreadableNames };
+}
+
+/**
+ * التكلفة المخزَّنة على السطر **صفر أو غائبة** — لا نص غير مقروء (الحالة دي مسمّاة لوحدها في
+ * `collectUnreadableAmounts`، وعلاجها مختلف: تصحيح نص مش إدخال رقم).
+ */
+function storedCostIsZero(item: any): boolean {
+  if (!item) return false;
+  const raw = (item as any).costAtSale;
+  if (raw === null || raw === undefined) return true;
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw === 0;
+  if (typeof raw === 'string') {
+    if (raw.trim() === '') return true;
+    if (isAmountUnreadable(raw)) return false;
+    return toAmount(raw) === 0;
+  }
+  return false;
+}
+
+/**
+ * AG-P2-M88 (قرار المالك، ١٢ ديسمبر): **إيراد الفاتورة من قارئ واحد**.
+ *
+ * العيب المقيس: جدول العملاء (الأكثر شراءً) كان بيجمع `inv.total` خاماً، وجدول الأصناف (الأكثر
+ * مبيعاً) كان بيوزّع الإيراد على السطور بنسبة `total/subtotal` — ففاتورة مبلغها نص غير مقروء كانت
+ * تطلع **40.00** في جدول العملاء و**160.00** في جدول الأصناف لنفس الشهر (فرق 120.00).
+ *
+ * الحكم واحد مع `getProfitSummary`: الفاتورة اللي مبلغها غير مقروء مستبعدة من الإيراد كله ومسمّاة،
+ * والفاتورة المقروءة إيرادها `total` (أو `subtotal` لو الطالب بيحسب قبل الخصم) — والصنف بياخد
+ * نصيبه من **نفس** الرقم، مش من جمع سطوره.
+ */
+export function getInvoiceRevenue(
+  inv: Invoice,
+  basis: 'after_discount' | 'before_discount' = 'after_discount'
+): { value: number | null; unreadable: boolean } {
+  if (!inv) return { value: null, unreadable: true };
+  if (invoiceHasUnreadableAmount(inv)) return { value: null, unreadable: true };
+  const raw = basis === 'before_discount' ? (inv as any).subtotal : (inv as any).total;
+  return { value: toAmount(raw), unreadable: false };
+}
+
+/**
+ * AG-P2-M70 (تقرير ١٢ ديسمبر): بنود البيع والمرتجع اللي **التكلفة المخزَّنة عليها صفر** —
+ * العدد والأسماء وقيمة مبيعاتها، مقسومة إلى موسومة `costUnknown` وغير موسومة.
+ *
+ * العيب اللي بيقفله العدّاد: بند تكلفته صفر بيدخل الحساب كأنه ربح كامل — فالربح يطلع أعلى من
+ * الحقيقي بلا ما حد يسمّي البند. القارئ (`isLineCostUnknown`) بيعامل الصفر «مش تكلفة معروفة»،
+ * فالبند بيخرج من الربح المؤكد — لكن المحل ما كانش يشوف **كام بند** ولا **أنهي صنف** ولا
+ * **قد إيه مبيعات** واقفة على صفر. العدّاد ده بيسمّيهم على صفحة الأرباح.
+ *
+ * والقسمة مقصودة: الصف اللي **مش** موسوم هو الأخطر — صفر مخزَّن يقراه أي قارئ بسيط «تكلفة
+ * معروفة» (ربح كامل)، والوسم هو اللي بيمنع ده.
+ */
+export function getZeroCostSaleLines(
+  invoices: Invoice[] = [],
+  returns: Return[] = [],
+  products: Product[] = []
+): { count: number; stamped: number; unstamped: number; salesValue: number; names: string[] } {
+  const names: string[] = [];
+  let count = 0;
+  let stamped = 0;
+  let unstamped = 0;
+  let salesValue = 0;
+  const add = (item: any) => {
+    if (!item || !storedCostIsZero(item)) return;
+    count += 1;
+    if (item.costUnknown === true) stamped += 1;
+    else unstamped += 1;
+    salesValue += toAmount(item.total);
+    const name = String(item.productName || '').trim()
+      || String((products || []).find(p => p && p.id === item.productId)?.name || '').trim();
+    if (name && !names.includes(name)) names.push(name);
+  };
+  for (const inv of invoices || []) {
+    // المستند اللي مبلغه غير مقروء أو بنوده تالفة مسمّى في مكانه — ما يتعدّش مرتين بحكم تاني
+    if (invoiceHasUnreadableAmount(inv) || (inv as any).dataDamaged === true) continue;
+    for (const item of inv.items || []) add(item);
+  }
+  for (const ret of liveReturns(returns)) {
+    if (returnHasUnreadableAmount(ret) || (ret as any).dataDamaged === true) continue;
+    for (const item of ret.items || []) add(item);
+  }
+  return { count, stamped, unstamped, salesValue: roundMoney(salesValue), names };
+}
+
+/**
+ * AG-P2 (حكم المراجع 10:45): سجل فيه حقل مالي واحد غير مقروء يُستبعد من الإجمالي الذي كان سيدخله
+ * بالكامل — إيراده وتكلفته معاً. عدّ تكلفته على إيراد صفر يختلق خسارة، والخسارة أسوأ من لا رقم.
+ */
+export function invoiceHasUnreadableAmount(inv: Invoice): boolean {
+  const vals: unknown[] = [(inv as any).subtotal, (inv as any).discount, (inv as any).total];
+  for (const it of inv.items || []) vals.push((it as any).unitPrice, (it as any).total);
+  return vals.some(v => isAmountUnreadable(v));
+}
+
+export function returnHasUnreadableAmount(ret: Return): boolean {
+  // tip30: **إجمالي المرتجع** هو الحقل اللي الغياب فيه مش صفر — NULL ⇒ مجهول (مقاس: ٣٠٠ ⇒
+  // قيمة المرتجعات ٠٫٠٠ وصافي الربح ٩٠٠ بلا سطر). `refundAmount` الغائب فيها معناه صفر
+  // (الاسترداد مش إجباري)، فما ينفعش يتحوّل مجهولاً وإلا كل مرتجع قديم بيتستبعد.
+  if (isAmountMissing((ret as any).total)) return true;
+  const vals: unknown[] = [(ret as any).total, (ret as any).refundAmount];
+  for (const it of ret.items || []) vals.push((it as any).unitPrice, (it as any).total);
+  return vals.some(v => isAmountUnreadable(v));
+}
+
+export function collectionHasUnreadableAmount(col: Collection): boolean {
+  return isAmountUnreadable((col as any).amount);
+}
+
+/**
+ * PC-013 (تصحيح ١٥ ديسمبر بعد قياس المدقق): **المحصَّل على فاتورة** = مجموع التحصيلات المربوطة
+ * بالفاتورة دي (`invoiceId`)، مش حقل على الفاتورة.
+ *
+ * العيب المقيس: سقف «المسترد ≤ المحصَّل» كان بيقرا `invoice.paidAmount` — حقل **مش موجود** لا على
+ * نوع `Invoice` ولا في جدول `invoices` (الدفع بيتسجل في `collections` بس). النتيجة: المحصَّل
+ * دايماً صفر، فمرتجع بكاش على فاتورة مدفوعة كان بيترفض («المسترد 100 أكبر من المحصَّل 0») —
+ * يعني السقف قفل باب المرتجعات النقدية كلها بدل ما يمنع الكاش الزيادة.
+ *
+ * نفس تعريف الورق: `invoicePrint` بيحسب «المدفوع على الفاتورة» من التحصيلات المربوطة بالفاتورة.
+ * التحصيل غير المقروء ما بيتحسبش صفراً بالصمت — بيتعدّ ويُسمّى، والبوابة بتقول للمحل إن فيه
+ * مبلغ مش مقروء مش داخل الحساب.
+ */
+export function collectedOnInvoice(
+  invoiceId: string,
+  collections: Collection[] = []
+): { total: number; unreadable: number } {
+  const id = String(invoiceId || '');
+  let total = 0;
+  let unreadable = 0;
+  if (!id) return { total: 0, unreadable: 0 };
+  for (const c of collections || []) {
+    if (!c || String((c as any).invoiceId || '') !== id) continue;
+    if (collectionHasUnreadableAmount(c)) { unreadable++; continue; }
+    total += Number((c as any).amount) || 0;
+  }
+  return { total: Math.round(total * 100) / 100, unreadable };
+}
+
+/**
+ * AG-P2: مبلغ مخزَّن لا يُقرأ («غير محدد»، «150-200») لا يُحسب صفراً — يُعدّ ويُسمّى، ويُستبعد من
+ * الأرباح والأرصدة كأنه مجهول. الدالة تعدّ كل حقل على حدة، فنصان غير مقروءين = اثنان.
+ */
+/**
+ * R-008: «المتبقي على الفاتورة» تعريف واحد لكل سطح (تعديل/طباعة/قائمة/تحصيل/مخاطر):
+ * الإجمالي − المحصَّل المرتبط − صافي المرتجعات السارية على الفاتورة + المسترد نقدًا عليها.
+ * السالب = رصيد دائن للعميل على هذه الفاتورة.
+ */
+export function invoiceRemaining(
+  inv: { id?: unknown; total?: unknown },
+  collections: Collection[] = [],
+  returns: Return[] = []
+): { remaining: number; credit: number; linkedPaid: number; returnsNet: number; refunds: number; unreadable: number } {
+  const id = String((inv as any)?.id || '');
+  const linked = collectedOnInvoice(id, collections || []);
+  let returnsNet = 0; let refunds = 0; let unreadable = linked.unreadable;
+  for (const r of liveReturns(returns || [])) {
+    if (String((r as any)?.invoiceId || '') !== id) continue;
+    if (returnHasUnreadableAmount(r as any)) { unreadable += 1; continue; }
+    returnsNet += toAmount((r as any).total);
+    refunds += toAmount((r as any).refundAmount);
+  }
+  const remaining = roundMoney(toAmount((inv as any)?.total) - linked.total - returnsNet + refunds);
+  return {
+    remaining,
+    credit: remaining < -0.004 ? roundMoney(-remaining) : 0,
+    linkedPaid: linked.total,
+    returnsNet: roundMoney(returnsNet),
+    refunds: roundMoney(refunds),
+    unreadable
+  };
+}
+
+export function collectUnreadableAmounts(
+  invoices: Invoice[] = [],
+  returns: Return[] = [],
+  data: { collections?: Collection[]; customers?: Customer[]; products?: Product[] } = {}
+): Array<{ table: string; id: string; field: string; raw: string }> {
+  const out: Array<{ table: string; id: string; field: string; raw: string }> = [];
+  const take = (table: string, id: unknown, field: string, raw: unknown, missingIsUnknown = false) => {
+    // tip30: الخلية **الغائبة** (NULL) بتتسمّى «غير مخزَّن» في الحقول اللي الغياب فيها مش صفر
+    // (إجمالي المرتجع). باقي الحقول زي ما هي: الغياب فيها مش قراءة فاشلة، والتستات المقاسة
+    // على الأرباح والورق بتحسبها صفراً من زمان — ما بغيّرش حكمها في نفس الليلة.
+    if (missingIsUnknown && isAmountMissing(raw)) { out.push({ table, id: String(id), field, raw: 'غير مخزَّن' }); return; }
+    if (isAmountUnreadable(raw)) out.push({ table, id: String(id), field, raw: String(raw) });
+  };
+  for (const inv of invoices) {
+    take('invoices', inv.id, 'subtotal', (inv as any).subtotal);
+    take('invoices', inv.id, 'discount', (inv as any).discount);
+    take('invoices', inv.id, 'total', (inv as any).total);
+    (inv.items || []).forEach((it: any, i: number) => {
+      take('invoices', inv.id, `items[${i}].unitPrice`, it.unitPrice);
+      take('invoices', inv.id, `items[${i}].total`, it.total);
+      // tip25 (حكم المالك): تكلفة وقت البيع حقل مالي — غير المقروء منها يُسمّى في نفس القائمة
+      // («150-200»)، فيعرف المحل أي خانة يصلّح. التسمية لا تُخرج السجل من الإيراد.
+      take('invoices', inv.id, `items[${i}].costAtSale`, it.costAtSale);
+    });
+  }
+  for (const r of returns) {
+    take('returns', r.id, 'total', (r as any).total, true);
+    take('returns', r.id, 'refundAmount', (r as any).refundAmount);
+    // tip25: تكلفة المرتجع المخزَّنة نصاً غير مقروء («غير محدد») كانت تخرج تكلفة 0.00 بلا وسم
+    // وبلا تسمية — الآن تُسمّى هنا، وتبقى السجل في إيراده (الاستبعاد قرار آخر، لا هذا).
+    take('returns', r.id, 'totalCost', (r as any).totalCost);
+    (r.items || []).forEach((it: any, i: number) => {
+      take('returns', r.id, `items[${i}].unitPrice`, it.unitPrice);
+      take('returns', r.id, `items[${i}].total`, it.total);
+      take('returns', r.id, `items[${i}].costAtSale`, it.costAtSale);
+    });
+  }
+  for (const c of data.collections || []) take('collections', c.id, 'amount', (c as any).amount);
+  for (const c of data.customers || []) take('customers', c.id, 'openingBalance', (c as any).openingBalance);
+  // AG-P2 (tip24): سعر شراء الصنف غير المقروء يُسمّى كمان — هو تكلفة كل بيع للصنف ده
+  for (const p of data.products || []) take('products', p.id, 'purchasePrice', (p as any).purchasePrice);
+  return out;
+}
+
+/**
+ * AG-P2 (tip24): نطاق إجمالي مبلغ على أي سطح. السجل اللي فيه مبلغ غير مقروء يخرج من الإجمالي
+ * كله ويُعدّ (سجلات وحقول) حتى يقول السطح ما الذي غطّاه — بدل رقم بيسقط سجلاً بصمت، أو نص
+ * بيتلزق في رقم.
+ */
+export interface MoneyTotalScope<T = unknown> {
+  value: number;
+  excludedRecords: number;
+  excludedFields: number;
+  /** السجلات المستبعدة نفسها — التسمية بتتولّد منها، مش من العدّ. */
+  excluded: T[];
+}
+
+export function sumMoneyRows<T>(
+  rows: readonly T[] | undefined | null,
+  pick: (row: T) => unknown,
+  isUnreadable: (row: T) => boolean,
+  countFields: (row: T) => number
+): MoneyTotalScope<T> {
+  const all = rows || [];
+  const readable = all.filter((r) => !isUnreadable(r));
+  const excluded = all.filter((r) => isUnreadable(r));
+  return {
+    value: sumAmounts(readable, pick),
+    excludedRecords: excluded.length,
+    excludedFields: excluded.reduce((n, r) => n + countFields(r), 0),
+    excluded
+  };
+}
+
+/** تسمية عربية لحقل مبلغ — نفس الكلمة على الشاشة وعلى الورق. */
+export function moneyFieldLabel(field: string): string {
+  const f = String(field);
+  if (f === 'total') return 'الصافي';
+  if (f === 'subtotal') return 'المجموع';
+  if (f === 'discount') return 'الخصم';
+  if (f === 'amount') return 'المبلغ';
+  if (f === 'refundAmount') return 'المسترد';
+  if (f === 'totalCost') return 'التكلفة';
+  if (f === 'purchasePrice') return 'سعر الشراء';
+  if (f.endsWith('.unitPrice')) return 'سعر الوحدة';
+  if (f.endsWith('.total')) return 'إجمالي البند';
+  if (f.endsWith('.costAtSale')) return 'تكلفة وقت البيع';
+  return f;
+}
+
+/**
+ * tip24 (حكم المالك، 11 ديسمبر): السطح اللي بيستبعد سجل لازم يسمّيه — مش يعدّه.
+ * «1 فاتورة مستبعدة (2 حقل مبلغ غير مقروء)» ما بتقولش للمحل هو أنهي فاتورة ولا أنهي خانة.
+ * التسمية بتتولّد من نفس السجلات اللي اتستبعدت، فأول ما يزيد سجل بيظهر باسمه هنا كمان.
+ */
+/**
+ * tip31 (حكم المالك، 11 ديسمبر): عنوان كشف المندوب يتبع **إشارة** الرصيد.
+ * موجب ⇒ المحل مدين للمندوب. سالب ⇒ المحل دفع زيادة، فالمستحق له على المندوب.
+ * ورقة عنوانها «المديونية على المحل» ورقمها -300 ما بتقولش مين مدين لمين.
+ */
+/**
+ * ١٢ ديسمبر (قارئ L): الرصيد بيقلب من «عليه ٥٠» لـ«له ١٠٠» بعد حذف فاتورة، والكشف يقول
+ * «رصيد دائن للعميل» بلا سبب. السبب بيتحسب من البيانات: تحصيل مربوط بفاتورة اتشالت (التحصيل
+ * فضل والفاتورة راحت) — أو تحصيل أكبر من المستحق. النص بيسمّي السبب والعدد والمبلغ.
+ */
+export function creditBalanceCause(input: {
+  balance: number;
+  collections?: any[];
+  invoices?: any[];
+  returns?: any[];
+}): { text: string; orphanCount: number; orphanValue: number } {
+  const balance = Number(input && input.balance) || 0;
+  if (balance >= -0.005) return { text: '', orphanCount: 0, orphanValue: 0 };
+  const invoices = input.invoices || [];
+  const invoiceIds = new Set(invoices.map((i: any) => String(i && i.id)));
+  const collections = input.collections || [];
+  const orphans = collections.filter((c: any) => c && c.invoiceId && !invoiceIds.has(String(c.invoiceId)));
+  const orphanValue = roundMoney(orphans.reduce((sum: number, c: any) => sum + toAmount(c.amount), 0));
+  const money = (n: number) => n.toFixed(2);
+  if (orphans.length > 0) {
+    return {
+      text: `سبب الرصيد الدائن: ${orphans.length === 1 ? 'تحصيل واحد' : orphans.length === 2 ? 'تحصيلان' : orphans.length + ' تحصيلات'} مربوط بفاتورة اتحذفت (بقيمة ${money(orphanValue)}) — التحصيل فضل والفاتورة اتشالت، فالمحل بقى مدين للعميل. راجع سجل الحذف.`,
+      orphanCount: orphans.length,
+      orphanValue
+    };
+  }
+  // ١٢ ديسمبر (المراجع): السبب لازم يفرّق — ائتمان من مرتجع أكبر مش «تحصيلات أكبر».
+  const invoicesTotal = roundMoney(invoices.reduce((sum: number, i: any) => sum + toAmount(i.total), 0));
+  const collectionsTotal = roundMoney(collections.reduce((sum: number, c: any) => sum + toAmount(c.amount), 0));
+  const returnsTotal = roundMoney(liveReturns(input.returns).reduce((sum: number, r: any) => sum + toAmount(r.total), 0));
+  if (returnsTotal > 0 && collectionsTotal <= invoicesTotal + 0.005) {
+    return { text: `سبب الرصيد الدائن: المرتجعات أكبر من المستحق بـ ${money(Math.abs(balance))} — راجع مرتجعات العميل.`, orphanCount: 0, orphanValue: 0 };
+  }
+  return { text: `سبب الرصيد الدائن: التحصيلات أكبر من المستحق بـ ${money(Math.abs(balance))} — راجع التحصيلات المسجّلة.`, orphanCount: 0, orphanValue: 0 };
+}
+
+export function statementDirectionLabel(balance: number, name: string, unknownRows = 0): string {
+  const who = String(name || '').trim();
+  // حكم المالك (١١ ديسمبر، ١٧:١٩): ورقة فيها مستند قيمته غير مقروءة **مش «مسدد»**.
+  // العنوان كان بيتحسب من المعروف بس (صفر = صفر ⇒ «مسدد») جنب «المتبقي غير معروف» على نفس
+  // الورقة — ورقة بتطمّن المحل غلط، والورق بيتسلّم. العنوان بقى يتبع وجود المجهول زي الشاشة.
+  const unknown = Number(unknownRows) || 0;
+  if (unknown > 0) return `مش محسوم — فيه ${unknown} مستند قيمته غير معروفة`;
+  const value = Number(balance) || 0;
+  // صفر مش موجب: ورقة عنوانها «المديونية على المحل تجاه المندوب» وجنبها 0.00 بتقول للمندوب
+  // إن عليه فلوس، والشاشة في نفس الحالة بتقول «مسدد». الحالتين لازم يقولو نفس الكلام.
+  if (value === 0) return 'مسدَّد بالكامل';
+  // ١١ ديسمبر (تدقيق عدائي): العنوان كان بيقول نفس المعنى بصياغة معكوسة الاتجاه —
+  // «المديونية على المحل تجاه المندوب» للرصيد الموجب، والحكم في الكشف بيقول «المستحق للمندوب
+  // على المحل». نفس الرقم بصياغتين متعاكستين على ورقتين = المحل مش عارف مين مدين لمين.
+  // الاتنين بقوا بنفس الجملة: موجب ⇒ المستحق للمندوب على المحل، سالب ⇒ العكس.
+  // (١٤ ديسمبر، تصحيح المالك ٨:٤٧ م): المندوب بيبيع للمحل. موجب ⇒ المحل استلم ودفع أقل ⇒
+  // المستحق **للمندوب** على المحل · سالب ⇒ المحل دفع أكتر ⇒ المستحق **للمحل** على المندوب.
+  return value > 0
+    ? `إجمالي المستحق للمندوب على المحل (استلم بضاعة ودفع أقل)${who ? ': ' + who : ''}`
+    : `إجمالي المستحق للمحل على المندوب (دفع أكتر مما استلم)${who ? ': ' + who : ''}`;
+}
+
+export function namedExclusionLines<T>(
+  rows: readonly T[],
+  nameOf: (row: T) => string,
+  fieldsOf: (row: T) => Array<{ field: string; raw: string }>,
+  limit = 3
+): string[] {
+  const lines = (rows || []).map((r) => {
+    const fields = fieldsOf(r).map((f) => `${moneyFieldLabel(f.field)}: «${f.raw}»`);
+    return `${nameOf(r)}${fields.length ? ' — ' + fields.join(' · ') : ''}`;
+  });
+  const shown = lines.slice(0, limit);
+  const rest = lines.length - shown.length;
+  return rest > 0 ? [...shown, `و${rest} غيرهم`] : shown;
+}
+
+/** عدد الحقول غير المقروءة في فاتورة واحدة — نفس مصدر `collectUnreadableAmounts` */
+export function countInvoiceUnreadableFields(inv: Invoice): number {
+  return collectUnreadableAmounts([inv], [], {}).length;
+}
+
+/** عدد الحقول غير المقروءة في مرتجع واحد */
+export function countReturnUnreadableFields(ret: Return): number {
+  return collectUnreadableAmounts([], [ret], {}).length;
+}
+
+/** عدد الحقول غير المقروءة في تحصيل واحد */
+export function countCollectionUnreadableFields(col: Collection): number {
+  return isAmountUnreadable((col as any).amount) ? 1 : 0;
+}
+
+/** جملة التسمية الموحّدة لأي سطح بيجمع مبالغ: مين اتستبعد ونطاقه */
+export function excludedTotalsNote(scope: MoneyTotalScope, what: string): string {
+  if (scope.excludedRecords === 0) return '';
+  return `${scope.excludedRecords} ${what} مستبعد من الإجمالي أعلاه (${scope.excludedFields} حقل غير مقروء). لم يُحسب صفراً؛ صحّح المبلغ ليعود.`;
+}
+
+export function getProfitSummary(invoices: Invoice[], returns: Return[], products: Product[], expensesTotal = 0) {
+  // «المرتجع الملغي» (مقاس): شاشة الأرباح والتقارير كانت بتاخد القايمة الخام، فمرتجع ملغي كان
+  // لسه بيخصم إيراده من الربح (٥٠٠ فاتورة · ٢٥٠ مرتجع ملغي ⇒ ربح ٠ والصح ٣٠٠) بينما الرصيد
+  // والكشف مستثنيينه. الملغي بيفضل في السجل للعرض، وخارج كل رقم.
+  const live = liveReturns(returns);
+  // AG-P2 (حكم المراجع): فاتورة أو مرتجع فيه حقل مالي غير مقروء يخرج من الأرباح كله — إيراداً وتكلفة.
+  const excludedInvoices = invoices.filter(i => invoiceHasUnreadableAmount(i));
+  const excludedReturns = live.filter(r => returnHasUnreadableAmount(r));
+  const profitInvoices = invoices.filter(i => !invoiceHasUnreadableAmount(i));
+  const profitReturns = live.filter(r => !returnHasUnreadableAmount(r));
+  const sales = sumAmounts(profitInvoices, i => i.total);
+  // tip30-٢ (حكم المالك، 10 ديسمبر): الفاتورة اللي بنودها لا تُقرأ تكلفتها غير معروفة — فتكلفتها
+  // تخرج من التكلفة زي ما إيرادها خرج من الربح المعروف. كانت بتتحسب من بنود مخزَّنة (٥٠٠ في
+  // مشهد القياس) فالشاشتين يعرضوا ٥٠٠ و١٠٠٠ لنفس الشهر. الإيراد نفسه يفضل في المبيعات (حكم
+  // tip25) ومسمّى في unknownCostSales، والربح المعروف هو اللي بيستبعده.
+  const cost = profitInvoices
+    .filter(i => (i as any).dataDamaged !== true)
+    .reduce((s, inv) => s + getInvoiceCost(inv, products), 0);
+  const discounts = sumAmounts(profitInvoices, i => i.discount);
+  const returnsTotal = sumAmounts(profitReturns, r => r.total);
+  const returnsCost = profitReturns.reduce((s, r) => s + getReturnCost(r, products).cost, 0);
+  const netProfit = sales - cost - returnsTotal + returnsCost;
+
+  // AG-P2-M4: صفوف بتكلفة غير معروفة تُعدّ وتُجمع قيمتها، والربح «المعروف» يُعرض منفصلاً
+  // حتى لا يظهر ربح وهمي كامل على بضاعة لا نعرف تكلفتها.
+  let unknownCostLines = 0;
+  let unknownCostSales = 0;
+  // tip25: مبيعات المرتجعات المجهولة تُعدّ منفصلة — استبعاد مرتجع مجهول معناه إن الإيراد المعكوس
+  // بتاعه ما بقاش محسوب في الرقم المعروف، فبيتضاف في معادلة الربح المعروف مش بيتخصم.
+  let unknownCostReturns = 0;
+  // AG-P2-01: بنود مرتجع بتكلفة مجهولة تُعدّ وتُسمّى مثل بنود البيع المجهولة، فلا يظهر ربح من تقدير
+  for (const ret of profitReturns) {
+    // tip30-mب-ج: مرتجع بلا بنود وموسوم مجهولاً — تكلفته المجهولة تُعدّ وتُسمّى، وإجماليه يتضاف
+    // لتصحيح الربح المعروف (زي بند مجهول). كان بياخد totalCost كأنه معروف.
+    if ((ret.items || []).length === 0 && getReturnCost(ret, products).unknown) {
+      unknownCostLines += 1;
+      unknownCostReturns += toAmount(ret.total);
+      continue;
+    }
+    // tip25: البند المجهول وحده يدخل العدّ والتصحيح — المرتجع المختلط بنوده المعروفة
+    // تكلفتها محسوبة في returnsCost فوق، فإضافتها هنا كانت بتضخّم تصحيح الربح المعروف.
+    // PC-024: المرتجع صافي الخصم زي الفاتورة، فسطوره المجهولة على نفس المقياس.
+    const netReturnLines = netLineSales(ret.items || [], ret);
+    (ret.items || []).forEach((item, index) => {
+      if (!isLineCostUnknown(item)) return;
+      unknownCostLines += 1;
+      unknownCostReturns += netReturnLines[index];
+    });
+  }
+  // tip25-ج (حكم المالك، 10 ديسمبر): مستند بنوده لا تُقرأ = مستند تكلفته غير معروفة.
+  // إيراده يفضل في المبيعات، لكنه لا يدخل الربح المعروف — كان يدخل بتكلفة صفر، وهو نفس شكل
+  // «صفر قراءة فاشلة يُقرأ تكلفة معروفة» الذي بُني هذا الجولة كلها لقتله.
+  const damagedInvoices = invoices.filter(i => (i as any).dataDamaged === true);
+  const damagedDocuments = damagedInvoices.map(i => String((i as any).number || (i as any).id || ''));
+  for (const inv of damagedInvoices) {
+    unknownCostLines += 1;
+    unknownCostSales += toAmount((inv as any).total);
+  }
+  // tip25 (حكم المالك، 10 ديسمبر): المرتجع التالف زي الفاتورة التالفة — مستند تكلفته غير معروفة.
+  // بنوده ما بتتقراش فبيرجع بلا سطور وإجماليه مخزَّن؛ تكلفة اللي رجع مجهولة، فأثره كله خارج
+  // الربح المعروف ومعدود ومسمّى، بدل ما يُقرأ مرتجعاً مقيّماً بتكلفة صفر.
+  const damagedReturns = live.filter(r => (r as any).dataDamaged === true); // R-109: الملغي لا يُعدّ تالفًا
+  const damagedReturnNumbers = damagedReturns.map(r => String((r as any).number || (r as any).id || ''));
+  for (const ret of damagedReturns) {
+    // tip30: المرتجع التالف بلا بنود بقت تكلفته «مجهولة» في القارئ كمان، فلوب المرتجعات تحت
+    // بيعدّه ويسمّيه. العدّ هنا كان بيبقى مرتين لنفس المستند — المستند يتعدّ مرة واحدة.
+    if ((ret.items || []).length === 0 && getReturnCost(ret, products).unknown) continue;
+    unknownCostLines += 1;
+    unknownCostReturns += toAmount((ret as any).total);
+  }
+
+  for (const inv of profitInvoices) {
+    if ((inv as any).dataDamaged === true) continue;
+    // PC-024: المبيعات المجهولة صافي الخصم — نفس مقياس `sales` فوق.
+    const netLines = netLineSales(inv.items || [], inv);
+    (inv.items || []).forEach((item, index) => {
+      const product = products.find(p => p.id === item.productId);
+      if (isLineCostUnknown(item, product)) {
+        unknownCostLines += 1;
+        unknownCostSales += netLines[index];
+      }
+    });
+  }
+
+  // AG-P2-M75: تكلفة **مقدَّرة** (كمية بلا طبقة اتقيّمت بسعر وقت البيع) مش تكلفة مقاسة.
+  // الرقم بيفضل على السطر وعلى الشاشة، لكن الربح المؤكد بيستبعد السطر كله — إيراده وتقديره —
+  // ويسمّيه. (قبل كده كان التقدير بيدخل الربح المؤكد كأنه تكلفة اتقاست.)
+  let estimatedCostLines = 0;
+  let estimatedCostSales = 0;
+  let estimatedCostValue = 0;
+  for (const inv of profitInvoices) {
+    if ((inv as any).dataDamaged === true) continue;
+    // PC-024: السطر المقدَّر كمان صافي الخصم، وإلا مجموعه مع المجهول يعدّي صافي المبيعات.
+    const netLines = netLineSales(inv.items || [], inv);
+    (inv.items || []).forEach((item, index) => {
+      if (!isLineCostEstimated(item)) return;
+      estimatedCostLines += 1;
+      estimatedCostSales += netLines[index];
+      estimatedCostValue += toAmount((item as any).costAtSale) * toAmount((item as any).quantity);
+    });
+  }
+
+  // PC-062 (قرار ١٤ ديسمبر): المرتجع اللي سطره **تقديري** كان بيدخل الربح المؤكد بتكلفته
+  // المقدَّرة (فاتورة ربحها ٨٠ ⇒ بعد مرتجع تقديري بقى ٤٠ و`estimatedCostLines = 0`).
+  // القاعدة واحدة مع سطور البيع: السطر التقديري — إيراده وتقديره — خارج المؤكد ومعدود باسمه.
+  let estimatedCostReturnLines = 0;
+  let estimatedCostReturnsAmount = 0;
+  let estimatedCostReturnsValue = 0;
+  for (const ret of profitReturns) {
+    if ((ret as any).dataDamaged === true) continue;
+    // PC-024: المرتجع بيتخصم صافياً كمان (`returnsTotal` صافي)، فسطوره المقدَّرة صافية بالحرف.
+    const netLines = netLineSales(ret.items || [], ret);
+    (ret.items || []).forEach((item, index) => {
+      if (!isLineCostEstimated(item)) return;
+      estimatedCostReturnLines += 1;
+      estimatedCostReturnsAmount += netLines[index];
+      estimatedCostReturnsValue += toAmount((item as any).costAtSale) * toAmount((item as any).quantity);
+    });
+  }
+
+  // AG-P2-M70: عدّاد الصفر — من نفس قوائم الربح، وبقارئ واحد.
+  const zeroCost = getZeroCostSaleLines(profitInvoices, profitReturns, products);
+
+  // AG-P2-TX04 (قرار المالك، ١٢ ديسمبر): **حقل اسمه «ربح» ما يرجعش ربحاً وهمياً.**
+  // `netProfit` كان بيرجّع المعادلة الخام (350 − 100 = 250) وفاتورة بندها مجهول التكلفة إيرادها
+  // 200 جواها كأنها ربح — أي مستهلك جديد للحقل (تصدير، شاشة، مساعد) هيوري +200 مش موجودين.
+  // دلوقتي: `netProfit` = الربح المؤكد، و`netProfitIncludingUnknown` = المعادلة الخام باسمها.
+  // `knownNetProfit` فاضل كاسم قديم لنفس القيمة (مافيش رقمين تحت اسمين).
+  // A-01: المصروفات تُخصم من صافي الربح (المؤكد والشامل) — نفس الرقم في كل سطح.
+  const expenses = roundMoney(Math.max(0, toAmount(expensesTotal)));
+  const confirmedNetProfit = roundMoney(
+    netProfit - expenses
+    - unknownCostSales + unknownCostReturns
+    - (estimatedCostSales - estimatedCostValue)
+    // المرتجع التقديري: أثره (إيراد − تقدير) بيتشال من المؤكد زي سطر البيع التقديري.
+    + (estimatedCostReturnsAmount - estimatedCostReturnsValue)
+  );
+  return {
+    sales: roundMoney(sales),
+    cost: roundMoney(cost),
+    discounts: roundMoney(discounts),
+    returnsTotal: roundMoney(returnsTotal),
+    returnsCost: roundMoney(returnsCost),
+    netProfit: confirmedNetProfit,
+    netProfitIncludingUnknown: roundMoney(netProfit - expenses),
+    expenses,
+    grossProfitBeforeExpenses: roundMoney(netProfit),
+    unknownCostLines,
+    // AG-P2: المبالغ غير المقروءة مجهولة مسمّاة، لا أصفار صامتة
+    // AG-P2 (tip24): أسعار الشراء غير المقروءة تُسمّى مع بقية الحقول، فهي تكلفة كل بيع للصنف
+    unreadableAmountCount: collectUnreadableAmounts(invoices, live, { products }).length,
+    unreadableAmounts: collectUnreadableAmounts(invoices, live, { products }),
+    // AG-P2: نطاق التسمية — ما استُبعد من الأرباح بعينه: فواتير ومرتجعات (لا تحصيلات ولا أرصدة افتتاحية)
+    unreadableExcludedInvoices: excludedInvoices.length,
+    unreadableExcludedReturns: excludedReturns.length,
+    unreadableExcludedRecords: excludedInvoices.length + excludedReturns.length,
+    unreadableScope: 'المبيعات والأرباح — فواتير ومرتجعات مستبعدة كاملة (إيراد وتكلفة)، وأسعار شراء الأصناف غير المقروءة مسمّاة هنا لأنها تكلفة كل بيع للصنف',
+    unknownCostSales: roundMoney(unknownCostSales),
+    // المستندات التي بنودها لا تُقرأ: تُعدّ وتُسمّى، وتكلفتها غير معروفة كسطر بلا تكلفة
+    damagedDocumentCount: damagedDocuments.length,
+    damagedDocumentNumbers: damagedDocuments,
+    // قرار المالك (١٢ ديسمبر): الإيراد **شامل**، والتالف مسمّى بحقوله هو — مصدر واحد للرقم
+    // ومعه عدّاده ومبلغه، فمافيش شاشة تحسبه بنفسها ولا ملاحظة تقول «مستبعد» ورقمها جواه.
+    damagedCount: damagedDocuments.length,
+    damagedSales: roundMoney(damagedInvoices.reduce((s, inv) => s + toAmount((inv as any).total), 0)),
+    // tip30-٢: المبلغ المسمّى — الوسم على السطحين بيقول نفس العدد ونفس السبب ونفس المبلغ
+    damagedDocumentValue: roundMoney(damagedInvoices.reduce((s, inv) => s + toAmount((inv as any).total), 0)),
+    damagedReturnCount: damagedReturns.length,
+    damagedReturnNumbers,
+    damagedReturnValue: roundMoney(damagedReturns.reduce((s, ret) => s + toAmount((ret as any).total), 0)),
+    unknownCostReturns: roundMoney(unknownCostReturns),
+    // الربح الذي لا يشمل بنوداً تكلفتها غير معروفة: هو الرقم الذي يُعرض للمحل بدل ربح وهمي كامل.
+    // البيع المجهول يتخصم (إيراده ما اتحسبش في المعروف)، والمرتجع المجهول يتضاف (إيراده المعكوس
+    // ما اتحسبش كمان) — الإشارة كانت واحدة للاتنين، وده كان بيضاعف خطأ المرتجع.
+    // M-75: والسطر المقدَّر يتخصم بفرده: إيراده **وتكلفته المقدَّرة** الاتنين خارج المؤكد.
+    knownNetProfit: confirmedNetProfit,
+    // M-75: العدّاد والمبلغ باسمهما — التقدير مش جهل، وما ينفعش يتخفي في عدّاد «غير معروفة».
+    // العدّاد بيعدّ سطور البيع **وسطور المرتجع** التقديرية — الشاشة بتعرض رقم واحد.
+    estimatedCostLines: estimatedCostLines + estimatedCostReturnLines,
+    estimatedCostReturnLines,
+    estimatedCostReturns: roundMoney(estimatedCostReturnsAmount),
+    estimatedCostSales: roundMoney(estimatedCostSales),
+    estimatedCostValue: roundMoney(estimatedCostValue),
+    // M-70: عدّاد الصفر على صفحة الأرباح — البنود اللي تكلفتها المخزَّنة صفر، ومبيعاتها، وأسماؤها
+    zeroCostLines: zeroCost.count,
+    zeroCostStamped: zeroCost.stamped,
+    zeroCostUnstamped: zeroCost.unstamped,
+    zeroCostSales: zeroCost.salesValue,
+    zeroCostNames: zeroCost.names
+  };
+}
+
+/**
+ * PC-024 (قرار ١٤ ديسمبر): مبيعات السطر الصافية بعد نصيبه من الخصم.
+ * `unknownCostSales`/`estimatedCostSales` كانوا بيجمعوا `item.total` قبل الخصم بينما `sales` صافي،
+ * فمبيعات مجهولة ٢٠٠ + مقدَّرة ١٠٠ على فاتورة صافيها ٢٠٠ كانت تطلع "مبيعات معروفة = −١٠٠".
+ * الترتيب: حصة السطر المخزَّنة (`discountSharePi`) لو مجموعها بيساوي خصم المستند،
+ * وإلا الخصم بيتوزع بنسبة قيمة السطور.
+ */
+function netLineSales(items: any[], doc: any): number[] {
+  const gross = (items || []).map((it) => toAmount(it && it.total));
+  const grossSum = roundMoney(gross.reduce((s, v) => s + v, 0));
+  const net = toAmount(doc && doc.total);
+  const discount = Math.max(0, roundMoney(grossSum - net));
+  if (!(discount > 0.005) || !(grossSum > 0)) return gross;
+  // R-020: discountSharePi بالقروش — تُقارن وتُطرح بالجنيه بعد القسمة على 100.
+  const shares = (items || []).map((it) => toAmount(it && (it as any).discountSharePi) / 100);
+  const shareSum = roundMoney(shares.reduce((s, v) => s + v, 0));
+  if (shares.some((v) => v > 0) && Math.abs(shareSum - discount) < 0.011) return gross.map((g, i) => roundMoney(Math.max(0, g - shares[i])));
+  const scale = net / grossSum;
+  return gross.map((g) => roundMoney(g * scale));
+}
+
+/**
+ * tip30-٢: مبلغ المستندات التالفة — قارئ واحد للمبلغ اللي بيتطبع على الشاشة والورق.
+ * شاشة الأرباح بتمسك الفواتير التالفة لوحدها (البطاقات بتقرأ السليمة)، فالرقم بيتحسب من
+ * نفس القائمة المعروضة مش من ملخص بيمرّر السليمة بس (وإلا طبع «إجماليها 0.00»).
+ */
+export function getDamagedDocumentsValue(documents: any[]): number {
+  return roundMoney((documents || [])
+    .filter(d => d && (d as any).dataDamaged === true)
+    .reduce((sum, d) => sum + toAmount((d as any).total), 0));
+}
+
+/**
+ * tip30-٤ (حكم المالك، 10 ديسمبر): المشتريات — قارئ واحد لقيمة استلامات البضاعة على الشاشة
+ * والورق. الاستلام المحذوف خارج `stockReceipts` أصلاً (الحذف بيشيله من القائمة)، فالقيمة
+ * بتخرجه بلا استثناء خاص. الاستلام اللي قيمته غير معروفة بيتعدّ ويتسمّى بدل ما يدخل صفراً.
+ */
+export function getPurchasesSummary(stockReceipts: any[], products: Product[] = []): {
+  value: number; receipts: number; unknownReceipts: number; unknownNames: string[];
+} {
+  const list = stockReceipts || [];
+  let value = 0, unknownReceipts = 0;
+  const unknownNames: string[] = [];
+  for (const rec of list) {
+    const v = getStockReceiptValue(rec, products);
+    if (v === null || v === undefined) {
+      unknownReceipts += 1;
+      const name = String((rec && (rec.number || rec.id)) || '').trim();
+      if (name && !unknownNames.includes(name)) unknownNames.push(name);
+      continue;
+    }
+    value += toAmount(v);
+  }
+  return { value: roundMoney(value), receipts: list.length, unknownReceipts, unknownNames };
+}
+
+/**
+ * tip30-٥ (حكم المالك، 10 ديسمبر): الفواتير اللي باعت صنف الاستلام بعد تاريخه — دي اللي
+ * ممكن تتأثر لو الاستلام اتحذف. البنود مش مربوطة بطبقة ولا باستلام (costAtSale رقم مسجّل
+ * وقت البيع)، فالتسمية هنا **مجموعة واقعية**: الفواتير اللي فيها الصنف بتاريخ ≥ تاريخ الاستلام،
+ * بمبلغ تكلفتها المسجّلة لسطور الصنف. مش ادعاء إسناد طبقة لفاتورة.
+ */
+export function getReceiptAffectedInvoices(
+  receipt: any,
+  invoices: any[],
+  products: Product[] = []
+): { count: number; numbers: string[]; amount: number } {
+  const productIds = new Set<string>();
+  for (const item of (receipt && receipt.items) || []) {
+    const id = String((item as any)?.productId || '').trim();
+    if (id) productIds.add(id);
+  }
+  const receiptDate = String((receipt && (receipt as any).date) || '');
+  const numbers: string[] = [];
+  let amount = 0;
+  for (const inv of invoices || []) {
+    if (!inv || (inv as any).dataDamaged === true) continue;
+    const invDate = String((inv as any).date || '');
+    if (receiptDate && invDate && invDate < receiptDate) continue;
+    let invAmount = 0;
+    for (const line of (inv as any).items || []) {
+      if (!productIds.has(String((line as any)?.productId || ''))) continue;
+      if (isLineCostUnknown(line)) continue;
+      invAmount += toAmount((line as any).costAtSale) * toAmount((line as any).quantity);
+    }
+    if (invAmount > 0) {
+      amount += invAmount;
+      const label = String((inv as any).number || (inv as any).id || '').trim();
+      if (label && !numbers.includes(label)) numbers.push(label);
+    }
+  }
+  return { count: numbers.length, amount: roundMoney(amount), numbers };
+}
+
+export type CustomerProfitRow = {
+  customerId: string;
+  customerName: string;
+  sales: number;
+  cost: number;
+  returns: number;
+  returnsProfit: number;
+  profit: number;
+  knownProfit: number;
+  unknownCostLines: number;
+  unknownCostSales: number;
+  unknownCostReturns: number;
+  /** AG-P2-M75: بنود بتكلفة **مقدَّرة** — الرقم موجود على السطر، ومش مؤكد (خارج الربح المؤكد) */
+  estimatedCostLines: number;
+  estimatedCostSales: number;
+  estimatedCostValue: number;
+  estimatedReturnLines: number;
+  estimatedReturnAmount: number;
+  estimatedReturnValue: number;
+  excludedUnreadableInvoices: number;
+  excludedUnreadableReturns: number;
+};
+
+/**
+ * tip30-١ (حكم المالك، 10 ديسمبر): صف العميل والبطاقة رقم واحد.
+ *
+ * كان الصف بيقرأ المرتجع المجهول إجماليه كصفر (toAmount) ويخصم تكلفته، فيربح العميل بتكلفة
+ * المرتجع — ٧٠٠٫٠٠ في الصف مقابل ٥٠٠٫٠٠ في البطاقة، والفرق ٢٠٠٫٠٠ هو تكلفة المرتجع بالظبط.
+ * القاعدة السارية: مستند مبلغه لا يُقرأ خارج الأرباح كله (إيراد وتكلفة)، ومسمّى، ومجموع صفوف
+ * العملاء يساوي رقم البطاقة بالبناء لا بالاتفاق.
+ *
+ * الدالة بتستخدم نفس تعريفات getProfitSummary حرفياً (invoiceHasUnreadableAmount،
+ * returnHasUnreadableAmount، getInvoiceCost، getReturnCost، نفس عدّ البنود المجهولة ونفس
+ * معادلة knownProfit)، فمجاميع الأعمدة بتساوي حقول الملخص بلا حساب تاني.
+ */
+export function getCustomerProfitRows(
+  invoices: Invoice[],
+  returns: Return[],
+  products: Product[]
+): CustomerProfitRow[] {
+  const map: Record<string, CustomerProfitRow> = {};
+  const ensure = (key: string, seed: { customerId?: string; customerName?: string }) => {
+    if (!map[key]) {
+      map[key] = {
+        customerId: String(seed.customerId || ''),
+        customerName: String(seed.customerName || ''),
+        sales: 0, cost: 0, returns: 0, returnsProfit: 0, profit: 0, knownProfit: 0,
+        unknownCostLines: 0, unknownCostSales: 0, unknownCostReturns: 0,
+        estimatedCostLines: 0, estimatedCostSales: 0, estimatedCostValue: 0,
+        estimatedReturnLines: 0, estimatedReturnAmount: 0, estimatedReturnValue: 0,
+        excludedUnreadableInvoices: 0, excludedUnreadableReturns: 0
+      };
+    }
+    return map[key];
+  };
+
+  for (const inv of invoices || []) {
+    const key = String((inv as any).customerId || (inv as any).customerName || '');
+    const row = ensure(key, inv as any);
+    if (invoiceHasUnreadableAmount(inv)) {
+      // المستند خارج الصف كله — يُعدّ ويُسمّى على صف عميله، لا صفراً صامتاً
+      row.excludedUnreadableInvoices += 1;
+      continue;
+    }
+    row.sales += toAmount((inv as any).total);
+    // نفس حكم الملخص لمستند بنوده لا تُقرأ: تكلفته غير معروفة كسطر بلا تكلفة — يتعدّ ويتسمّى،
+    // وإيراده فاضل في المبيعات (الملخص بيعمل كده بالحرف في damagedInvoices)، وتكلفته **مش**
+    // بتدخل التكلفة (tip30-٢) — الصف لازم يقرأ نفس تعريف البطاقة حرفياً.
+    if ((inv as any).dataDamaged === true) {
+      row.unknownCostLines += 1;
+      row.unknownCostSales += toAmount((inv as any).total);
+      continue;
+    }
+    row.cost += getInvoiceCost(inv, products);
+    // PC-024: مبيعات السطر على صف العميل صافي الخصم — نفس مقياس البطاقة فوق.
+    const netLines = netLineSales(inv.items || [], inv);
+    (inv.items || []).forEach((item, index) => {
+      const product = (products || []).find(p => p.id === (item as any).productId);
+      if (isLineCostUnknown(item, product)) {
+        row.unknownCostLines += 1;
+        row.unknownCostSales += netLines[index];
+        return;
+      }
+      // M-75: السطر المقدَّر يتعدّ باسمه — رقمه موجود ومش مؤكد، فما يتلغبطش مع المجهول
+      if (isLineCostEstimated(item)) {
+        row.estimatedCostLines += 1;
+        row.estimatedCostSales += netLines[index];
+        row.estimatedCostValue += toAmount((item as any).costAtSale) * toAmount((item as any).quantity);
+      }
+    });
+  }
+
+  for (const ret of liveReturns(returns)) {
+    const key = String((ret as any).customerId || (ret as any).customerName || '');
+    const row = ensure(key, ret as any);
+    if (returnHasUnreadableAmount(ret)) {
+      row.excludedUnreadableReturns += 1;
+      continue;
+    }
+    const rCostDetail = getReturnCost(ret, products);
+    const rCost = rCostDetail.cost;
+    row.returns += toAmount((ret as any).total);
+    row.returnsProfit += toAmount((ret as any).total) - rCost;
+    if (rCostDetail.unknown) {
+      row.unknownCostLines += 1;
+      row.unknownCostReturns += toAmount((ret as any).total);
+      continue;
+    }
+    if ((ret as any).dataDamaged === true) {
+      row.unknownCostLines += 1;
+      row.unknownCostReturns += toAmount((ret as any).total);
+      continue;
+    }
+    const netReturnLines = netLineSales(ret.items || [], ret);
+    (ret.items || []).forEach((item, index) => {
+      if (isLineCostEstimated(item)) {
+        // R-055: مرتجع تقديري لا يدخل ربح العميل المؤكد.
+        row.estimatedReturnLines += 1;
+        row.estimatedReturnAmount += netReturnLines[index];
+        row.estimatedReturnValue += toAmount((item as any).costAtSale) * toAmount((item as any).quantity);
+        return;
+      }
+      if (!isLineCostUnknown(item)) return;
+      row.unknownCostLines += 1;
+      row.unknownCostReturns += netReturnLines[index];
+    });
+  }
+
+  const rows = Object.values(map);
+  for (const row of rows) {
+    row.sales = roundMoney(row.sales);
+    row.cost = roundMoney(row.cost);
+    row.returns = roundMoney(row.returns);
+    row.returnsProfit = roundMoney(row.returnsProfit);
+    row.profit = roundMoney((row.sales - row.cost) - row.returnsProfit);
+    // نفس معادلة knownNetProfit في الملخص: البيع المجهول يتخصم والمرتجع المجهول يتضاف،
+    // والسطر المقدَّر يتخصم بإيراده وتقديره — الصف والبطاقة من معادلة واحدة.
+    row.knownProfit = roundMoney(
+      row.profit - row.unknownCostSales + row.unknownCostReturns
+      - (row.estimatedCostSales - row.estimatedCostValue)
+      + (row.estimatedReturnAmount - row.estimatedReturnValue)
+    );
+  }
+  return rows.sort((a, b) => b.knownProfit - a.knownProfit);
+}
+
+/** صافي التحصيلات = التحصيلات - المبالغ المستردة نقداً للعملاء عند المرتجعات */
+/**
+ * صافي التحصيلات = التحصيلات − المسترد على المرتجعات **السارية** − الكاش اللي فضل مع العميل بعد
+ * إلغاء مرتجع.
+ * **العقد:** `returns` لازم تكون **كل** مرتجعات الفترة (بما فيها الملغية) — الدالة بتفلتر
+ * الاسترداد بنفسها. تمرير قايمة سارية بس بيخفي الكاش اللي فضل (مقاس: لوحة 150 مقابل تقارير 300).
+ */
+export function getNetCollections(collections: Collection[], returns: Return[]): number {
+  const gross = sumAmounts(collections, c => c.amount);
+  // «المرتجع الملغي»: مسترد كاش لمرتجع اتلغى (والكاش رجع) ما يتخصمش من تحصيل اليوم — وإلا
+  // صافي التحصيل بيقل بكذبة (٣٠٠ تحصيل ⇒ ٢٠٠) على مرتجع مش موجود.
+  const refunds = sumAmounts(liveReturns(returns), r => r.refundAmount);
+  // «كاش لم يُرَد» (مقاس ١٤ ديسمبر): مرتجع اتلغى والكاش فضل مع العميل ⇒ الفلوس خرجت من الدرج
+  // وما رجعتش. صافي التحصيل كان ٣٠٠ والصح ١٥٠ — والكارت والخزنة كانوا بيزوّدوا ١٥٠.
+  const cashKept = roundMoney((returns || []).reduce((s, r: any) => s + cashKeptOf(r), 0));
+  // قرار عبدالعظيم (١٤ ديسمبر) — يلغي قاعدة AG-P2-07: الصافي **يظهر بالسالب**، مفيش قص عند صفر
+  // ومفيش إخفاء. السالب معناه إن العميل دفع أكتر من مستحقه وله رصيد دائن، وده بيبان برسالة معتمدة
+  // (`netCollectionsWarning`). كان مقصوصاً عند صفر فالصافي الغلط بيخفي فلوس العميل.
+  return roundMoney(gross - refunds - cashKept);
+}
+
+/** رسالة صافي التحصيلات السالب — نص عبدالعظيم بالحرف. الصفر أو الموجب ⇒ مفيش رسالة. */
+export const NET_COLLECTIONS_NEGATIVE_MESSAGE =
+  'صافي التحصيلات بقى بالسالب — يعني العميل دفع أكتر من مستحقه، وله رصيد دائن عندك.';
+
+export function netCollectionsWarning(value: number): string | null {
+  return Number(value) < -0.004 ? NET_COLLECTIONS_NEGATIVE_MESSAGE : null;
+}
+
+/**
+ * جزء من طبقة استهلكه البيع/المرتجع — بهويته عشان يتعاد بعينه (AG-P2-M81).
+ * الطبقة اللي فضل منها رصيد بيفضل بنفس الـid، فالترجيع بيضيف ليه بدل ما يخلق طبقة جديدة.
+ */
+export interface ConsumedLayerPart {
+  layerId: string;
+  productId: string;
+  quantity: number;
+  unitCost: number;
+  costUnknown: boolean;
+  date: string;
+  seq?: number;
+  /** كسر المراجع (١٤ ديسمبر): هوية الاستلام اللي الطبقة دي طلعت منه — بتفضل مع الجزء. */
+  receiptId?: string;
+}
+
+/**
+ * خصم كمية من طبقات المخزون بنظام FIFO (الأقدم أولاً) وإرجاع متوسط تكلفة الوحدة.
+ * يُعيد نسخة جديدة من الطبقات دون تعديل المصفوفة الأصلية.
+ */
+export function consumeFifoLayers(
+  layers: InventoryLayer[],
+  productId: string,
+  quantity: number,
+  fallbackUnitCost: number,
+  /**
+   * PC-063 (قرار ١٤ ديسمبر): `notAfterDate` = تاريخ المستند. البيع ما يستهلكش طبقة **وصلت بعده**:
+   * فاتورة ١٢/٠١ ما تاخدش تكلفة استلام ١٢/١٠ (مقاس المراجع: costAtSale = ٦٠ لبيع في فترة قبل
+   * وصول البضاعة). الكمية بتتخصم من الطبقة الأحدث عشان المخزون يفضل مطابق للرف، بس الجزء ده
+   * بيتوسم «بضاعة لسه ما وصلتش» وتكبفته **مجهولة** — مش رقم من مستقبل الفاتورة.
+   */
+  options: { atSaleTime?: boolean; notAfterDate?: string } = {}
+): { layers: InventoryLayer[]; averageCost: number; costUnknown: boolean; costEstimated: boolean; shortfall: number; futureStockQty: number; consumed: ConsumedLayerPart[] } {
+  const wanted = toAmount(quantity);
+  const fallback = toAmount(fallbackUnitCost);
+  // tip25 (حكم المالك): كمية صفر أو أقل = لا شيء استُهلك، فلا تكلفة معروفة. إرجاع الـfallback
+  // هنا كان يصنع رقماً من غير طلب — فخ لأي نداء قادم يكتب ما يرجعه.
+  if (!(wanted > 0)) {
+    return { layers: layers.map(l => ({ ...l })), averageCost: 0, costUnknown: true, costEstimated: false, shortfall: 0, futureStockQty: 0, consumed: [] };
+  }
+  const cloned = layers.map(l => ({ ...l, quantity: toAmount(l.quantity), unitCost: toAmount(l.unitCost) }));
+  let remaining = wanted;
+  let costSum = 0;
+  // tip25 (الجولة الثانية، حكم المالك): تكلفة السطر معروفة فقط لو **كل** طبقة استهلكها معروفة.
+  // متوسط طبقة معروفة (100) وطبقة مجهولة (0) = 50، رقم نهائي موجب يبدو معروفاً وهو تخمين.
+  // كان ده يمحو الجهالة قبل أن تصل الفاتورة، فما ينفعش أي إصلاح بعد كده يسترجعها.
+  let touchedUnknown = false;
+  let shortfall = 0;
+  // AG-P2-M81: كل جزء اتخصم من طبقة بعينها — اللي بيرجع يتعرف هويته، مش متوسط.
+  const consumed: ConsumedLayerPart[] = [];
+
+  const productLayers = cloned
+    .filter(l => l.productId === productId && l.quantity > 0)
+    .sort((a, b) => {
+      const byDate = a.date.localeCompare(b.date);
+      if (byDate !== 0) return byDate;
+      const bySeq = (a.seq ?? 0) - (b.seq ?? 0);
+      if (bySeq !== 0) return bySeq;
+      const byCreated = (a.createdAt || '').localeCompare(b.createdAt || '');
+      if (byCreated !== 0) return byCreated;
+      return a.id.localeCompare(b.id);
+    });
+
+  // PC-063: الحد الزمني للمستند — الطبقة اللي تاريخها بعده «لسه ما وصلتش» وقت المستند.
+  const cutoff = String(options.notAfterDate || '').slice(0, 10);
+  const isFutureLayer = (layer: any): boolean => {
+    if (!cutoff) return false;
+    // R-058: طبقة مرتجع بتاريخ الطبقة الأصلية لكنها لا تُتاح قبل تاريخ المرتجع.
+    const avail = String(layer?.availableFrom || '').slice(0, 10);
+    if (avail && avail > cutoff) return true;
+    const d = String(layer?.date || '').slice(0, 10);
+    if (!d) return false;
+    return d > cutoff;
+  };
+  let futureStockQty = 0;
+  const consumeLayer = (layer: any, take: number, future: boolean) => {
+    // طبقة مجهولة: موسومة costUnknown، أو تكلفتها ليست رقماً أكبر من صفر
+    const layerUnknown = (layer as any).costUnknown === true || !(Number(layer.unitCost) > 0);
+    if (layerUnknown) touchedUnknown = true;
+    if (future) {
+      // PC-063: الوحدة اللي من طبقة لسه ما وصلتش بتتخصم من الرف (المخزون يفضل صح)
+      // وتكلفتها **مجهولة** للفترة دي — مش صفر معلوم ولا سعر من المستقبل.
+      futureStockQty += take;
+      touchedUnknown = true;
+    } else {
+      costSum += take * layer.unitCost;
+    }
+    layer.quantity -= take;
+    remaining -= take;
+    consumed.push({
+      layerId: String(layer.id),
+      productId: String(layer.productId),
+      quantity: take,
+      unitCost: Number(layer.unitCost) || 0,
+      // الانحدار المقاس (١٤ ديسمبر): الجزء اللي جاي من طبقة أحدث كان بيتوسم `costUnknown`،
+      // فرجوعه للطبقة (تعديل الفاتورة) بيكتب تكلفة **صفر** على طبقة قيمتها ١٠٠. الوسم
+      // `costUnknown` مكانه **السطر** (الحكم على ربح الفترة)، والجزء بيحمل تكلفة طبقته الحقيقية
+      // عشان الرف ما يتصفّرش. `futureStock` بيفضل علامة الجزء.
+      costUnknown: layerUnknown,
+      date: String(layer.date || ''),
+      ...(typeof layer.seq === 'number' ? { seq: layer.seq } : {}),
+      // كسر المراجع (١٤ ديسمبر): هوية الاستلام بتمشي مع الجزء، فالطبقة لما ترجع ترجع لأصلها.
+      ...(String((layer as any).receiptId || '') ? { receiptId: String((layer as any).receiptId) } : {}),
+      ...(future ? { futureStock: true } : {})
+    } as ConsumedLayerPart);
+  };
+  // الجولة ١: الطبقات اللي كانت موجودة في تاريخ المستند (أو قبله) — هي وحدها اللي بتقيّم.
+  for (const layer of productLayers) {
+    if (remaining <= 0) break;
+    if (isFutureLayer(layer)) continue;
+    consumeLayer(layer, Math.min(layer.quantity, remaining), false);
+  }
+  // الجولة ٢: الباقي من طبقات وصلت بعد تاريخ المستند — كمية تخصم، وتكلفة مجهولة.
+  for (const layer of productLayers) {
+    if (remaining <= 0) break;
+    if (!isFutureLayer(layer) || !(layer.quantity > 0)) continue;
+    consumeLayer(layer, Math.min(layer.quantity, remaining), true);
+  }
+
+  // كمية بلا طبقة. حكم المالك (10 ديسمبر): سعر الشراء المقروء **وقت البيع** شرعي — addInvoice
+  // شغال في يوم البيع، وسعر الصنف في اللحظة دي هو تكلفة الشراء المقروءة وقت البيع، لا سعر اليوم
+  // بعد سنوات. الممنوع هو قراءة سعر اليوم **بعد كده** لتقييم بيع قديم، وده مش هنا: القراءة
+  // المتأخرة (E) تفضل مجهولة، والـfallback يُستخدم هنا فقط لو النداء معلَّم `atSaleTime`.
+  // AG-P2-M75 (تقرير ١٢ ديسمبر): الرقم ده **تقدير** — الكمية دي ملهاش طبقة ولا فاتورة شراء.
+  // فالسطر بيتوسم `costEstimated` ويخرج من الربح المؤكد (ورقمه بيفضل معروضاً باسمه)، بدل ما
+  // يتقرا تكلفة مقاسة.
+  let costEstimated = false;
+  if (remaining > 0) {
+    shortfall = remaining;
+    // الشرط `atSaleTime`: الرقم الممرَّر لازم يكون تكلفة وقت البيع نفسها. تعديل فاتورة قديمة كان
+    // بيمرّر سعر شراء النهاردة هنا، فيقيّم بيع قديم بسعر جديد.
+    if (options.atSaleTime === true && fallback > 0) {
+      costSum += remaining * fallback;
+      costEstimated = true;
+    } else {
+      touchedUnknown = true;
+      costSum += remaining * fallback;
+    }
+  }
+
+  const cleaned = cloned.filter(l => l.quantity > 0.00001);
+  const rawAverage = wanted > 0 ? costSum / wanted : fallback;
+  const averageCost = touchedUnknown ? 0 : rawAverage;
+  return { layers: cleaned, averageCost, costUnknown: touchedUnknown, costEstimated: costEstimated && !touchedUnknown, shortfall, futureStockQty, consumed };
+}
+
+/**
+ * AG-P2-M81 (حكم المراجع): تكلفة الكمية الراجعة هي تكلفة سطرها وقت البيع (`costAtSale`) وحدها،
+ * بتاريخ الطبقة الأصلية. سعر البيع ليس تكلفة، وسعر شراء اليوم يعيد تقييم تاريخ، ومتوسط الطبقات
+ * تكلفة بضاعة أخرى. المفقود أو غير المقروء = مجهول: الكمية ترجع، والقيمة لا تُختلق.
+ */
+/**
+ * تدقيق مستقل (١٤ ديسمبر، عيب «الطبقات الشبحية»): الكمية اللي ترجع للرف من سطر بيع = الكمية
+ * ناقص `stockShortfall` (الوحدات اللي اتباعت من رصيد مش موجود). الوحدات دي مكانت أصلًا في طبقة،
+ * فترجيعها بيكوّن طبقة بقيمة مخترَعة (مقاس: 5 من صفر ⇒ تعديل لـ3 ⇒ طبقة 2@40 وتقييم 1,080 بدل 1,000).
+ */
+export function restorableQuantityOf(item: any): number {
+  const qty = toAmount(item && (item as any).quantity);
+  const shortfall = Math.max(0, toAmount(item && (item as any).stockShortfall));
+  const rest = Math.round((qty - shortfall) * 10000) / 10000;
+  return rest > 0 ? rest : 0;
+}
+
+export function restoreCostOf(item: any): { cost: number; unknown: boolean } {
+  // الوسم غلاب (حكم المالك 11 ديسمبر): سطر متوسّم «التكلفة غير معروفة» ما بيرجعش بتكلفة،
+  // حتى لو خانة الرقم فيها حاجة. الرقم أثر تخزين، مش دليل.
+  if (item && (item as any).costUnknown === true) return { cost: 0, unknown: true };
+  // تكلفة **تقديرية** (سطر اتباع من رصيد غير كافٍ) مش تكلفة مقاسة: ترجع الكمية بلا قيمة مخترَعة.
+  if (item && (item as any).costEstimated === true) return { cost: 0, unknown: true };
+  const raw = item ? (item as any).costAtSale : undefined;
+  if (raw === null || raw === undefined) return { cost: 0, unknown: true };
+  if (isAmountUnreadable(raw)) return { cost: 0, unknown: true };
+  const n = toAmount(raw);
+  if (!(n > 0)) return { cost: 0, unknown: true };
+  return { cost: n, unknown: false };
+}
+
+/** طبقة إرجاع: بالتكلفة إن كانت معروفة، وبوسم `costUnknown` إن كانت مجهولة (الكمية ترجع، القيمة لا تُختلق) */
+export function pushRestoredLayer(
+  layers: InventoryLayer[],
+  productId: string,
+  quantity: number,
+  item: any,
+  receiptId: string,
+  date: string
+): InventoryLayer[] {
+  const { cost, unknown } = restoreCostOf(item);
+  const next = pushInventoryLayer(layers, productId, quantity, cost, receiptId, date);
+  if (!unknown || next.length === layers.length) return next;
+  const out = next.slice();
+  out[out.length - 1] = { ...out[out.length - 1], costUnknown: true } as InventoryLayer;
+  return out;
+}
+
+/**
+ * AG-P2-M81: إرجاع الأجزاء اللي اتخصمت من الطبقات **بعينها** — عند حذف مرتجع مندوب.
+ *
+ * العيب المقيس (تقرير ١٢ ديسمبر): المرتجع كان بيخصم طبقات FIFO ويرمي هويتها، فالترجيع بعد كده
+ * بيخمّن: `restoreCostOf` مش بتلاقي `costAtSale` على سطر المرتجع (مش مكتوب أصلاً) فبترجع مجهولة،
+ * فالكمية ترجع للرف بقيمة غير معروفة والقيمة تُفقد. وكان ممكن كمان ترجع بسعر بيع أو بمتوسط طبقات
+ * تانية — وده يقيّم بضاعة بضاعةً أخرى.
+ *
+ * الدالة بترجع كل جزء لطبقته: نفس الـid والتكلفة والتاريخ والترتيب. الطبقة اللي لسه ليها رصيد
+ * بتاخد الكمية فوق رصيدها، واللي اختفت بترجع بنفس هويتها. `maxQuantity` سقف أمان ضد انحراف
+ * الطبقات (ما نضيفش وحدات فوق الرصيد المعدود)، والقص من آخر الأجزاء (الأحدث) عشان الأقدم — هو
+ * اللي أغلب الظن لسه موجود — يتعاد كامل.
+ */
+export function restoreConsumedLayers(
+  layers: InventoryLayer[],
+  parts: ConsumedLayerPart[] | undefined,
+  receiptId: string,
+  maxQuantity = Number.POSITIVE_INFINITY
+): { layers: InventoryLayer[]; restored: number } {
+  const out = (layers || []).map(l => ({ ...l }));
+  const list = Array.isArray(parts) ? parts : [];
+  const total = list.reduce((s, p) => s + toAmount(p && p.quantity), 0);
+  // سقف الأمان: ما يتعادش أكتر من المطلوب ولا أكتر من الفجوة بين الطبقات والرصيد
+  let budget = Math.max(0, Math.min(total, Number.isFinite(maxQuantity) ? maxQuantity : total));
+  let restored = 0;
+  for (const part of list) {
+    if (!(budget > 0)) break;
+    const take = Math.min(toAmount(part.quantity), budget);
+    if (!(take > 0)) continue;
+    const existing = out.find(l => String(l.id) === String(part.layerId) && String(l.productId) === String(part.productId));
+    if (existing) {
+      existing.quantity = Math.round((toAmount(existing.quantity) + take) * 10000) / 10000;
+      if (part.costUnknown && (existing as any).costUnknown !== true) {
+        (existing as any).costUnknown = true;
+      }
+    } else {
+      out.push({
+        id: String(part.layerId) || generateId(),
+        productId: String(part.productId),
+        quantity: take,
+        unitCost: toAmount(part.unitCost),
+        ...(part.costUnknown ? { costUnknown: true } : {}),
+        // هوية الاستلام الأصلية للجزء أولاً — `receiptId` الممرَّر بديل احتياطي للأجزاء القديمة.
+        receiptId: String((part as any).receiptId || receiptId || ''),
+        date: String(part.date || ''),
+        ...(typeof part.seq === 'number' ? { seq: part.seq } : {}),
+        createdAt: new Date().toISOString()
+      } as InventoryLayer);
+    }
+    budget -= take;
+    restored += take;
+  }
+  return { layers: out, restored: Math.round(restored * 10000) / 10000 };
+}
+
+/** وحدات رجعت للرف بتكلفة غير معروفة — تُعدّ وتُسمّى على شاشة المخزون، ولا تدخل قيمة المخزون */
+export function collectUnknownCostLayers(layers: InventoryLayer[] = []) {
+  const rows = layers
+    .filter(l => (l as any).costUnknown === true && Number(l.quantity) > 0)
+    .map(l => ({ productId: l.productId, quantity: Number(l.quantity), receiptId: l.receiptId, date: l.date }));
+  return {
+    count: rows.length,
+    quantity: roundMoney(rows.reduce((s, r) => s + r.quantity, 0)),
+    rows
+  };
+}
+
+/** إضافة طبقة مخزون (عند الاستلام أو إعادة كمية من فاتورة محذوفة/معدّلة أو مرتجع عميل) */
+export function pushInventoryLayer(
+  layers: InventoryLayer[],
+  productId: string,
+  quantity: number,
+  unitCost: number,
+  receiptId: string,
+  date: string,
+  costUnknown = false
+): InventoryLayer[] {
+  const qty = toAmount(quantity);
+  if (qty <= 0) return layers;
+  let maxSeq = 0;
+  for (const l of layers) {
+    if (typeof l.seq === 'number' && Number.isFinite(l.seq) && l.seq > maxSeq) {
+      maxSeq = l.seq;
+    }
+  }
+  return [
+    ...layers,
+    {
+      id: generateId(),
+      productId,
+      quantity: qty,
+      unitCost: toAmount(unitCost),
+      ...(costUnknown ? { costUnknown: true } : {}),
+      receiptId,
+      date,
+      seq: maxSeq + 1,
+      createdAt: new Date().toISOString()
+    }
+  ];
+}
+
+/**
+ * AG-P2-بند5: بضاعة أول المدة — رأس مال في المخزون، ومنها ما هو في عهدة مندوب (مستحق له).
+ * مصدر واحد للرقم: كل صفحة تعرضه تقرأ من هنا، مفيش حساب تاني في الشاشة. السطر اللي تكلفته مجهولة
+ * بيتعدّ ويُسمّى، وما بيدخلش في القيمة كأنه صفر (قاعدة م4).
+ */
+export function getOpeningStockSummary(data: { openingInventoryDocs?: any[] }): {
+  value: number; units: number; lines: number;
+  heldByRepsValue: number; heldByRepsUnits: number;
+  inStoreValue: number; unknownLines: number;
+} {
+  const docs = (data.openingInventoryDocs || []).filter((d: any) => !d?.status || d.status === 'approved');
+  let value = 0, units = 0, lines = 0, heldByRepsValue = 0, heldByRepsUnits = 0, unknownLines = 0;
+  for (const d of docs) {
+    for (const it of (d?.items || [])) {
+      lines += 1;
+      const qty = toAmount(it?.quantity);
+      const costKnown = isKnownUnitCost(it?.unitCost, it?.costUnknown);
+      const lineValue = costKnown ? qty * toAmount(it.unitCost) : 0;
+      if (!costKnown) unknownLines += 1;
+      units += qty;
+      value += lineValue;
+      if (String(it?.representativeId || '').trim()) {
+        heldByRepsUnits += qty;
+        heldByRepsValue += lineValue;
+      }
+    }
+  }
+  return { value, units, lines, heldByRepsValue, heldByRepsUnits, inStoreValue: value - heldByRepsValue, unknownLines };
+}
+
+/**
+ * tip30-٦ (حكم المالك، 11 ديسمبر): تقييم المخزون **في لحظة** — أول المدة وآخر المخزون على حدود
+ * الفترة. مفيش لقطة تقييم محفوظة في البيانات، فالرقم ده **إعادة بناء** مش قراءة:
+ *
+ *   قيمة المخزون في T = (طبقات بتاريخ ≤ T بقيمتها المتبقية الآن) + (تكلفة المبيعات اللي حصلت بعد T)
+ *
+ * السبب إن ده مش تخمين: الـFIFO بيستهلك الأقدم أولاً، فالوحدات اللي اتباعت بعد T كانت فعلاً على
+ * الرف في T وخصمها واقع في «المتبقي الآن» — فبنرجّعها. والأهم إن الفرق بين قيمتين محسوبتين بنفس
+ * القاعدة بيتشال فيه الخطأ المشترك، فالمعادلة الرباعية بتقفل على أي فترة، واللي بيفضل ظاهر هو
+ * الفرق الحقيقي بس (استلام محذوف مابيسيبش طبقة أصلاً).
+ *
+ * الحدود المعروفة، وبتتقال على الورق: الطبقات المجهولة التكلفة والمستندات التالفة خارج الطرفين،
+ * ولو الرصيد خرج سالب في أي يوم بيظهر فرق مش بيتخبى.
+ */
+/**
+ * «إعادة تخصيص طبقات صنف واحد من المستندات» (س٥٠، ١٤ ديسمبر).
+ *
+ * العيب المقاس: لما استلام يوصل بتاريخ **أقدم** من حركات موجودة، الفواتير القديمة كانت بتفضل
+ * مخصَّصة على الطبقات اللي كانت موجودة وقتها. مقاس: فاتورة ١ اتخصّصت لطبقة ١٣٩، وبعد استلام
+ * ٥×٨٣ بتاريخ أقدم بقت الطبقات ١×٨٣ + ١×١٣٩ = ٢٢٢ والفيفو الصح ٢×١٣٩ = ٢٧٨.
+ *
+ * الدالة بتعيد تشغيل الفيفو لصنف واحد من المستندات (أول المدة + استلامات + مرتجعات عميل = داخل،
+ * فواتير + مرتجعات مندوب = خارج) **بالترتيب الزمني**، وبترجّع: الطبقات النهائية + تكلفة كل سطر
+ * بيع + الأجزاء اللي اتخصمت من كل سطر (هويتها من مستندها، عشان أي تعديل/حذف بعد كده يرجّعها صح).
+ */
+export interface ReallocLineCost {
+  costAtSale: number;
+  costUnknown: boolean;
+  stockShortfall: number;
+  /** PC-063: وحدات من طبقات وصلت **بعد** تاريخ المستند — كمية تخصم وتكلفتها مجهولة */
+  futureStockQty: number;
+  consumedLayers: ConsumedLayerPart[];
+}
+export function reallocateProductFifo(params: {
+  productId: string;
+  invoices?: any[];
+  receipts?: any[];
+  openingDocs?: any[];
+  returns?: any[];
+  repReturns?: any[];
+  /** PC-017ب (قرار ١٤ ديسمبر): تسويات الجرد بتدخل إعادة بناء الطبقات ككمية بتكلفة غير معروفة */
+  adjustments?: any[];
+  /**
+   * PC-063 (١٤ ديسمبر): الطبقات الحالية نفسها. الطبقة اللي مصدرها مستند متمرَّر بتتحسب من
+   * المستند (مصدر واحد، بلا عدّ مزدوج)، والطبقة اللي ملهاش مستند (نسخة قديمة/استيراد) بتتحسب
+   * أصل — وإلا تغيير تاريخ فاتورة على بيانات بلا مستندات كان بيمسح الرف كله (مقاس: ٥ وحدات
+   * ⇒ طبقات فاضية وتقييم صفر).
+   */
+  layers?: any[];
+}): { layers: InventoryLayer[]; lineCosts: Map<string, ReallocLineCost> } {
+  const pid = String(params.productId || '');
+  const lineCosts = new Map<string, ReallocLineCost>();
+  if (!pid) return { layers: [], lineCosts };
+
+  // داخل: أول المدة (قبل استلامات نفس اليوم) ثم الاستلامات ثم مرتجعات العميل — بترتيب (تاريخ، نوع، مصدر)
+  // PC-019 (١٥ ديسمبر): صنفين بنفس التكلفة في نفس الاستلام كانوا بياخدوا نفس مفتاح الطبقة
+  // (`receipt::date::cost`) ⇒ الطبقتين بيندمجوا، الكمية الكلية بتقل، وحماية «ما نمسحش وحدات»
+  // بتوقف التخصيص فيترفض الحفظ كله. `lineKey` بيفرّق السطور من غير ما يلمس `srcId`.
+  type InSlice = { date: string; sortDate: string; order: number; srcId: string; qty: number; cost: number; unknown: boolean; lineKey: string; createdAt: string; availableFrom?: string };
+  const ins: InSlice[] = [];
+  const addIn = (date: string, order: number, srcId: string, qty: number, cost: number, unknown: boolean, lineKey: string, createdAt = '', sortDate?: string, availableFrom?: string) => {
+    if (!(qty > 0)) return;
+    const d = String(date || '').slice(0, 10);
+    ins.push({ date: d, sortDate: String(sortDate || d).slice(0, 10), order, srcId, qty, cost, unknown, lineKey, createdAt: String(createdAt || ''), ...(availableFrom ? { availableFrom } : {}) });
+  };
+  for (const d of params.openingDocs || []) {
+    if (!d || (d.status && d.status !== 'approved')) continue;
+    const items = (d.items || []) as any[];
+    for (let li = 0; li < items.length; li++) {
+      const it = items[li];
+      if (String(it?.productId || '') !== pid) continue;
+      const cost = toAmount(it?.unitCost);
+      const openingDocDate = String((d as any).openingDate || (d as any).date || '').trim();
+      // R-016: مفتاح سطر فريد لكل مصدر (أول مدة/مرتجع/تسوية/يتيم) لا للاستلام فقط.
+      addIn(openingDocDate, -2, String(d.id || ''), toAmount(it?.quantity), cost, (it as any)?.costUnknown === true || !(cost > 0), 'o' + li, String((d as any).createdAt || ''));
+    }
+  }
+  for (const r of params.receipts || []) {
+    const rItems = (r?.items || []) as any[];
+    for (let li = 0; li < rItems.length; li++) {
+      const it = rItems[li];
+      if (String(it?.productId || '') !== pid) continue;
+      const cost = toAmount(it?.unitCost);
+      addIn(r.date, -1, String(r.id || ''), toAmount(it?.quantity), cost, (it as any)?.costUnknown === true || !(cost > 0), 'l' + li, String((r as any).createdAt || ''));
+    }
+  }
+  // R-014/N2-04: الملغي لا يدخل إعادة التخصيص أبدًا — الفلترة داخل الدالة نفسها.
+  for (const ret of liveReturns(params.returns || [])) {
+    const items = ((ret as any)?.items || []) as any[];
+    for (let li = 0; li < items.length; li++) {
+      const it = items[li];
+      if (String(it?.productId || '') !== pid) continue;
+      const rc = restoreCostOf(it);
+      // R-058: ترتيب FIFO بتاريخ الطبقة الأصلية، والإتاحة من تاريخ المرتجع.
+      const parts = Array.isArray((it as any)?.consumedLayers) ? (it as any).consumedLayers : [];
+      const origDate = parts.map((x: any) => String(x?.date || '')).filter(Boolean).sort()[0] || '';
+      addIn((ret as any).date, 0, `ret-${String((ret as any).id || '')}`, toAmount(it?.quantity), toAmount(rc.cost), rc.unknown === true, 'r' + li, String((ret as any).createdAt || ''), origDate || undefined, origDate ? String((ret as any).date || '').slice(0, 10) : undefined);
+    }
+  }
+  for (const adj of (params.adjustments || [])) {
+    const items = (adj?.items || []) as any[];
+    for (let li = 0; li < items.length; li++) {
+      const it = items[li];
+      if (String(it?.productId || '') !== pid) continue;
+      const qty = toAmount(it?.deltaQuantity);
+      if (!(qty > 0)) continue;
+      const cost = toAmount(it?.unitCost);
+      const unknown = (it as any)?.costUnknown === true || !(cost > 0);
+      addIn(adj.date, -0.5, `adj-${String(adj.id || '')}`, qty, cost, unknown, 'a' + li, String((adj as any).createdAt || ''));
+    }
+  }
+  {
+    const docKeys = new Set(ins.map((i) => i.srcId));
+    for (const l of (params.layers || [])) {
+      if (String((l as any)?.productId || '') !== pid) continue;
+      const rawRid = String((l as any)?.receiptId || '').trim();
+      // R-128: طبقة التسوية receiptId=opening-adj:<id> هي نفس adj-<id> — لا تُعدّ مرتين.
+      const rid = rawRid.replace(/^opening:/, '').replace(/^opening-adj:/, 'adj-');
+      if (rid && (docKeys.has(rid) || docKeys.has(`ret-${rid}`) || docKeys.has(rawRid))) continue;
+      const cost = toAmount((l as any)?.unitCost);
+      const qty = toAmount((l as any)?.quantity);
+      if (!(qty > 0)) continue;
+      addIn(String((l as any)?.date || ''), -0.9, rawRid || String((l as any)?.id || ''), qty, cost,
+        (l as any)?.costUnknown === true || !(cost > 0), 'x' + String((l as any)?.id || ''), String((l as any)?.createdAt || ''));
+    }
+  }
+  // R-016: نفس اليوم بترتيب الإنشاء الحقيقي لا أبجديًا بالمعرّف.
+  ins.sort((a, b) => a.sortDate.localeCompare(b.sortDate) || a.order - b.order
+    || a.createdAt.localeCompare(b.createdAt) || a.srcId.localeCompare(b.srcId) || a.lineKey.localeCompare(b.lineKey));
+
+  type Out = { date: string; order: number; srcId: string; qty: number; invId?: string; lineIndex?: number; createdAt: string };
+  const outs: Out[] = [];
+  for (const inv of (params.invoices || [])) {
+    if (inv?.dataDamaged === true) continue;
+    (inv.items || []).forEach((it: any, idx: number) => {
+      if (String(it?.productId || '') !== pid) return;
+      const qty = toAmount(it?.quantity);
+      if (!(qty > 0)) return;
+      outs.push({ date: String(inv.date || '').slice(0, 10), order: 0, srcId: String(inv.id || ''), qty, invId: String(inv.id || ''), lineIndex: idx, createdAt: String((inv as any).createdAt || '') });
+    });
+  }
+  for (const rr of (params.repReturns || [])) {
+    for (const it of (rr?.items || [])) {
+      if (String(it?.productId || '') !== pid) continue;
+      const qty = toAmount(it?.quantity);
+      if (!(qty > 0)) continue;
+      outs.push({ date: String(rr.date || '').slice(0, 10), order: 1, srcId: String(rr.id || ''), qty, createdAt: String((rr as any).createdAt || '') });
+    }
+  }
+  for (const adj of (params.adjustments || [])) {
+    for (const it of (adj?.items || [])) {
+      if (String(it?.productId || '') !== pid) continue;
+      const qty = toAmount(it?.deltaQuantity);
+      if (!(qty < 0)) continue;
+      outs.push({ date: String(adj.date || '').slice(0, 10), order: 2, srcId: `adj-${String(adj.id || '')}`, qty: Math.abs(qty), createdAt: String((adj as any).createdAt || '') });
+    }
+  }
+  outs.sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.createdAt.localeCompare(b.createdAt) || a.srcId.localeCompare(b.srcId));
+
+  const qty0 = ins.map(sl => sl.qty);
+  // PC-063 (قرار ١٤ ديسمبر): التخصيص يحترم ترتيب التواريخ. المستند بتاريخ D ما بياخدش تكلفة
+  // طبقة وصلت بعد D. الكمية بتتخصم منها (الرف يفضل مطابق) لكن الجزء ده بيتوسم «بضاعة لسه ما
+  // وصلتش» وتكبفته مجهولة — فمستند في الماضي ما بيتقيّمش ببضاعة المستقبل.
+  for (const out of outs) {
+    let left = out.qty;
+    let costSum = 0;
+    let taken = 0;
+    let futureQty = 0;
+    let touchedUnknown = false;
+    const parts: ConsumedLayerPart[] = [];
+    const takeFrom = (idx: number, future: boolean) => {
+      const sl = ins[idx];
+      const avail = qty0[idx];
+      if (!(avail > 0.000001) || !(left > 0.000001)) return;
+      const take = Math.min(avail, left);
+      qty0[idx] = Math.round((avail - take) * 10000) / 10000;
+      left = Math.round((left - take) * 10000) / 10000;
+      taken = Math.round((taken + take) * 10000) / 10000;
+      if (future) { futureQty = Math.round((futureQty + take) * 10000) / 10000; touchedUnknown = true; }
+      else if (sl.unknown) touchedUnknown = true; else costSum += take * sl.cost;
+      parts.push({
+        layerId: `${sl.srcId}::${sl.sortDate}::${sl.cost}#${sl.lineKey}`,
+        productId: pid,
+        quantity: take,
+        unitCost: sl.cost,
+        // نفس قاعدة consumeFifoLayers: تكلفة الطبقة الحقيقية على الجزء، والجهالة على السطر.
+        costUnknown: sl.unknown,
+        date: sl.sortDate,
+        receiptId: sl.srcId,
+        ...(future ? { futureStock: true } : {})
+      } as ConsumedLayerPart);
+    };
+    const notYet = (sl: InSlice) => !!(out.date && ((sl.availableFrom && sl.availableFrom > out.date) || (sl.date && sl.date > out.date)));
+    for (let i = 0; i < ins.length && left > 0.000001; i++) {
+      if (!(qty0[i] > 0.000001)) continue;
+      if (notYet(ins[i])) continue;
+      takeFrom(i, false);
+    }
+    for (let i = 0; i < ins.length && left > 0.000001; i++) {
+      if (!(qty0[i] > 0.000001)) continue;
+      if (!notYet(ins[i])) continue;
+      takeFrom(i, true);
+    }
+    if (out.invId) {
+      const avg = taken > 0 ? roundMoney(costSum / taken) : 0;
+      lineCosts.set(`${out.invId}#${out.lineIndex}`, {
+        costAtSale: avg,
+        // R-015: عجز جزئي = تكلفة غير مؤكدة للسطر كله، لا «معروفة» بمتوسط الجزء.
+        costUnknown: touchedUnknown || left > 0.000001,
+        stockShortfall: Math.round(left * 10000) / 10000,
+        futureStockQty: futureQty,
+        consumedLayers: parts
+      });
+    }
+  }
+
+  const layers: InventoryLayer[] = [];
+  ins.forEach((sl, i) => {
+    const q = qty0[i];
+    if (!(q > 0.000001)) return;
+    layers.push({
+      id: `${sl.srcId || 'L'}::${sl.sortDate}::${sl.cost}#${sl.lineKey}`,
+      productId: pid,
+      quantity: Math.round(q * 10000) / 10000,
+      unitCost: sl.cost,
+      ...(sl.unknown ? { costUnknown: true } : {}),
+      receiptId: sl.srcId,
+      date: sl.sortDate,
+      seq: i + 1,
+      ...(sl.createdAt ? { createdAt: sl.createdAt } : {}),
+      ...(sl.availableFrom ? { availableFrom: sl.availableFrom } : {})
+    } as InventoryLayer);
+  });
+  return { layers, lineCosts };
+}
+
+export function getInventoryValuationAsOf(params: {
+  layers?: any[];
+  invoices?: any[];
+  receipts?: any[];
+  openingDocs?: any[];
+  /**
+   * تدقيق مستقل (١.٧.٣٤): المرتجعات اللي رجعت للمخزون. مش لازم تكون طبقتها موجودة —
+   * استعادة نسخة قديمة أو استيراد JSON بدون جدول الطبقات بيسيب مرتجعاً بلا طبقة، والتقييم
+   * كان بيتجاهله فيطلع ناقصاً بقيمته (مقاس: ١٨٠٠ بدل ١٩٠٠ على مرتجع ١٠٠).
+   */
+  returns?: any[];
+  /**
+   * كسر المراجع (١٤ ديسمبر): مرتجعات المندوب كانت **غايبة** عن إعادة البناء خالص — استلامين
+   * ٢٠ وحدة ← مرتجع مندوب ٣ ⇒ الطبقات ١١٢٠ وإعادة البناء ٢٣٠٠. الوحدات اللي خرجت من عهدة
+   * المندوب لازم تخرج من الأصل زي البيع بالظبط.
+   */
+  repReturns?: any[];
+  adjustments?: any[];
+  products?: Product[];
+  /** تاريخ الحد بصيغة YYYY-MM-DD */
+  date: string;
+  /** start: ما قبل التاريخ (بداية الفترة) — end: حتى التاريخ (آخر الفترة) */
+  boundary?: 'start' | 'end';
+}): {
+  value: number;
+  unknownLayers: number;
+  layers: number;
+  unknownLayerProductIds: string[];
+  /** تكلفة مبيعات بعد الحد اللي اترجعت للقيمة — بيان على الورق */
+  addedBackSales: number;
+  addedBackInvoices: number;
+  /** وحدات اتعادت بناؤها من الاستلامات/أول المدة عشان الـFIFO يشتغل على الأصل مش على المتبقي */
+  reconstructedUnits: number;
+  /** تكلفة المبيعات على أساس الـFIFO (من الطبقات) لحد الحد — بتتقارن بالمخزَّنة في سطر الفرق */
+  fifoCostOfSales: number;
+} {
+  const day = String(params.date || '').slice(0, 10);
+  const boundary = params.boundary === 'start' ? 'start' : 'end';
+  const layers = (params.layers || []).filter((l) => l && String(l.productId || ''));
+  const inScope = (d: string) => {
+    const dd = String(d || '').slice(0, 10);
+    if (!day) return true;
+    if (!dd) return true; // طبقة بلا تاريخ مالها موضع على الخط الزمني — تتعدّ في الطرفين
+    return boundary === 'start' ? dd < day : dd <= day;
+  };
+
+  // tip30-٦ (تصحيح): القيمة في لحظة = إعادة تشغيل الـFIFO من الأصل، مش «المتبقي الآن + مبيعات بعد الحد».
+  // الطريقة القديمة كانت بتضيف مبيعات بعد الحد من غير ما تعرف طبقة إيه اللي باعت، فاستلام جوه
+  // الفترة كان بيتحسب مرتين: مرة في أول المدة (عن طريق مبيعاته) ومرة في المشتريات.
+  // الأصل هنا من مستند الاستلام/أول المدة (الكمية اللي دخلت)، والمتبقي من الطبقة نفسها لما مفيش مستند.
+  const originQty = new Map<string, number>();
+  const addDoc = (docId: string, doc: any) => {
+    for (const it of (doc?.items || [])) {
+      const pid = String(it?.productId || '');
+      if (!pid) continue;
+      const key = `${docId}|${pid}`;
+      originQty.set(key, (originQty.get(key) || 0) + (Number(it?.quantity) || 0));
+    }
+  };
+  for (const r of params.receipts || []) if (r && r.id) addDoc(String(r.id), r);
+  for (const d of params.openingDocs || []) if (d && d.id && (!d.status || d.status === 'approved')) addDoc(String(d.id), d);
+
+  type Ev = { date: string; order: number; kind: 'in' | 'out'; productId: string; qty: number; cost: number; unknown: boolean; layerId?: string; sortDate?: string };
+  const events: Ev[] = [];
+  // ١٢ ديسمبر (مراجعة 1.7.33): نفس عيب بادئة `opening:` اللي اتصلح في getStockLayerDrift،
+  // لسه هنا. طبقة أول المدة بتتكتب بـ`receiptId = 'opening:' + doc.id`، والمقارنة كانت بالمفتاح
+  // الخام — فالمستند ما كانش بيتطابق وبيتضاف تاني كأصل (٢٣٠٠ و١٣٠ وحدة بدل ١١٥٠ و٦٥).
+  const originDocKey = (receiptId: unknown) => String(receiptId || '').replace(/^opening:/, '');
+  // كسر المراجع (١٤ ديسمبر، مسار التاريخ): أي عملية بتعيد ترقيم الطبقة (تعديل فاتورة، مرتجع مندوب)
+  // بتخلّي الطبقة تحمل رقم الفاتورة/المرتجع بدل رقم الاستلام — فالمستند مبقاش له طبقة مطابقة
+  // وبيتضاف كأصل **جنب** الطبقة. مقاس: فاتورة ١٢ بتاريخ ١١/١٢ ← تعديل لـ١٠ ⇒ تقييم ١١/١٢
+  // ١٣١٦٫٦٧ والصح ٧٠٠ (+٦١٦٫٦٧ = قيمة الطبقة نفسها).
+  // القاعدة: **المستندات هي الأصل** لأي صنف ليه مستند (استلام أو أول مدة). الطبقة بتدخل كأصل
+  // للصنف اللي مالهوش مستند بس (نسخة قديمة/استيراد بلا مستندات). كده مستحيل يتحسب الاتنين مع بعض.
+  const documentedProductIds = new Set<string>();
+  for (const r of params.receipts || []) for (const it of ((r as any)?.items || [])) {
+    const pid = String(it?.productId || '');
+    if (pid) documentedProductIds.add(pid);
+  }
+  for (const d of params.openingDocs || []) {
+    if (!d || (d.status && d.status !== 'approved')) continue;
+    for (const it of ((d as any)?.items || [])) {
+      const pid = String(it?.productId || '');
+      if (pid) documentedProductIds.add(pid);
+    }
+  }
+  // طبقة المرتجع `ret-<id>` بتتحسب من طبقتها لما المرتجع نفسه مش متمرَّر للدالة (نداء قديم
+  // مايمرّرش `returns`) — وإلا الوحدات الراجعة تتوه. لما المرتجع متمرَّر، مستنده هو الأصل.
+  const providedReturnIds = new Set<string>();
+  for (const r of params.returns || []) {
+    const rid = String((r as any)?.id || '');
+    if (rid) { providedReturnIds.add(rid); providedReturnIds.add(`ret-${rid}`); }
+  }
+  // مفاتيح المستندات المعروفة (استلام/أول مدة/فاتورة) — الطبقة اللي مفتاحها معروف متبقيه،
+  // والطبقة اللي مفتاحها مش معروف (مرتجع بمعرّف مختلف، أو مصدر قديم) بتتحسب أصل عشان ما تتوهش.
+  const knownDocKeys = new Set<string>();
+  for (const r of params.receipts || []) if ((r as any)?.id) knownDocKeys.add(String((r as any).id));
+  for (const d of params.openingDocs || []) if ((d as any)?.id) knownDocKeys.add(String((d as any).id));
+  for (const inv of params.invoices || []) {
+    if ((inv as any)?.id) knownDocKeys.add(String((inv as any).id));
+    if ((inv as any)?.number) knownDocKeys.add(String((inv as any).number));
+  }
+  for (const l of layers) {
+    const pid = String(l.productId);
+    const layerReceiptId = String((l as any).receiptId || '');
+    const isReturnLayer = layerReceiptId.startsWith('ret-');
+    const returnDocProvided = isReturnLayer && providedReturnIds.has(layerReceiptId.slice(4));
+    const knownDoc = knownDocKeys.has(layerReceiptId) || knownDocKeys.has(originDocKey(layerReceiptId)) || providedReturnIds.has(layerReceiptId);
+    if (documentedProductIds.has(pid) && knownDoc) continue; // ليه مستند — المستند هو الأصل، والطبقة متبقيه
+    const cost = toAmount(l.unitCost);
+    const unknown = (l as any).costUnknown === true || !(cost > 0);
+    events.push({ date: String(l.date || '').slice(0, 10), order: Number(l.seq ?? 0), kind: 'in', productId: pid, qty: toAmount(l.quantity), cost, unknown, layerId: String(l.id || '') });
+  }
+  // تدقيق مستقل (١٣ ديسمبر، 1.7.38): الاستلام اللي **طبقته اتستهلكت بالكامل** (اتشالت من جدول
+  // الطبقات لما خلصت) كان بيختفي من الأصل خالص — فالبيع اللي استهلكه بيتخصم من الاستلام اللي بعده،
+  // والتقييم يطلع أقل من الحقيقة لحد ما يوصل صفر. مقاس: استلامان 5@60 و5@70 ثم بيع 5 ⇒ الطبقات
+  // على الرف 5×70 = 350 والتقييم بيرجع 0؛ وبيع 3 (أقدم طبقة فاضل منها) ⇒ 470 صح.
+  // المستند نفسه أصل زي مستند أول المدة بالظبط: بيتضاف مرة واحدة لما ميكونش له طبقة.
+  const receiptLayerKeys = new Set(layers.map((l) => `${String((l as any).receiptId || '')}|${String(l.productId || '')}`));
+  for (const r of params.receipts || []) {
+    if (!r || !r.id) continue;
+    for (const it of ((r as any).items || [])) {
+      const pid = String(it?.productId || '');
+      const qty = toAmount(it?.quantity);
+      if (!pid || !(qty > 0)) continue;
+      // (١٤ ديسمبر) المستند هو الأصل دايماً للصنف اللي ليه مستند — الطبقة متبقيه مش أصله،
+      // فما ينفعش الاستلام يتخطى لما يلاقي طبقة مطابقة ولا يتضاف جنبها.
+      const cost = toAmount(it?.unitCost);
+      const unknown = (it as any)?.costUnknown === true || !(cost > 0);
+      events.push({ date: String((r as any).date || '').slice(0, 10), order: 0, kind: 'in', productId: pid, qty, cost, unknown });
+    }
+  }
+  // tip30-١١ (حكم المالك، 11 ديسمبر): مستند أول المدة اللي **مالوش طبقة** كان قيمته بتضيع في صمت
+  // في التقييم المفلتر، والمعادلة كانت بتقفل على صفر وهي ناقصة. المستند بيدخل كأصل (كمية + تكلفة)
+  // زي الاستلام بالظبط — مرة واحدة بس، وحدود الفترة هي اللي تحدد يقع في أول المدة ولا في الوارد.
+  const layerKeys = new Set(layers.map((l) => `${originDocKey(l.receiptId)}|${String(l.productId || '')}`));
+  for (const d of params.openingDocs || []) {
+    if (!d || !d.id || (d.status && d.status !== 'approved')) continue;
+    for (const it of (d.items || [])) {
+      const pid = String(it?.productId || '');
+      if (!pid) continue;
+      // نفس قاعدة الاستلام: مستند أول المدة أصل مرة واحدة، والطبقة متبقيه.
+      const qty = toAmount(it?.quantity);
+      if (!(qty > 0)) continue;
+      const cost = toAmount(it?.unitCost);
+      const unknown = (it as any)?.costUnknown === true || !(cost > 0);
+      // (١٤ ديسمبر) أول المدة بتسبق أي استلام في نفس اليوم — هي أول رصيد في الخط الزمني.
+      // ترتيبها بعد الاستلام كان بيخلّي الـFIFO ياخد من الاستلام الأول ويحسب الوحدة الرخيصة
+      // متأخرة (مقاس: ورقة ديسمبر 1840 بدل 1940 و«أول المدة» 1500 بدل 1600).
+      // AGP-069 (C-NEW-6 · R-131): مستند أول المدة مالوش حقل `date` — بيكتب `openingDate`.
+      // القراية من `d.date` لوحدها كانت بترجّع تاريخاً فاضياً، فالمستند كان بيقع في كل الفترات
+      // (تقييم آخر يناير كان بيشمّل أول مدة فبراير). نفس قاعدة السطر 1807.
+      events.push({ date: String((d as any).openingDate || (d as any).date || '').slice(0, 10), order: -1, kind: 'in', productId: pid, qty, cost, unknown });
+    }
+  }
+  // مرتجع المندوب: بضاعة خرجت من المخزون (راجعة للمورد) — بتتخصم من الأصل زي البيع.
+  for (const rr of params.repReturns || []) {
+    for (const it of ((rr as any)?.items || [])) {
+      const pid = String(it?.productId || '');
+      const qty = toAmount(it?.quantity);
+      if (!pid || !(qty > 0)) continue;
+      events.push({ date: String((rr as any).date || '').slice(0, 10), order: 0, kind: 'out', productId: pid, qty, cost: 0, unknown: false });
+    }
+  }
+  for (const inv of params.invoices || []) {
+    if (inv?.dataDamaged === true) continue;
+    for (const it of (inv?.items || [])) {
+      const pid = String(it?.productId || '');
+      const qty = toAmount(it?.quantity);
+      if (!pid || !(qty > 0)) continue;
+      events.push({ date: String(inv.date || '').slice(0, 10), order: 0, kind: 'out', productId: pid, qty, cost: 0, unknown: false });
+    }
+  }
+  // تدقيق مستقل (١.٧.٣٤): المرتجع اللي **مالوش طبقة مستعادة** (استعادة/استيراد قديم/جدول طبقات
+  // ناقص) كان بيضيع من التقييم: الكمية على الرف والورقة ناقصة بقيمتها، والمعادلة بتفتح بفرق
+  // مالوش سبب مسمّى. بيتضاف كأصل زي مستند أول المدة بالظبط — مرة واحدة بس، ومش بيتعدّ مرتين
+  // لو الطبقة `ret-<id>` موجودة (البرنامج بيكتبها في مسار المرتجع العادي).
+  const returnLayerKeys = new Set(layers.map((l) => `${String((l as any).receiptId || '')}|${String((l as any).productId || '')}`));
+  for (const ret of liveReturns(params.returns)) {
+    if (!ret || (ret as any).dataDamaged === true) continue;
+    const retId = String((ret as any).id || '');
+    for (const it of ((ret as any).items || [])) {
+      const pid = String(it?.productId || '');
+      const qty = toAmount(it?.quantity);
+      if (!pid || !(qty > 0)) continue;
+      // (١٤ ديسمبر) نفس قاعدة الاستلام: المرتجع أصل مرة واحدة من مستنده، والطبقة `ret-<id>`
+      // متبقيه — ما تمنعش المستند ولا تتضاف جنبه.
+      const { cost, unknown } = restoreCostOf(it);
+      const parts = Array.isArray((it as any)?.consumedLayers) ? (it as any).consumedLayers : [];
+      const origDate = parts.map((x: any) => String(x?.date || '')).filter(Boolean).sort()[0] || '';
+      events.push({ date: String((ret as any).date || '').slice(0, 10), order: 0, kind: 'in', productId: pid, qty, cost, unknown, sortDate: origDate || String((ret as any).date || '').slice(0, 10) });
+    }
+  }
+  // نفس اليوم: الداخل قبل الخارج (استلام وبيع في نفس اليوم = البيع بياخد من الاستلام)
+  // R-059/R-060: تسويات الجرد وارد/صادر بتاريخها في إعادة البناء.
+  for (const adj of params.adjustments || []) {
+    for (const it of ((adj as any)?.items || [])) {
+      const pid = String(it?.productId || '');
+      const delta = toAmount(it?.deltaQuantity);
+      if (!pid || delta === 0) continue;
+      const cost = toAmount(it?.unitCost);
+      events.push({
+        date: String((adj as any)?.date || '').slice(0, 10), order: -0.5,
+        kind: delta > 0 ? 'in' : 'out', productId: pid, qty: Math.abs(delta),
+        cost, unknown: (it as any)?.costUnknown === true || !(cost > 0)
+      });
+    }
+  }
+  events.sort((a, b) => (a.date || '').localeCompare(b.date || '')
+    || (a.kind === b.kind ? a.order - b.order : (a.kind === 'in' ? -1 : 1))
+    || (a.layerId || '').localeCompare(b.layerId || ''));
+
+  const queues = new Map<string, Array<{ qty: number; cost: number; unknown: boolean; productId: string; sortDate: string }>>();
+  let reconstructedUnits = 0;
+  let fifoCostOfSales = 0;
+  for (const ev of events) {
+    if (day && ev.date && (boundary === 'start' ? ev.date >= day : ev.date > day)) continue;
+    const q = queues.get(ev.productId) || [];
+    if (ev.kind === 'in') {
+      q.push({ qty: ev.qty, cost: ev.cost, unknown: ev.unknown, productId: ev.productId, sortDate: ev.sortDate || ev.date });
+      q.sort((a, b) => a.sortDate.localeCompare(b.sortDate)); // R-058
+      reconstructedUnits += ev.qty;
+    } else {
+      let left = ev.qty;
+      while (left > 0.000001 && q.length > 0) {
+        const head = q[0];
+        const take = Math.min(head.qty, left);
+        head.qty -= take;
+        left -= take;
+        if (!head.unknown) fifoCostOfSales += take * head.cost;
+        if (head.qty <= 0.000001) q.shift();
+      }
+      // بيع بلا رصيد كافٍ: مفيش وحدات تتخصم — الفرق بيظهر في المعادلة مش بيتخبى
+    }
+    queues.set(ev.productId, q);
+  }
+
+  let value = 0, unknownLayers = 0, counted = 0;
+  const unknownLayerProductIds: string[] = [];
+  for (const [, q] of queues) {
+    for (const unit of q) {
+      if (!(unit.qty > 0.000001)) continue;
+      counted += 1;
+      if (unit.unknown) {
+        unknownLayers += 1;
+        if (unit.productId && !unknownLayerProductIds.includes(unit.productId)) unknownLayerProductIds.push(unit.productId);
+        continue;
+      }
+      value += unit.qty * unit.cost;
+    }
+  }
+  const inScopeLayers = layers.filter((l) => inScope(String(l.date || '')));
+  // كسر المراجع (١٤ ديسمبر): أي عملية **بتعيد ترقيم الطبقة** (تعديل فاتورة، مرتجع مندوب) بتخلّي
+  // طبقة الاستلام تحمل رقم الفاتورة/المرتجع بدل رقم الاستلام — فمستند الاستلام مبقاش له طبقة
+  // بيتطابق معاها، وبيتضاف تاني كأصل. مقاس: استلام ١٠×٦٠ + ١٠×٧٠ ← فاتورة ١٢ ← تعديل لـ١٠ ⇒
+  // الرف ٦١٦٫٦٧ والتقييم ١٣١٦٫٦٧ (+٧٠٠)، وتقرير الفترة يقول آخر المخزون ١٣٣٠ بدل ٦٣٠.
+  // القاعدة: **الطبقات هي الحقيقة** لما مجموع كميتها يساوي كمية الإعادة — إعادة البناء للاستلام
+  // اللي طبقته اتشالت بالكامل بس (الكمية أقل)، مش لتسعير طبقة اتعاد ترقيمها.
+  let layerQty = 0;
+  let layerValue = 0;
+  let layerUnknown = 0;
+  for (const l of inScopeLayers) {
+    const qty = Number(l.quantity) || 0;
+    if (!(qty > 0.000001)) continue;
+    const cost = toAmount(l.unitCost);
+    if ((l as any).costUnknown === true || !(cost > 0)) { layerUnknown += 1; continue; }
+    layerQty += qty;
+    layerValue += qty * cost;
+  }
+  let replayQty = 0;
+  for (const [, q] of queues) {
+    for (const unit of q) if (unit.qty > 0.000001) replayQty += unit.qty;
+  }
+  // «الآن»: الطبقات هي الحقيقة — هي اللي على الرف بتكلفتها المخزَّنة (بما فيها طبقة اتعاد
+  // ترقيمها/تسعيرها بتعديل فاتورة أو مرتجع مندوب). إعادة البناء من المستندات لازمة **للتاريخ**
+  // (تقييم لحظة فاتت)، لأن الطبقة بتحمل المتبقي النهارده مش المتبقي وقتها.
+  const localToday = (() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  })();
+  // (١٤ ديسمبر) مفيش «الطبقات هي الحقيقة» في اللحظة الحالية: الطبقة كاش للمتبقي، وإعادة البناء
+  // من المستندات هي اللي بتعرف تسدّد عجز قديم (استلام بتاريخ أقدم من فاتورة بيع من صفر) —
+  // مقاس: صنف صفر ← بيع ١ ⇒ -1، ثم استلام ٦×١١٠ بتاريخ ١٢/١٢ ⇒ الطبقات ٦ (٦٦٠) والصح ٥ (٥٥٠).
+  void layerValue; void layerUnknown; void replayQty; void localToday;
+  return {
+    value: roundMoney(value),
+    unknownLayers,
+    layers: inScopeLayers.length,
+    unknownLayerProductIds,
+    addedBackSales: 0,
+    addedBackInvoices: 0,
+    reconstructedUnits: roundMoney(reconstructedUnits),
+    fifoCostOfSales: roundMoney(fifoCostOfSales)
+  };
+}
+
+/**
+ * tip30-٦: أساس الورقة على فترة — أول المدة وآخر المخزون على حدودها. دالة واحدة بيستخدمها
+ * الورق والتست، عشان الرقم اللي بيتقاس هو الرقم اللي بيطبع مش نسخة تانية منه.
+ */
+export function getPeriodValuationBasis(params: {
+  layers?: any[];
+  invoices?: any[];
+  products?: Product[];
+  receipts?: any[];
+  openingDocs?: any[];
+  returns?: any[];
+  repReturns?: any[];
+  adjustments?: any[];
+  fromDate?: string;
+  toDate?: string;
+}): {
+  rebuilt: boolean;
+  // `opening`/`closing` هما نفسهما اللي `getInventoryValuationAsOf` بترجّعه — فالنوع هو نوعها،
+  // مش مجموعة فرعية مكتوبة بإيد بتنقص حقول (`fifoCostOfSales`, `reconstructedUnits`) الشاشة بتقراها.
+  opening: ReturnType<typeof getInventoryValuationAsOf> | null;
+  closing: ReturnType<typeof getInventoryValuationAsOf> | null;
+} {
+  const from = String(params.fromDate || '').trim();
+  const to = String(params.toDate || '').trim();
+  if (!from && !to) return { rebuilt: false, opening: null, closing: null };
+  const base = {
+    layers: params.layers, invoices: params.invoices, products: params.products,
+    receipts: (params as any).receipts, openingDocs: (params as any).openingDocs,
+    returns: (params as any).returns, repReturns: (params as any).repReturns, adjustments: (params as any).adjustments
+  };
+  const opening = from ? getInventoryValuationAsOf({ ...base, date: from, boundary: 'start' }) : null;
+  const closing = to ? getInventoryValuationAsOf({ ...base, date: to, boundary: 'end' }) : null;
+  return { rebuilt: true, opening, closing };
+}
+
+/**
+ * tip30-١١: قيمة مستندات أول المدة **داخل الفترة** — المستند اللي تاريخه جوه الفترة مش أول مدة،
+ * ده وارد الفترة. بيدخل في طرف المشتريات مرة واحدة، وإلا المعادلة بتبقى ناقصة بمقداره وهي مقفولة.
+ */
+export function getOpeningDocsValueInPeriod(
+  docs: any[] | undefined,
+  fromDate?: string,
+  toDate?: string
+): { value: number; docs: number; names: string[] } {
+  const from = String(fromDate || '').trim();
+  const to = String(toDate || '').trim();
+  if (!from && !to) return { value: 0, docs: 0, names: [] };
+  let value = 0, count = 0;
+  const names: string[] = [];
+  for (const d of docs || []) {
+    if (!d || (d.status && d.status !== 'approved')) continue;
+    // AGP-069: نفس الحقل — `openingDate` هو تاريخ المستند، و`date` مش موجود عليه.
+    const day = String((d as any).openingDate || (d as any).date || '').slice(0, 10);
+    if (!day) continue;
+    if (from && day < from) continue;
+    if (to && day > to) continue;
+    count += 1;
+    const label = String(d.number || d.id || '').trim();
+    if (label) names.push(label);
+    for (const it of (d.items || [])) {
+      const qty = toAmount(it?.quantity);
+      if (!(qty > 0)) continue;
+      if (!isKnownUnitCost(it?.unitCost, it?.costUnknown)) continue;
+      value += qty * toAmount(it.unitCost);
+    }
+  }
+  return { value: roundMoney(value), docs: count, names };
+}
+
+/** PC-111: حالة رصيد الصنف في تقرير المخزون. السالب حالة تالتة، مش «منخفض». */
+/**
+ * PC-111 (قرار ١٤ ديسمبر): أعمدة ورقة المخزون في مكان واحد. كانت ٧ أعمدة مبنية داخل الشاشة —
+ * رصيد ورقم وسعر بلا طبقات ولا قيمة، فالمحل يقرا «١٠ وحدات» ومش عارف منها كام بلا تكلفة معروفة.
+ * الأعمدة الزيادة بتتحسب من الطبقات نفسها (نفس مصدر التقييم).
+ */
+export function buildStockReportRows(products: any[] = [], layers: any[] = []): { headers: string[]; rows: any[][] } {
+  const today = todayLocalDate();
+  const totals = new Map<string, { qty: number; value: number; unknownQty: number; futureQty: number; futureValue: number }>();
+  for (const l of layers || []) {
+    const pid = String((l && l.productId) || '');
+    if (!pid) continue;
+    const cur = totals.get(pid) || { qty: 0, value: 0, unknownQty: 0, futureQty: 0, futureValue: 0 };
+    const qty = toAmount(l && l.quantity);
+    const d = String((l && (l.availableFrom || l.date)) || '').slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d > today) {
+      // R-132: المستقبلية مستبعدة من القيمة ومسمّاة بكمية وقيمة.
+      cur.futureQty += qty;
+      if (isKnownUnitCost(l && l.unitCost, l && l.costUnknown)) cur.futureValue += qty * toAmount(l.unitCost);
+      totals.set(pid, cur);
+      continue;
+    }
+    cur.qty += qty;
+    if (isKnownUnitCost(l && l.unitCost, l && l.costUnknown)) cur.value += qty * toAmount(l.unitCost);
+    else cur.unknownQty += qty;
+    totals.set(pid, cur);
+  }
+  const headers = ['الصنف', 'التجاري', 'المخزون', 'الحد الأدنى', 'شراء', 'بيع', 'الحالة', 'كمية الطبقات', 'قيمة الطبقات', 'كمية بلا تكلفة معروفة', 'طبقات مستقبلية مستبعدة', 'قيمة المستقبلية المستبعدة'];
+  const rows = (products || []).map((p: any) => {
+    const t = totals.get(String(p.id)) || { qty: 0, value: 0, unknownQty: 0, futureQty: 0, futureValue: 0 };
+    // R-102: فائض الرصيد عن الطبقات بلا تكلفة حتى لو وُجدت طبقات جزئية.
+    const excess = Math.max(0, toAmount(p.currentStock) - t.qty);
+    const unknownQty = roundMoney(t.unknownQty + excess);
+    return [
+      p.name, p.tradeName, p.currentStock, p.minStock,
+      p.purchasePrice == null ? 'غير معروف' : p.purchasePrice,
+      p.salePrice == null ? 'غير معروف' : p.salePrice,
+      stockStateLabel(p.currentStock, p.minStock),
+      roundMoney(t.qty),
+      roundMoney(t.value),
+      unknownQty,
+      roundMoney(t.futureQty),
+      roundMoney(t.futureValue)
+    ];
+  });
+  return { headers, rows };
+}
+
+export function stockStateLabel(currentStock: number, minStock: number): 'سالب' | 'منخفض' | 'طبيعي' {
+  const stock = Number(currentStock) || 0;
+  const min = Number(minStock) || 0;
+  if (stock < 0) return 'سالب';
+  if (stock <= min) return 'منخفض';
+  return 'طبيعي';
+}
+
+export function getInventoryValuation(layers: any[], products?: any[]): {
+  value: number;
+  unknownLayers: number;
+  layers: number;
+  /** أصناف الطبقات المستبعدة — عشان الورقة تسمّيها بأسمائها لا بعددها وحده */
+  unknownLayerProductIds: string[];
+  /** AGP-070: طبقات بتاريخ مستقبلي اتستبعدت من تقييم النهارده — بتتسمّى مش بتختفي. */
+  futureDatedLayers?: number;
+  futureDatedValue?: number;
+  futureDatedQuantity?: number;
+  futureDatedProductIds?: string[];
+  /** أسماء الأصناف اللي ليها طبقة مستقبلية مستبعدة (لو الأصناف اتبعتت) — الورق بيسمّي مش برقم */
+  futureDatedProductNames?: string[];
+} {
+  let value = 0, unknownLayers = 0;
+  const unknownLayerProductIds: string[] = [];
+  // ١٥ ديسمبر (مقاس البوّاب على الهاتف): طبقة بتاريخ مستقبلي كانت بتتحسب في تقييم النهارده —
+  // مخزون وتكلفة مش في المحل. التقييم بيقيس النهارده، فالمستقبلية بتظهر أول ما تاريخها يجي.
+  // `todayLocalDate` محلي مش UTC (التاريخ بـUTC بيقرا بكرة قبل منتصف الليل المحلي).
+  const today = todayLocalDate();
+  const layerDay = (l: any) => String(l?.availableFrom || l?.date || '').trim().slice(0, 10);
+  const liveLayers = (layers || []).filter((l: any) => {
+    const d = layerDay(l);
+    return !/^\d{4}-\d{2}-\d{2}$/.test(d) || d <= today;
+  });
+  // AGP-070 (مقاس المشرف ١١:٢٢): الطبقة المستقبلية كانت بتتشال **بصامت** — لا عدّاد ولا اسم،
+  // بينما الطبقة المجهولة بتتسمّى. المستبعد بيتعدّ ويُسمّى زي أي استبعاد تاني في البرنامج.
+  const futureDated = (layers || []).filter((l: any) => {
+    const d = layerDay(l);
+    return /^\d{4}-\d{2}-\d{2}$/.test(d) && d > today;
+  });
+  for (const l of liveLayers) {
+    // tip25 (حكم المالك): طبقة بلا تكلفة مقروءة أكبر من صفر مجهولة — الصفر ليس تكلفة معروفة.
+    // نفس تعريف سطر أول المدة نفسه (isKnownUnitCost) — سطحان برقمين متفقين بالسكر مش برقمين
+    // اتحسبوا مرتين.
+    if (!isKnownUnitCost(l?.unitCost, l?.costUnknown)) {
+      unknownLayers += 1;
+      const pid = String(l?.productId || '');
+      if (pid && !unknownLayerProductIds.includes(pid)) unknownLayerProductIds.push(pid);
+      continue;
+    }
+    value += toAmount(l.quantity) * toAmount(l.unitCost);
+  }
+  // PC-111 (قرار ١٤ ديسمبر): صنف عليه كمية في الرف **وصفر طبقات** كان بيختفي من التقييم بلا
+  // تسمية (value صفر و`unknownLayerProductIds` فاضية) — الوحدات موجودة ومحدش عارف قيمتها.
+  // القاعدة: كمية بلا طبقة تُعدّ **مجهولة** وتتسمّى بصنفها، زي الطبقة المجهولة بالظبط.
+  for (const p of products || []) {
+    const pid = String((p as any)?.id || '');
+    if (!pid) continue;
+    const stock = Number((p as any)?.currentStock) || 0;
+    if (!(stock > 0)) continue;
+    // R-102/R-132: رصيد أكبر من طبقاته الحالية = جزء بلا تكلفة، حتى مع طبقات جزئية/مستقبلية.
+    const layerQty = liveLayers.filter((l: any) => String(l?.productId || '') === pid)
+      .reduce((sum: number, l: any) => sum + toAmount(l?.quantity), 0);
+    if (layerQty >= stock - 0.000001) continue;
+    unknownLayers += 1;
+    if (!unknownLayerProductIds.includes(pid)) unknownLayerProductIds.push(pid);
+  }
+  // AGP-070: الطبقات المستقبلية المستبعدة بتتسمّى بالعدد والقيمة، مش بتختفي.
+  return {
+    value, unknownLayers, layers: (layers || []).length, unknownLayerProductIds,
+    futureDatedLayers: futureDated.length,
+    futureDatedValue: Math.round(futureDated.reduce((x: number, l: any) => x + toAmount(l.quantity) * toAmount(l.unitCost), 0) * 100) / 100,
+    futureDatedQuantity: roundMoney(futureDated.reduce((x: number, l: any) => x + toAmount(l.quantity), 0)),
+    futureDatedProductIds: Array.from(new Set(futureDated.map((l: any) => String(l?.productId || '')).filter(Boolean))),
+    futureDatedProductNames: Array.from(new Set(futureDated.map((l: any) => {
+      const pid = String(l?.productId || '');
+      const prod = (products || []).find((x: any) => String((x as any)?.id || '') === pid) as any;
+      return String(prod?.name || '');
+    }).filter(Boolean)))
+  };
+}

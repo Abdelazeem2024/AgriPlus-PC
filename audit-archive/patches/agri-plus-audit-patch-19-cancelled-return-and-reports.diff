@@ -1,0 +1,1692 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/components/BackupRestoreSection.tsx v138fix/src/components/BackupRestoreSection.tsx
+--- v138/src/components/BackupRestoreSection.tsx	2026-12-13 14:23:24.000000000 +0200
++++ v138fix/src/components/BackupRestoreSection.tsx	2026-12-14 12:19:52.759789717 +0200
+@@ -6,7 +6,7 @@
+   FileArchive, Eye, EyeOff, X
+ } from 'lucide-react';
+ import { useApp } from '../store/AppContext';
+-import { exportToJSONAsync, flushToSqlite, importFromJSONAsync } from '../db/storage';
++import { exportToJSONAsync, flushToSqlite, importFromJSONAsync, absentTablesInImportJson } from '../db/storage';
+ import { todayLocalDate } from '../lib/utils';
+ import { hasUnsavedWork } from '../lib/unsavedWork';
+ import { appAlert, appConfirm } from '../lib/dialogs';
+@@ -205,7 +205,9 @@
+   const handleLegacyJsonExport = async () => {
+     const proceed = appConfirm(
+       'تنبيه أمان: التصدير بصيغة JSON نصي يكون غير مشفّر ولا يتضمن فحص سلامة SHA-256.\n' +
+-      'للحماية الكاملة في نسخة سطح المكتب يُنصح باستخدام (.agpbackup).\n\n' +
++      'وكمان **مش نسخة احتياطية كاملة**: أسعار التكلفة (`costAtSale`) مش بتخرج في الملف، فلو استعدت منه\n' +
++      'الأرباح هتقرا «تكلفة غير معروفة» والأرقام مش هتطابق.\n' +
++      'للحماية الكاملة والرجوع الحرفي: استخدم (.agpbackup).\n\n' +
+       'هل تريد المتابعة بالتصدير النصي؟'
+     );
+     if (!proceed) return;
+@@ -215,7 +217,7 @@
+     const url = URL.createObjectURL(blob);
+     const a = document.createElement('a');
+     a.href = url;
+-    a.download = `agri-plus-backup-${todayLocalDate()}.json`;
++    a.download = `agri-plus-data-${todayLocalDate()}.json`;
+     a.click();
+     URL.revokeObjectURL(url);
+   };
+@@ -384,7 +386,21 @@
+     }
+     const reader = new FileReader();
+     reader.onload = async () => {
+-      const result = await importFromJSONAsync(reader.result as string);
++      const text = reader.result as string;
++      // PC-001: لو الملف ناقص جداول، الإقرار بيسمّيهم قبل أي كتابة.
++      const absent = absentTablesInImportJson(text);
++      if (absent.length > 0) {
++        const labels: Record<string, string> = {
++          representatives: 'المناديب', collections: 'التحصيلات', returns: 'مرتجعات العملاء',
++          stockReceipts: 'استلامات المخزون', representativeReturns: 'مرتجعات المناديب',
++          payments: 'دفعات المناديب', stockMovements: 'حركات المخزون', inventoryLayers: 'طبقات المخزون',
++          auditLogs: 'سجل التدقيق', openingInventoryDocs: 'مستندات أول المدة',
++          openingInventoryAdjustments: 'تسويات أول المدة', settings: 'إعدادات المحل (الاسم/العملة/الشعار)'
++        };
++        const names = absent.map(k => labels[k] || k).join(' · ');
++        if (!appConfirm(`الملف مش حامل: ${names}.\n\nالبيانات دي هتفضل زي ما هي عندك (مش هتتمسح)، وكل اللي في الملف هيستبدل الباقي.\n\nنكمل الاستيراد؟`)) return;
++      }
++      const result = await importFromJSONAsync(text);
+       if (result.success) {
+         const importWarnings = restoreWarningsNotice(result.warnings);
+         appAlert(
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/db/storage.ts v138fix/src/db/storage.ts
+--- v138/src/db/storage.ts	2026-12-13 13:00:02.000000000 +0200
++++ v138fix/src/db/storage.ts	2026-12-14 12:19:52.758266811 +0200
+@@ -213,7 +213,53 @@
+     ...((d as any)?.tempCleanupNotice ? { tempCleanupNotice: (d as any).tempCleanupNotice } : {}),
+     ...((d as any)?.openCapacityNotice ? { openCapacityNotice: (d as any).openCapacityNotice } : {})
+   };
+-  return merged;
++  return withImportedPaidCollections(merged);
++}
++
++/**
++ * تدقيق مستقل (١٤ ديسمبر): الفلوس المدفوعة في ملف الموبايل بتضيع في الاستيراد.
++ *
++ * نسخة الموبايل بتكتب على الفاتورة حقل `paid` (المدفوع وقت البيع) **بدون سطر تحصيل**. الكمبيوتر
++ * مابيقراش `paid` خالص، فالمدفوع بيتجاهل والرصيد بيطلع أكبر من الحقيقة بلا أي رسالة
++ * (مقاس: فاتورة ١٠٠٠ مدفوعة ٢٠٠ ⇒ الكشف ١٠٠٠ والصح ٨٠٠). وعبدالعظيم هينقل بياناته من الموبايل،
++ * فده واقع مش نظري.
++ *
++ * الإصلاح: كل فاتورة جاي معاها `paid` > 0 ومالهاش تحصيل مربوط بيها ⇒ بيتولّد سطر تحصيل صريح
++ * (بنفس تاريخ الفاتورة، وملاحظته بتقول إنه مستورد) — فالمبلغ بيدخل الرصيد من مساره الطبيعي.
++ * مش بنكتب فوق تحصيل موجود: لو الملف فيه تحصيلات، هي اللي بتحكم.
++ */
++function withImportedPaidCollections(data: AppData): AppData {
++  const invoices = Array.isArray((data as any).invoices) ? (data as any).invoices : [];
++  if (invoices.length === 0) return data;
++  const collections = Array.isArray((data as any).collections) ? [...(data as any).collections] : [];
++  const paidByInvoice = new Map<string, number>();
++  for (const col of collections) {
++    const id = String((col && (col as any).invoiceId) || '');
++    if (!id) continue;
++    paidByInvoice.set(id, (paidByInvoice.get(id) || 0) + (Number((col as any).amount) || 0));
++  }
++  let added = 0;
++  for (const inv of invoices) {
++    if (!inv || !inv.id) continue;
++    const paid = Number((inv as any).paid);
++    if (!Number.isFinite(paid) || paid <= 0) continue;
++    const already = paidByInvoice.get(String(inv.id)) || 0;
++    const missing = Math.round((paid - already) * 100) / 100;
++    if (missing <= 0.005) continue;
++    collections.push({
++      id: `import-paid-${String(inv.id)}`,
++      customerId: String((inv as any).customerId || ''),
++      customerName: String((inv as any).customerName || ''),
++      amount: missing,
++      invoiceId: String(inv.id),
++      date: String((inv as any).date || '').slice(0, 10),
++      notes: 'مسدد مع فاتورة البيع — مستورد من نسخة الموبايل',
++      createdAt: new Date().toISOString()
++    } as any);
++    paidByInvoice.set(String(inv.id), already + missing);
++    added += 1;
++  }
++  return added > 0 ? { ...(data as any), collections } : data;
+ }
+ 
+ /** Call once on app start in Electron to load from SQLite (fail-closed on SQLite error) */
+@@ -613,6 +659,28 @@
+ // M-03: `importFromJSON` المتزامن اتشال. كان بيرجّع {success:true} في ١ ملّي ثانية
+ // والكتابة في القاعدة بتخلص بعدها بـ١٢٠ ملّي ثانية، فمستخدم بيقرأ «نجاح» لعملية لسه ما وقعتش.
+ // المسار الوحيد للاستيراد بقى `importFromJSONAsync` اللي بيستنى رد القاعدة.
++/**
++ * PC-001 (مقاس ١٤ ديسمبر): أسماء الجداول **الغايبة من الملف الأصلي** قبل أي تطبيع.
++ * لازم تُقاس هنا لأن `normalizeData` بتحوّل الغياب لقوائم فاضية، فالعملية الرئيسية كانت
++ * بتشوف ملفاً كاملاً وتستبدل كل حاجة — وتمسح مرتجعات المندوبين والدفعات والطبقات والتحصيلات
++ * واسم المحل. الواجهة بتبعت القايمة دي مع الاستيراد، والقاعدة بتحافظ على الجداول دي زي ما هي.
++ */
++export const IMPORT_OPTIONAL_TABLES = [
++  'representatives', 'collections', 'returns', 'stockReceipts', 'representativeReturns',
++  'payments', 'stockMovements', 'inventoryLayers', 'auditLogs',
++  'openingInventoryDocs', 'openingInventoryAdjustments'
++] as const;
++
++export function absentTablesInImportJson(json: string): string[] {
++  try {
++    const raw = JSON.parse(json);
++    if (!raw || typeof raw !== 'object') return [];
++    const absent: string[] = IMPORT_OPTIONAL_TABLES.filter((k) => (raw as any)[k] === undefined);
++    if ((raw as any).settings === undefined) absent.push('settings');
++    return absent;
++  } catch { return []; }
++}
++
+ export async function importFromJSONAsync(json: string): Promise<{ success: boolean; message: string; warnings?: string[]; summary?: any }> {
+   try {
+     const raw = JSON.parse(json);
+@@ -620,6 +688,11 @@
+     if (!check.ok) {
+       return { success: false, message: check.error || 'ملف غير صالح' };
+     }
++    const absentFromFile = absentTablesInImportJson(json);
++    if (absentFromFile.includes('settings') && isElectron() && (window as any).electronAPI?.dbLoad) {
++      const current = await (window as any).electronAPI.dbLoad();
++      if (current?.success && current.data?.settings) raw.settings = current.data.settings;
++    }
+     const incoming = normalizeData(raw);
+     const summary = {
+       customers: incoming.customers?.length || 0,
+@@ -628,7 +701,7 @@
+       representatives: incoming.representatives?.length || 0
+     };
+     if (isElectron() && (window as any).electronAPI?.dbImportJson) {
+-      const res = await (window as any).electronAPI.dbImportJson(JSON.stringify(incoming));
++      const res = await (window as any).electronAPI.dbImportJson(JSON.stringify(incoming), absentFromFile);
+       if (res && res.success === false) {
+         return { success: false, message: res.message || 'فشل حفظ البيانات المستوردة' };
+       }
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/lib/accounting.ts v138fix/src/lib/accounting.ts
+--- v138/src/lib/accounting.ts	2026-12-13 17:46:34.000000000 +0200
++++ v138fix/src/lib/accounting.ts	2026-12-14 12:56:05.796558420 +0200
+@@ -12,7 +12,7 @@
+ import { generateId, roundMoney } from './utils';
+ import { readOpeningLineCost } from './lineCost';
+ import { toAmount, sumAmounts, isAmountUnreadable, isAmountMissing } from './amounts';
+-import { liveReturns } from './returnCancel';
++import { liveReturns, cashKeptByCustomer, cashKeptOf } from './returnCancel';
+ 
+ export interface AccountingDataSlice {
+   customers: Customer[];
+@@ -44,7 +44,9 @@
+   const customerReturns = liveReturns(data.returns).filter(r => r.customerId === customer.id && !returnHasUnreadableAmount(r));
+   const returnsTotal = sumAmounts(customerReturns, r => r.total);
+   const refundsTotal = sumAmounts(customerReturns, r => r.refundAmount);
+-  return roundMoney(opening + invoicesTotal - collectionsTotal - returnsTotal + refundsTotal);
++  // بند ٣: كاش اتدفع للعميل وقت مرتجع اتلغى وما رجعش ⇒ مديونية عليه (مش بيتحسب في المرتجع الساري).
++  const cashKept = cashKeptByCustomer(data.returns, customer.id);
++  return roundMoney(opening + invoicesTotal - collectionsTotal - returnsTotal + refundsTotal + cashKept);
+ }
+ 
+ /**
+@@ -884,11 +886,15 @@
+ }
+ 
+ export function getProfitSummary(invoices: Invoice[], returns: Return[], products: Product[]) {
++  // «المرتجع الملغي» (مقاس): شاشة الأرباح والتقارير كانت بتاخد القايمة الخام، فمرتجع ملغي كان
++  // لسه بيخصم إيراده من الربح (٥٠٠ فاتورة · ٢٥٠ مرتجع ملغي ⇒ ربح ٠ والصح ٣٠٠) بينما الرصيد
++  // والكشف مستثنيينه. الملغي بيفضل في السجل للعرض، وخارج كل رقم.
++  const live = liveReturns(returns);
+   // AG-P2 (حكم المراجع): فاتورة أو مرتجع فيه حقل مالي غير مقروء يخرج من الأرباح كله — إيراداً وتكلفة.
+   const excludedInvoices = invoices.filter(i => invoiceHasUnreadableAmount(i));
+-  const excludedReturns = returns.filter(r => returnHasUnreadableAmount(r));
++  const excludedReturns = live.filter(r => returnHasUnreadableAmount(r));
+   const profitInvoices = invoices.filter(i => !invoiceHasUnreadableAmount(i));
+-  const profitReturns = returns.filter(r => !returnHasUnreadableAmount(r));
++  const profitReturns = live.filter(r => !returnHasUnreadableAmount(r));
+   const sales = sumAmounts(profitInvoices, i => i.total);
+   // tip30-٢ (حكم المالك، 10 ديسمبر): الفاتورة اللي بنودها لا تُقرأ تكلفتها غير معروفة — فتكلفتها
+   // تخرج من التكلفة زي ما إيرادها خرج من الربح المعروف. كانت بتتحسب من بنود مخزَّنة (٥٠٠ في
+@@ -1238,12 +1244,32 @@
+ }
+ 
+ /** صافي التحصيلات = التحصيلات - المبالغ المستردة نقداً للعملاء عند المرتجعات */
++/**
++ * صافي التحصيلات = التحصيلات − المسترد على المرتجعات **السارية** − الكاش اللي فضل مع العميل بعد
++ * إلغاء مرتجع.
++ * **العقد:** `returns` لازم تكون **كل** مرتجعات الفترة (بما فيها الملغية) — الدالة بتفلتر
++ * الاسترداد بنفسها. تمرير قايمة سارية بس بيخفي الكاش اللي فضل (مقاس: لوحة 150 مقابل تقارير 300).
++ */
+ export function getNetCollections(collections: Collection[], returns: Return[]): number {
+   const gross = sumAmounts(collections, c => c.amount);
+-  const refunds = sumAmounts(returns, r => r.refundAmount);
+-  // AG-P2-07: صافي التحصيل لا يُقرأ سالباً — المرتجع يُخصم من تحصيل الفترة، فإن لم يكن هناك
+-  // تحصيل يكفي فالصافي صفر لا «−150 ج.م» أمام المحل. أثر الاسترداد يبقى في حساب العميل وربحه.
+-  return Math.max(0, roundMoney(gross - refunds));
++  // «المرتجع الملغي»: مسترد كاش لمرتجع اتلغى (والكاش رجع) ما يتخصمش من تحصيل اليوم — وإلا
++  // صافي التحصيل بيقل بكذبة (٣٠٠ تحصيل ⇒ ٢٠٠) على مرتجع مش موجود.
++  const refunds = sumAmounts(liveReturns(returns), r => r.refundAmount);
++  // «كاش لم يُرَد» (مقاس ١٤ ديسمبر): مرتجع اتلغى والكاش فضل مع العميل ⇒ الفلوس خرجت من الدرج
++  // وما رجعتش. صافي التحصيل كان ٣٠٠ والصح ١٥٠ — والكارت والخزنة كانوا بيزوّدوا ١٥٠.
++  const cashKept = roundMoney((returns || []).reduce((s, r: any) => s + cashKeptOf(r), 0));
++  // قرار عبدالعظيم (١٤ ديسمبر) — يلغي قاعدة AG-P2-07: الصافي **يظهر بالسالب**، مفيش قص عند صفر
++  // ومفيش إخفاء. السالب معناه إن العميل دفع أكتر من مستحقه وله رصيد دائن، وده بيبان برسالة معتمدة
++  // (`netCollectionsWarning`). كان مقصوصاً عند صفر فالصافي الغلط بيخفي فلوس العميل.
++  return roundMoney(gross - refunds - cashKept);
++}
++
++/** رسالة صافي التحصيلات السالب — نص عبدالعظيم بالحرف. الصفر أو الموجب ⇒ مفيش رسالة. */
++export const NET_COLLECTIONS_NEGATIVE_MESSAGE =
++  'صافي التحصيلات بقى بالسالب — يعني العميل دفع أكتر من مستحقه، وله رصيد دائن عندك.';
++
++export function netCollectionsWarning(value: number): string | null {
++  return Number(value) < -0.004 ? NET_COLLECTIONS_NEGATIVE_MESSAGE : null;
+ }
+ 
+ /**
+@@ -1258,6 +1284,8 @@
+   costUnknown: boolean;
+   date: string;
+   seq?: number;
++  /** كسر المراجع (١٤ ديسمبر): هوية الاستلام اللي الطبقة دي طلعت منه — بتفضل مع الجزء. */
++  receiptId?: string;
+ }
+ 
+ /**
+@@ -1317,7 +1345,9 @@
+       unitCost: Number(layer.unitCost) || 0,
+       costUnknown: layerUnknown,
+       date: String(layer.date || ''),
+-      ...(typeof layer.seq === 'number' ? { seq: layer.seq } : {})
++      ...(typeof layer.seq === 'number' ? { seq: layer.seq } : {}),
++      // كسر المراجع (١٤ ديسمبر): هوية الاستلام بتمشي مع الجزء، فالطبقة لما ترجع ترجع لأصلها.
++      ...(String((layer as any).receiptId || '') ? { receiptId: String((layer as any).receiptId) } : {})
+     });
+   }
+ 
+@@ -1353,10 +1383,24 @@
+  * بتاريخ الطبقة الأصلية. سعر البيع ليس تكلفة، وسعر شراء اليوم يعيد تقييم تاريخ، ومتوسط الطبقات
+  * تكلفة بضاعة أخرى. المفقود أو غير المقروء = مجهول: الكمية ترجع، والقيمة لا تُختلق.
+  */
++/**
++ * تدقيق مستقل (١٤ ديسمبر، عيب «الطبقات الشبحية»): الكمية اللي ترجع للرف من سطر بيع = الكمية
++ * ناقص `stockShortfall` (الوحدات اللي اتباعت من رصيد مش موجود). الوحدات دي مكانت أصلًا في طبقة،
++ * فترجيعها بيكوّن طبقة بقيمة مخترَعة (مقاس: 5 من صفر ⇒ تعديل لـ3 ⇒ طبقة 2@40 وتقييم 1,080 بدل 1,000).
++ */
++export function restorableQuantityOf(item: any): number {
++  const qty = toAmount(item && (item as any).quantity);
++  const shortfall = Math.max(0, toAmount(item && (item as any).stockShortfall));
++  const rest = Math.round((qty - shortfall) * 10000) / 10000;
++  return rest > 0 ? rest : 0;
++}
++
+ export function restoreCostOf(item: any): { cost: number; unknown: boolean } {
+   // الوسم غلاب (حكم المالك 11 ديسمبر): سطر متوسّم «التكلفة غير معروفة» ما بيرجعش بتكلفة،
+   // حتى لو خانة الرقم فيها حاجة. الرقم أثر تخزين، مش دليل.
+   if (item && (item as any).costUnknown === true) return { cost: 0, unknown: true };
++  // تكلفة **تقديرية** (سطر اتباع من رصيد غير كافٍ) مش تكلفة مقاسة: ترجع الكمية بلا قيمة مخترَعة.
++  if (item && (item as any).costEstimated === true) return { cost: 0, unknown: true };
+   const raw = item ? (item as any).costAtSale : undefined;
+   if (raw === null || raw === undefined) return { cost: 0, unknown: true };
+   if (isAmountUnreadable(raw)) return { cost: 0, unknown: true };
+@@ -1424,7 +1468,8 @@
+         quantity: take,
+         unitCost: toAmount(part.unitCost),
+         ...(part.costUnknown ? { costUnknown: true } : {}),
+-        receiptId,
++        // هوية الاستلام الأصلية للجزء أولاً — `receiptId` الممرَّر بديل احتياطي للأجزاء القديمة.
++        receiptId: String((part as any).receiptId || receiptId || ''),
+         date: String(part.date || ''),
+         ...(typeof part.seq === 'number' ? { seq: part.seq } : {}),
+         createdAt: new Date().toISOString()
+@@ -1526,6 +1571,144 @@
+  * الحدود المعروفة، وبتتقال على الورق: الطبقات المجهولة التكلفة والمستندات التالفة خارج الطرفين،
+  * ولو الرصيد خرج سالب في أي يوم بيظهر فرق مش بيتخبى.
+  */
++/**
++ * «إعادة تخصيص طبقات صنف واحد من المستندات» (س٥٠، ١٤ ديسمبر).
++ *
++ * العيب المقاس: لما استلام يوصل بتاريخ **أقدم** من حركات موجودة، الفواتير القديمة كانت بتفضل
++ * مخصَّصة على الطبقات اللي كانت موجودة وقتها. مقاس: فاتورة ١ اتخصّصت لطبقة ١٣٩، وبعد استلام
++ * ٥×٨٣ بتاريخ أقدم بقت الطبقات ١×٨٣ + ١×١٣٩ = ٢٢٢ والفيفو الصح ٢×١٣٩ = ٢٧٨.
++ *
++ * الدالة بتعيد تشغيل الفيفو لصنف واحد من المستندات (أول المدة + استلامات + مرتجعات عميل = داخل،
++ * فواتير + مرتجعات مندوب = خارج) **بالترتيب الزمني**، وبترجّع: الطبقات النهائية + تكلفة كل سطر
++ * بيع + الأجزاء اللي اتخصمت من كل سطر (هويتها من مستندها، عشان أي تعديل/حذف بعد كده يرجّعها صح).
++ */
++export interface ReallocLineCost {
++  costAtSale: number;
++  costUnknown: boolean;
++  stockShortfall: number;
++  consumedLayers: ConsumedLayerPart[];
++}
++export function reallocateProductFifo(params: {
++  productId: string;
++  invoices?: any[];
++  receipts?: any[];
++  openingDocs?: any[];
++  returns?: any[];
++  repReturns?: any[];
++}): { layers: InventoryLayer[]; lineCosts: Map<string, ReallocLineCost> } {
++  const pid = String(params.productId || '');
++  const lineCosts = new Map<string, ReallocLineCost>();
++  if (!pid) return { layers: [], lineCosts };
++
++  // داخل: أول المدة (قبل استلامات نفس اليوم) ثم الاستلامات ثم مرتجعات العميل — بترتيب (تاريخ، نوع، مصدر)
++  type InSlice = { date: string; order: number; srcId: string; qty: number; cost: number; unknown: boolean };
++  const ins: InSlice[] = [];
++  const addIn = (date: string, order: number, srcId: string, qty: number, cost: number, unknown: boolean) => {
++    if (!(qty > 0)) return;
++    ins.push({ date: String(date || '').slice(0, 10), order, srcId, qty, cost, unknown });
++  };
++  for (const d of params.openingDocs || []) {
++    if (!d || (d.status && d.status !== 'approved')) continue;
++    for (const it of (d.items || [])) {
++      if (String(it?.productId || '') !== pid) continue;
++      const cost = Number(it?.unitCost) || 0;
++      addIn(d.date, -2, String(d.id || ''), Number(it?.quantity) || 0, cost, (it as any)?.costUnknown === true || !(cost > 0));
++    }
++  }
++  for (const r of params.receipts || []) {
++    for (const it of (r?.items || [])) {
++      if (String(it?.productId || '') !== pid) continue;
++      const cost = Number(it?.unitCost) || 0;
++      addIn(r.date, -1, String(r.id || ''), Number(it?.quantity) || 0, cost, (it as any)?.costUnknown === true || !(cost > 0));
++    }
++  }
++  for (const ret of (params.returns || [])) {
++    for (const it of (ret?.items || [])) {
++      if (String(it?.productId || '') !== pid) continue;
++      const rc = restoreCostOf(it);
++      addIn(ret.date, 0, `ret-${String(ret.id || '')}`, Number(it?.quantity) || 0, Number(rc.cost) || 0, rc.unknown === true);
++    }
++  }
++  ins.sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.srcId.localeCompare(b.srcId));
++
++  // خارج: الفواتير ثم مرتجعات المندوب — بالتاريخ
++  type Out = { date: string; order: number; srcId: string; qty: number; invId?: string; lineIndex?: number };
++  const outs: Out[] = [];
++  for (const inv of (params.invoices || [])) {
++    if (inv?.dataDamaged === true) continue;
++    (inv.items || []).forEach((it: any, idx: number) => {
++      if (String(it?.productId || '') !== pid) return;
++      const qty = Number(it?.quantity) || 0;
++      if (!(qty > 0)) return;
++      outs.push({ date: String(inv.date || '').slice(0, 10), order: 0, srcId: String(inv.id || ''), qty, invId: String(inv.id || ''), lineIndex: idx });
++    });
++  }
++  for (const rr of (params.repReturns || [])) {
++    for (const it of (rr?.items || [])) {
++      if (String(it?.productId || '') !== pid) continue;
++      const qty = Number(it?.quantity) || 0;
++      if (!(qty > 0)) continue;
++      outs.push({ date: String(rr.date || '').slice(0, 10), order: 1, srcId: String(rr.id || ''), qty });
++    }
++  }
++  outs.sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.srcId.localeCompare(b.srcId));
++
++  const qty0 = ins.map(sl => sl.qty);
++  let head = 0;
++  for (const out of outs) {
++    let left = out.qty;
++    let costSum = 0;
++    let taken = 0;
++    let touchedUnknown = false;
++    const parts: ConsumedLayerPart[] = [];
++    while (left > 0.000001 && head < ins.length) {
++      const sl = ins[head];
++      const avail = qty0[head];
++      if (!(avail > 0.000001)) { head += 1; continue; }
++      const take = Math.min(avail, left);
++      qty0[head] = Math.round((avail - take) * 10000) / 10000;
++      left = Math.round((left - take) * 10000) / 10000;
++      taken = Math.round((taken + take) * 10000) / 10000;
++      if (sl.unknown) touchedUnknown = true; else costSum += take * sl.cost;
++      parts.push({
++        layerId: `${sl.srcId}::${sl.date}::${sl.cost}`,
++        productId: pid,
++        quantity: take,
++        unitCost: sl.cost,
++        costUnknown: sl.unknown,
++        date: sl.date,
++        receiptId: sl.srcId
++      });
++      if (!(qty0[head] > 0.000001)) head += 1;
++    }
++    if (out.invId) {
++      const avg = taken > 0 ? roundMoney(costSum / taken) : 0;
++      lineCosts.set(`${out.invId}#${out.lineIndex}`, {
++        costAtSale: avg,
++        costUnknown: touchedUnknown,
++        stockShortfall: Math.round(left * 10000) / 10000,
++        consumedLayers: parts
++      });
++    }
++  }
++
++  const layers: InventoryLayer[] = [];
++  ins.forEach((sl, i) => {
++    const q = qty0[i];
++    if (!(q > 0.000001)) return;
++    layers.push({
++      id: `${sl.srcId || 'L'}::${sl.date}::${sl.cost}`,
++      productId: pid,
++      quantity: Math.round(q * 10000) / 10000,
++      unitCost: sl.cost,
++      ...(sl.unknown ? { costUnknown: true } : {}),
++      receiptId: sl.srcId,
++      date: sl.date
++    } as InventoryLayer);
++  });
++  return { layers, lineCosts };
++}
++
+ export function getInventoryValuationAsOf(params: {
+   layers?: any[];
+   invoices?: any[];
+@@ -1537,6 +1720,12 @@
+    * كان بيتجاهله فيطلع ناقصاً بقيمته (مقاس: ١٨٠٠ بدل ١٩٠٠ على مرتجع ١٠٠).
+    */
+   returns?: any[];
++  /**
++   * كسر المراجع (١٤ ديسمبر): مرتجعات المندوب كانت **غايبة** عن إعادة البناء خالص — استلامين
++   * ٢٠ وحدة ← مرتجع مندوب ٣ ⇒ الطبقات ١١٢٠ وإعادة البناء ٢٣٠٠. الوحدات اللي خرجت من عهدة
++   * المندوب لازم تخرج من الأصل زي البيع بالظبط.
++   */
++  repReturns?: any[];
+   products?: Product[];
+   /** تاريخ الحد بصيغة YYYY-MM-DD */
+   date: string;
+@@ -1587,13 +1776,69 @@
+   // لسه هنا. طبقة أول المدة بتتكتب بـ`receiptId = 'opening:' + doc.id`، والمقارنة كانت بالمفتاح
+   // الخام — فالمستند ما كانش بيتطابق وبيتضاف تاني كأصل (٢٣٠٠ و١٣٠ وحدة بدل ١١٥٠ و٦٥).
+   const originDocKey = (receiptId: unknown) => String(receiptId || '').replace(/^opening:/, '');
++  // كسر المراجع (١٤ ديسمبر، مسار التاريخ): أي عملية بتعيد ترقيم الطبقة (تعديل فاتورة، مرتجع مندوب)
++  // بتخلّي الطبقة تحمل رقم الفاتورة/المرتجع بدل رقم الاستلام — فالمستند مبقاش له طبقة مطابقة
++  // وبيتضاف كأصل **جنب** الطبقة. مقاس: فاتورة ١٢ بتاريخ ١١/١٢ ← تعديل لـ١٠ ⇒ تقييم ١١/١٢
++  // ١٣١٦٫٦٧ والصح ٧٠٠ (+٦١٦٫٦٧ = قيمة الطبقة نفسها).
++  // القاعدة: **المستندات هي الأصل** لأي صنف ليه مستند (استلام أو أول مدة). الطبقة بتدخل كأصل
++  // للصنف اللي مالهوش مستند بس (نسخة قديمة/استيراد بلا مستندات). كده مستحيل يتحسب الاتنين مع بعض.
++  const documentedProductIds = new Set<string>();
++  for (const r of params.receipts || []) for (const it of ((r as any)?.items || [])) {
++    const pid = String(it?.productId || '');
++    if (pid) documentedProductIds.add(pid);
++  }
++  for (const d of params.openingDocs || []) {
++    if (!d || (d.status && d.status !== 'approved')) continue;
++    for (const it of ((d as any)?.items || [])) {
++      const pid = String(it?.productId || '');
++      if (pid) documentedProductIds.add(pid);
++    }
++  }
++  // طبقة المرتجع `ret-<id>` بتتحسب من طبقتها لما المرتجع نفسه مش متمرَّر للدالة (نداء قديم
++  // مايمرّرش `returns`) — وإلا الوحدات الراجعة تتوه. لما المرتجع متمرَّر، مستنده هو الأصل.
++  const providedReturnIds = new Set<string>();
++  for (const r of params.returns || []) {
++    const rid = String((r as any)?.id || '');
++    if (rid) { providedReturnIds.add(rid); providedReturnIds.add(`ret-${rid}`); }
++  }
++  // مفاتيح المستندات المعروفة (استلام/أول مدة/فاتورة) — الطبقة اللي مفتاحها معروف متبقيه،
++  // والطبقة اللي مفتاحها مش معروف (مرتجع بمعرّف مختلف، أو مصدر قديم) بتتحسب أصل عشان ما تتوهش.
++  const knownDocKeys = new Set<string>();
++  for (const r of params.receipts || []) if ((r as any)?.id) knownDocKeys.add(String((r as any).id));
++  for (const d of params.openingDocs || []) if ((d as any)?.id) knownDocKeys.add(String((d as any).id));
++  for (const inv of params.invoices || []) {
++    if ((inv as any)?.id) knownDocKeys.add(String((inv as any).id));
++    if ((inv as any)?.number) knownDocKeys.add(String((inv as any).number));
++  }
+   for (const l of layers) {
+     const pid = String(l.productId);
+-    const docQty = originQty.get(`${originDocKey(l.receiptId)}|${pid}`);
+-    const qty = docQty !== undefined ? docQty : (Number(l.quantity) || 0);
++    const layerReceiptId = String((l as any).receiptId || '');
++    const isReturnLayer = layerReceiptId.startsWith('ret-');
++    const returnDocProvided = isReturnLayer && providedReturnIds.has(layerReceiptId.slice(4));
++    const knownDoc = knownDocKeys.has(layerReceiptId) || knownDocKeys.has(originDocKey(layerReceiptId)) || providedReturnIds.has(layerReceiptId);
++    if (documentedProductIds.has(pid) && knownDoc) continue; // ليه مستند — المستند هو الأصل، والطبقة متبقيه
+     const cost = Number(l.unitCost) || 0;
+     const unknown = (l as any).costUnknown === true || !(cost > 0);
+-    events.push({ date: String(l.date || '').slice(0, 10), order: Number(l.seq ?? 0), kind: 'in', productId: pid, qty, cost, unknown, layerId: String(l.id || '') });
++    events.push({ date: String(l.date || '').slice(0, 10), order: Number(l.seq ?? 0), kind: 'in', productId: pid, qty: Number(l.quantity) || 0, cost, unknown, layerId: String(l.id || '') });
++  }
++  // تدقيق مستقل (١٣ ديسمبر، 1.7.38): الاستلام اللي **طبقته اتستهلكت بالكامل** (اتشالت من جدول
++  // الطبقات لما خلصت) كان بيختفي من الأصل خالص — فالبيع اللي استهلكه بيتخصم من الاستلام اللي بعده،
++  // والتقييم يطلع أقل من الحقيقة لحد ما يوصل صفر. مقاس: استلامان 5@60 و5@70 ثم بيع 5 ⇒ الطبقات
++  // على الرف 5×70 = 350 والتقييم بيرجع 0؛ وبيع 3 (أقدم طبقة فاضل منها) ⇒ 470 صح.
++  // المستند نفسه أصل زي مستند أول المدة بالظبط: بيتضاف مرة واحدة لما ميكونش له طبقة.
++  const receiptLayerKeys = new Set(layers.map((l) => `${String((l as any).receiptId || '')}|${String(l.productId || '')}`));
++  for (const r of params.receipts || []) {
++    if (!r || !r.id) continue;
++    for (const it of ((r as any).items || [])) {
++      const pid = String(it?.productId || '');
++      const qty = Number(it?.quantity) || 0;
++      if (!pid || !(qty > 0)) continue;
++      // (١٤ ديسمبر) المستند هو الأصل دايماً للصنف اللي ليه مستند — الطبقة متبقيه مش أصله،
++      // فما ينفعش الاستلام يتخطى لما يلاقي طبقة مطابقة ولا يتضاف جنبها.
++      const cost = Number(it?.unitCost) || 0;
++      const unknown = (it as any)?.costUnknown === true || !(cost > 0);
++      events.push({ date: String((r as any).date || '').slice(0, 10), order: 0, kind: 'in', productId: pid, qty, cost, unknown });
++    }
+   }
+   // tip30-١١ (حكم المالك، 11 ديسمبر): مستند أول المدة اللي **مالوش طبقة** كان قيمته بتضيع في صمت
+   // في التقييم المفلتر، والمعادلة كانت بتقفل على صفر وهي ناقصة. المستند بيدخل كأصل (كمية + تكلفة)
+@@ -1604,12 +1849,24 @@
+     for (const it of (d.items || [])) {
+       const pid = String(it?.productId || '');
+       if (!pid) continue;
+-      if (layerKeys.has(`${String(d.id)}|${pid}`)) continue; // ليه طبقة — الطبقة هي الأصل
++      // نفس قاعدة الاستلام: مستند أول المدة أصل مرة واحدة، والطبقة متبقيه.
+       const qty = Number(it?.quantity) || 0;
+       if (!(qty > 0)) continue;
+       const cost = Number(it?.unitCost) || 0;
+       const unknown = (it as any)?.costUnknown === true || !(cost > 0);
+-      events.push({ date: String(d.date || '').slice(0, 10), order: 0, kind: 'in', productId: pid, qty, cost, unknown });
++      // (١٤ ديسمبر) أول المدة بتسبق أي استلام في نفس اليوم — هي أول رصيد في الخط الزمني.
++      // ترتيبها بعد الاستلام كان بيخلّي الـFIFO ياخد من الاستلام الأول ويحسب الوحدة الرخيصة
++      // متأخرة (مقاس: ورقة ديسمبر 1840 بدل 1940 و«أول المدة» 1500 بدل 1600).
++      events.push({ date: String(d.date || '').slice(0, 10), order: -1, kind: 'in', productId: pid, qty, cost, unknown });
++    }
++  }
++  // مرتجع المندوب: بضاعة خرجت من المخزون (راجعة للمورد) — بتتخصم من الأصل زي البيع.
++  for (const rr of params.repReturns || []) {
++    for (const it of ((rr as any)?.items || [])) {
++      const pid = String(it?.productId || '');
++      const qty = Number(it?.quantity) || 0;
++      if (!pid || !(qty > 0)) continue;
++      events.push({ date: String((rr as any).date || '').slice(0, 10), order: 0, kind: 'out', productId: pid, qty, cost: 0, unknown: false });
+     }
+   }
+   for (const inv of params.invoices || []) {
+@@ -1633,7 +1890,8 @@
+       const pid = String(it?.productId || '');
+       const qty = Number(it?.quantity) || 0;
+       if (!pid || !(qty > 0)) continue;
+-      if (retId && returnLayerKeys.has(`ret-${retId}|${pid}`)) continue;
++      // (١٤ ديسمبر) نفس قاعدة الاستلام: المرتجع أصل مرة واحدة من مستنده، والطبقة `ret-<id>`
++      // متبقيه — ما تمنعش المستند ولا تتضاف جنبه.
+       const { cost, unknown } = restoreCostOf(it);
+       events.push({ date: String((ret as any).date || '').slice(0, 10), order: 0, kind: 'in', productId: pid, qty, cost, unknown });
+     }
+@@ -1682,6 +1940,38 @@
+     }
+   }
+   const inScopeLayers = layers.filter((l) => inScope(String(l.date || '')));
++  // كسر المراجع (١٤ ديسمبر): أي عملية **بتعيد ترقيم الطبقة** (تعديل فاتورة، مرتجع مندوب) بتخلّي
++  // طبقة الاستلام تحمل رقم الفاتورة/المرتجع بدل رقم الاستلام — فمستند الاستلام مبقاش له طبقة
++  // بيتطابق معاها، وبيتضاف تاني كأصل. مقاس: استلام ١٠×٦٠ + ١٠×٧٠ ← فاتورة ١٢ ← تعديل لـ١٠ ⇒
++  // الرف ٦١٦٫٦٧ والتقييم ١٣١٦٫٦٧ (+٧٠٠)، وتقرير الفترة يقول آخر المخزون ١٣٣٠ بدل ٦٣٠.
++  // القاعدة: **الطبقات هي الحقيقة** لما مجموع كميتها يساوي كمية الإعادة — إعادة البناء للاستلام
++  // اللي طبقته اتشالت بالكامل بس (الكمية أقل)، مش لتسعير طبقة اتعاد ترقيمها.
++  let layerQty = 0;
++  let layerValue = 0;
++  let layerUnknown = 0;
++  for (const l of inScopeLayers) {
++    const qty = Number(l.quantity) || 0;
++    if (!(qty > 0.000001)) continue;
++    const cost = Number(l.unitCost) || 0;
++    if ((l as any).costUnknown === true || !(cost > 0)) { layerUnknown += 1; continue; }
++    layerQty += qty;
++    layerValue += qty * cost;
++  }
++  let replayQty = 0;
++  for (const [, q] of queues) {
++    for (const unit of q) if (unit.qty > 0.000001) replayQty += unit.qty;
++  }
++  // «الآن»: الطبقات هي الحقيقة — هي اللي على الرف بتكلفتها المخزَّنة (بما فيها طبقة اتعاد
++  // ترقيمها/تسعيرها بتعديل فاتورة أو مرتجع مندوب). إعادة البناء من المستندات لازمة **للتاريخ**
++  // (تقييم لحظة فاتت)، لأن الطبقة بتحمل المتبقي النهارده مش المتبقي وقتها.
++  const localToday = (() => {
++    const d = new Date();
++    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
++  })();
++  // (١٤ ديسمبر) مفيش «الطبقات هي الحقيقة» في اللحظة الحالية: الطبقة كاش للمتبقي، وإعادة البناء
++  // من المستندات هي اللي بتعرف تسدّد عجز قديم (استلام بتاريخ أقدم من فاتورة بيع من صفر) —
++  // مقاس: صنف صفر ← بيع ١ ⇒ -1، ثم استلام ٦×١١٠ بتاريخ ١٢/١٢ ⇒ الطبقات ٦ (٦٦٠) والصح ٥ (٥٥٠).
++  void layerValue; void layerUnknown; void replayQty; void localToday;
+   return {
+     value: roundMoney(value),
+     unknownLayers,
+@@ -1720,7 +2010,7 @@
+   const base = {
+     layers: params.layers, invoices: params.invoices, products: params.products,
+     receipts: (params as any).receipts, openingDocs: (params as any).openingDocs,
+-    returns: (params as any).returns
++    returns: (params as any).returns, repReturns: (params as any).repReturns
+   };
+   const opening = from ? getInventoryValuationAsOf({ ...base, date: from, boundary: 'start' }) : null;
+   const closing = to ? getInventoryValuationAsOf({ ...base, date: to, boundary: 'end' }) : null;
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/lib/ai/queryExecutor.ts v138fix/src/lib/ai/queryExecutor.ts
+--- v138/src/lib/ai/queryExecutor.ts	2026-12-13 13:00:02.000000000 +0200
++++ v138fix/src/lib/ai/queryExecutor.ts	2026-12-14 02:21:04.830485216 +0200
+@@ -26,6 +26,8 @@
+ import { PRODUCT_CATEGORIES, roundMoney } from '../utils';
+ // AG-P2-N3: نفس القاعدة — لا نص في مسار حسابي.
+ import { toAmount, sumAmounts } from '../amounts';
++// «المرتجع الملغي»: المساعد بيقرأ نفس تعريف المرتجعات السارية اللي الشاشات بتقرأه.
++import { liveReturns } from '../returnCancel';
+ import { deepNormalizeArabic } from './arabicNormalizer';
+ import { splitCompoundQuery } from './compoundSplitter';
+ import { resolveContextualFollowUp, updateConversationState } from './contextManager';
+@@ -347,7 +349,7 @@
+     // ────────────────────────── الأرباح (محمية بكلمة المرور) ──────────────────────────
+     case 'profit_summary': {
+       const invoices = data.invoices.filter(i => inRange(i.date, dateRange) && !excludedIds.has(i.customerId));
+-      const returns = data.returns.filter(r => inRange(r.date, dateRange) && !excludedIds.has(r.customerId));
++      const returns = liveReturns(data.returns).filter(r => inRange(r.date, dateRange) && !excludedIds.has(r.customerId));
+       const summary = getProfitSummary(invoices, returns, data.products);
+       const { sales, cost, discounts, returnsTotal, returnsCost } = summary;
+       // tip25-ج (حكم المالك): المساعد يستهلك نفس تعريف الربح المعروف الذي تعرضه شاشة الأرباح،
+@@ -390,9 +392,9 @@
+     case 'profit_comparison': {
+       const pair = comparisonPair || extractTemporalScope('مقارنة بين الشهرين', now).comparisonPair!;
+       const curInv = data.invoices.filter(i => inRange(i.date, pair.current) && !excludedIds.has(i.customerId));
+-      const curRet = data.returns.filter(r => inRange(r.date, pair.current) && !excludedIds.has(r.customerId));
++      const curRet = liveReturns(data.returns).filter(r => inRange(r.date, pair.current) && !excludedIds.has(r.customerId));
+       const prevInv = data.invoices.filter(i => inRange(i.date, pair.previous) && !excludedIds.has(i.customerId));
+-      const prevRet = data.returns.filter(r => inRange(r.date, pair.previous) && !excludedIds.has(r.customerId));
++      const prevRet = liveReturns(data.returns).filter(r => inRange(r.date, pair.previous) && !excludedIds.has(r.customerId));
+ 
+       const cur = getProfitSummary(curInv, curRet, data.products);
+       const prev = getProfitSummary(prevInv, prevRet, data.products);
+@@ -479,7 +481,7 @@
+         cur.invoices.push(inv);
+         byCustomer.set(key, cur);
+       }
+-      for (const ret of data.returns) {
++      for (const ret of liveReturns(data.returns)) {
+         if (!inRange(ret.date, dateRange) || excludedIds.has(ret.customerId)) continue;
+         const key = ret.customerId || ret.customerName;
+         const cur = byCustomer.get(key) || { id: ret.customerId, name: ret.customerName, invoices: [], returns: [] };
+@@ -552,7 +554,7 @@
+           prodStats.set(item.productId, cur);
+         }
+       }
+-      for (const ret of data.returns) {
++      for (const ret of liveReturns(data.returns)) {
+         if (!inRange(ret.date, dateRange) || excludedIds.has(ret.customerId)) continue;
+         // TX-03: إجمالي المرتجع المخزَّن صافي (بعد خصم فاتورته)، وسطوره بالسعر الكامل.
+         // خصم سطر المرتجع بلا نسبة الخصم كان بيربّح الصنف ٢٠٫٠٠ أقل من صفحة الأرباح
+@@ -1298,7 +1300,7 @@
+       }
+       let returnedQty = 0;
+       let returnedRev = 0;
+-      for (const ret of data.returns) {
++      for (const ret of liveReturns(data.returns)) {
+         if (!inRange(ret.date, dateRange) || excludedIds.has(ret.customerId)) continue;
+         for (const it of ret.items) {
+           if (it.productId === prod.id) {
+@@ -1516,7 +1518,7 @@
+     }
+ 
+     case 'returns_summary': {
+-      const custRets = data.returns.filter(r => inRange(r.date, dateRange) && !excludedIds.has(r.customerId));
++      const custRets = liveReturns(data.returns).filter(r => inRange(r.date, dateRange) && !excludedIds.has(r.customerId));
+       const repRets = (data.representativeReturns || []).filter(r => inRange(r.date, dateRange));
+       const custRetTotal = sumAmounts(custRets, (r: any) => r.total);
+       const custRefunds = sumAmounts(custRets, (r: any) => r.refundAmount);
+@@ -1549,10 +1551,13 @@
+     // ────────────────────────── التحصيلات والمقبوضات ──────────────────────────
+     case 'collections_summary': {
+       const cols = data.collections.filter(c => inRange(c.date, dateRange) && !excludedIds.has(c.customerId));
+-      const rets = data.returns.filter(r => inRange(r.date, dateRange) && !excludedIds.has(r.customerId));
++      // «كاش لم يُرَد»: `getNetCollections` بتحتاج كل المرتجعات (هي بتفلتر الاسترداد بنفسها)،
++      // وإلا خصم الكاش بيتوه والمساعد يقول رقم غير التقارير واللوحة.
++      const allRets = data.returns.filter(r => inRange(r.date, dateRange) && !excludedIds.has(r.customerId));
++      const rets = liveReturns(allRets);
+       const gross = cols.reduce((s, c) => s + c.amount, 0);
+       const refunds = rets.reduce((s, r) => s + (r.refundAmount || 0), 0);
+-      const net = getNetCollections(cols, rets);
++      const net = getNetCollections(cols, allRets);
+ 
+       return {
+         result: {
+@@ -1623,12 +1628,14 @@
+     case 'collections_vs_sales': {
+       const invs = data.invoices.filter(i => inRange(i.date, dateRange) && !excludedIds.has(i.customerId));
+       const cols = data.collections.filter(c => inRange(c.date, dateRange) && !excludedIds.has(c.customerId));
+-      const rets = data.returns.filter(r => inRange(r.date, dateRange) && !excludedIds.has(r.customerId));
++      const allRets = data.returns.filter(r => inRange(r.date, dateRange) && !excludedIds.has(r.customerId));
++      const rets = liveReturns(allRets);
+ 
+       const salesTotal = invs.reduce((s, i) => s + i.total, 0);
+       const retTotal = rets.reduce((s, r) => s + r.total, 0);
+       const netSales = salesTotal - retTotal;
+-      const netCol = getNetCollections(cols, rets);
++      // نفس قاعدة collections_summary: كل المرتجعات للدالة، والسارية للحساب.
++      const netCol = getNetCollections(cols, allRets);
+       const uncollectedPeriod = Math.max(0, netSales - netCol);
+       const rate = netSales > 0 ? Math.min(999, (netCol / netSales) * 100) : 0;
+ 
+@@ -1899,7 +1906,7 @@
+           stats.set(it.productId, cur);
+         }
+       }
+-      for (const ret of data.returns) {
++      for (const ret of liveReturns(data.returns)) {
+         if (!inRange(ret.date, dateRange) || excludedIds.has(ret.customerId)) continue;
+         for (const it of ret.items) {
+           const cur = stats.get(it.productId);
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/lib/quantity.ts v138fix/src/lib/quantity.ts
+--- v138/src/lib/quantity.ts	1970-01-01 02:00:00.000000000 +0200
++++ v138fix/src/lib/quantity.ts	2026-12-14 13:03:47.442417630 +0200
+@@ -0,0 +1,9 @@
++/**
++ * قرار عبدالعظيم (١٤ ديسمبر): الكميات الكسرية والصحيحة الاتنين مقبولين في **كل** المسارات —
++ * البيع والمرتجع والاستلام والجرد والاستيراد — بلا تقريب قسري.
++ *
++ * الحد الأدنى للكمية في الواجهة كان `1` في الفاتورة والمرتجع (والمتجر بيقبل الكسور)، فالحقل كان
++ * بيرفض «٢٫٥» برسالة «أقل من الحد الأدنى 1» — يعني الكسر ممنوع من باب الشاشة بس. الحد الأدنى بقى
++ * أصغر وحدة معقولة (٤ خانات عشرية، نفس دقة التخزين) — الصفر والسالِب لسه مرفوضين.
++ */
++export const MIN_QUANTITY = 0.0001;
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/lib/returnCancel.ts v138fix/src/lib/returnCancel.ts
+--- v138/src/lib/returnCancel.ts	2026-12-13 17:46:34.000000000 +0200
++++ v138fix/src/lib/returnCancel.ts	2026-12-14 00:11:40.244513108 +0200
+@@ -57,3 +57,35 @@
+ export function liveReturns<T extends { notes?: unknown }>(returns: T[] | null | undefined): T[] {
+   return (returns || []).filter((r) => !isCancelledReturn(r));
+ }
++
++/**
++ * بند ٣ (قرار المالك ١٤ ديسمبر): إلغاء مرتجع مدفوع كاش.
++ *
++ * الكاش اللي خرج للعميل وقت المرتجع ما بيتمسحش صامتاً: لو العميل ما رجّعش المبلغ، بيفضل **مديونية
++ * عليه**. العلامة بتتكتب في نفس `notes` جنب وسم الإلغاء، وقارئ واحد (`getCustomerBalance` والكشف)
++ * بيضيف المبلغ ده للمرتجع الملغي اللي عليه العلامة.
++ */
++const CASH_KEPT = '[كاش لم يُرَد:';
++
++export function cashKeptMarker(amount: number): string {
++  return `${CASH_KEPT} ${Number(amount).toFixed(2)}]`;
++}
++
++/** المبلغ النقدي اللي فضل مع العميل بعد إلغاء المرتجع (صفر لو رجّعه أو مفيش مسترد). */
++export function cashKeptOf(ret: { notes?: unknown; refundAmount?: unknown } | null | undefined): number {
++  if (!ret) return 0;
++  const notes = String((ret as any).notes || '');
++  const at = notes.indexOf(CASH_KEPT);
++  if (at < 0) return 0;
++  const close = notes.indexOf(']', at);
++  const raw = notes.slice(at + CASH_KEPT.length, close > at ? close : undefined).trim();
++  const value = Number(raw.replace(/[^0-9.-]/g, ''));
++  return Number.isFinite(value) && value > 0 ? Math.round(value * 100) / 100 : 0;
++}
++
++/** إجمالي الكاش اللي فضل مع عميل بعد إلغاء مرتجعاته. */
++export function cashKeptByCustomer(returns: any[] | null | undefined, customerId: string): number {
++  return (returns || [])
++    .filter((r) => String(r && r.customerId || '') === String(customerId))
++    .reduce((sum, r) => sum + cashKeptOf(r), 0);
++}
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/lib/whyBalance.ts v138fix/src/lib/whyBalance.ts
+--- v138/src/lib/whyBalance.ts	2026-12-13 17:46:34.000000000 +0200
++++ v138fix/src/lib/whyBalance.ts	2026-12-14 02:12:17.095818179 +0200
+@@ -1,5 +1,5 @@
+ import { toAmount, roundMoneyValue as roundMoney } from './amounts';
+-import { liveReturns } from './returnCancel';
++import { liveReturns, cashKeptByCustomer } from './returnCancel';
+ import type { Customer } from '../types';
+ 
+ /**
+@@ -29,6 +29,9 @@
+   const returnsTotal = roundMoney(returns.reduce((s: number, r: any) => s + toAmount(r.total), 0));
+   const refundsTotal = roundMoney(returns.reduce((s: number, r: any) => s + toAmount(r.refundAmount), 0));
+ 
++  // بند ٣ (مقاس ١٤ ديسمبر): الكاش اللي اتدفع للعميل وقت مرتجع اتلغى وما رجعش بيفضل مديونية عليه.
++  // `getCustomerBalance` كانت بتحسبه والكشف لأ — فالسطر الحسابي كان يقول ٥٠٠ والدالة ٦٥٠.
++  const cashKept = cashKeptByCustomer(data.returns, customer.id);
+   const lines: WhyBalanceLine[] = [
+     { label: 'الرصيد الافتتاحي', amount: opening, sign: opening < 0 ? '-' : '+' },
+     { label: `فواتير البيع (${invoices.length})`, amount: invoicesTotal, sign: '+' },
+@@ -36,10 +39,15 @@
+     { label: `صافي المرتجعات (${returns.length})`, amount: returnsTotal, sign: '-' },
+     { label: 'المسترد نقداً مع المرتجعات', amount: refundsTotal, sign: '+' }
+   ];
++  if (cashKept > 0) {
++    lines.push({ label: 'كاش اتدفع ولم يُرَد (مرتجع ملغي)', amount: cashKept, sign: '+' });
++  }
+   const total = roundMoney(
+-    opening + invoicesTotal - collectionsTotal - returnsTotal + refundsTotal
++    opening + invoicesTotal - collectionsTotal - returnsTotal + refundsTotal + cashKept
+   );
+   const fmt = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 2 });
+-  const formula = `${fmt(opening)} + ${fmt(invoicesTotal)} − ${fmt(collectionsTotal)} − ${fmt(returnsTotal)} + ${fmt(refundsTotal)} = ${fmt(total)}`;
++  const formula = `${fmt(opening)} + ${fmt(invoicesTotal)} − ${fmt(collectionsTotal)} − ${fmt(returnsTotal)} + ${fmt(refundsTotal)}`
++    + (cashKept > 0 ? ` + ${fmt(cashKept)}` : '')
++    + ` = ${fmt(total)}`;
+   return { lines, formula, total };
+ }
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/pages/Collections.tsx v138fix/src/pages/Collections.tsx
+--- v138/src/pages/Collections.tsx	2026-12-13 14:24:34.000000000 +0200
++++ v138fix/src/pages/Collections.tsx	2026-12-14 12:00:52.382712373 +0200
+@@ -62,7 +62,7 @@
+       amount: (amountRead.ok ? amountRead.value : amountRaw) as any,
+       date,
+       notes
+-    }));
++    }, { overpayConfirmed: true }));
+     if (!ok) return;
+     setShow(false);
+     setCustomerId('');
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/pages/CustomerReturns.tsx v138fix/src/pages/CustomerReturns.tsx
+--- v138/src/pages/CustomerReturns.tsx	2026-12-13 17:46:34.000000000 +0200
++++ v138fix/src/pages/CustomerReturns.tsx	2026-12-14 13:03:47.453511695 +0200
+@@ -1,3 +1,4 @@
++import { MIN_QUANTITY } from '../lib/quantity';
+ import { useWriteForm } from '../lib/useWriteForm';
+ import { useUnsavedWork } from '../lib/useUnsavedWork';
+ import { useState } from 'react';
+@@ -283,7 +284,13 @@
+                           return;
+                         }
+                         if (!appConfirm(`إلغاء المرتجع هيرجّع كمية ${r.items.map(i => `${i.productName} (${i.quantity})`).join('، ')} من المخزون، ويصلّح رصيد العميل. المرتجع بيفضل في السجل موسوم «ملغي». هل تكمّل؟`)) return;
+-                        submitWrite('cancelReturn:' + r.id, async write => write(() => cancelReturn(r.id, clean)));
++                        // بند ٣ (قرار المالك ١٤ ديسمبر): الكاش اللي خرج للعميل ما بيتمسحش صامتاً —
++                        // سؤال واحد مسمّى بالمبلغ، وإجابة «لأ» بتخلي المبلغ مديونية على العميل.
++                        const refunded = Math.max(0, Number((r as any).refundAmount || 0));
++                        const cashReturned = refunded > 0
++                          ? appConfirm(`الـ${refunded} نقداً اللي اتدفعوا للعميل وقت المرتجع رجعوا من العميل؟\n\n«موافق» = رجعوا. «إلغاء» = لسه معاه، والمبلغ يفضل مديونية عليه.`)
++                          : undefined;
++                        submitWrite('cancelReturn:' + r.id, async write => write(() => cancelReturn(r.id, clean, cashReturned)));
+                       }}
+                       className="px-2 py-1 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-700 hover:bg-red-50 dark:hover:bg-red-900/30 text-danger"
+                       title="إلغاء المرتجع بحركة تصحيح — السجل بيفضل">
+@@ -355,7 +362,7 @@
+                   onQueryChange={q => { setProductSearch(q); setSelectedProductId(''); }}
+                   onPick={handlePickProduct}
+                 />
+-                <NumberInput value={qty} onChange={setQty} onRawText={setQtyRaw} fieldLabel="كمية الصنف المرتجع" min={1} placeholder="الكمية" className="w-24 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center text-sm outline-none" />
++                <NumberInput value={qty} onChange={setQty} onRawText={setQtyRaw} fieldLabel="كمية الصنف المرتجع" min={MIN_QUANTITY} placeholder="الكمية" className="w-24 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center text-sm outline-none" />
+                 <div>
+                   <label className="text-[11px] text-slate-400 block mb-0.5">سعر الوحدة</label>
+                   <NumberInput value={unitPrice} onChange={setUnitPrice} onRawText={setUnitPriceRaw} fieldLabel="سعر الوحدة في المرتجع" min={0} placeholder="السعر" className="w-28 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center text-sm outline-none" />
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/pages/CustomerStatement.tsx v138fix/src/pages/CustomerStatement.tsx
+--- v138/src/pages/CustomerStatement.tsx	2026-12-13 17:46:34.000000000 +0200
++++ v138fix/src/pages/CustomerStatement.tsx	2026-12-14 02:12:17.096889820 +0200
+@@ -1,5 +1,5 @@
+ import { useMemo, useState } from 'react';
+-import { liveReturns } from '../lib/returnCancel';
++import { liveReturns, cashKeptOf } from '../lib/returnCancel';
+ import { useParams, Link } from 'react-router-dom';
+ import { ArrowRight, Printer, FileDown } from 'lucide-react';
+ import { useApp } from '../store/AppContext';
+@@ -119,6 +119,21 @@
+       }
+     }
+ 
++    // بند ٣ (مقاس ١٤ ديسمبر): الكاش اللي فضل مع العميل بعد إلغاء مرتجع ما كانش بيظهر في الكشف
++    // خالص — الجدول يقول ٥٠٠ والدالة وورقة الفاتورة يقولوا ٦٥٠. السطر بقى مدين مسمّى.
++    for (const ret of (data.returns || []).filter((r: any) => String(r.customerId) === String(customer.id))) {
++      const kept = cashKeptOf(ret);
++      if (kept <= 0) continue;
++      rows.push({
++        date: ret.date,
++        desc: 'كاش اتدفع ولم يُرَد (مرتجع ملغي)',
++        debit: kept,
++        credit: 0,
++        detail: mode === 'detailed' ? 'مبلغ نقدي خرج مع مرتجع اتلغى والعميل ما رجّعوش — مديونية عليه' : undefined,
++        sort: ret.date + (ret.createdAt || '') + '_k'
++      });
++    }
++
+     rows.sort((a, b) => a.sort.localeCompare(b.sort));
+     let balance = 0;
+     const withBalance = rows.map(r => {
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/pages/Dashboard.tsx v138fix/src/pages/Dashboard.tsx
+--- v138/src/pages/Dashboard.tsx	2026-12-13 17:46:34.000000000 +0200
++++ v138fix/src/pages/Dashboard.tsx	2026-12-14 12:56:16.733605702 +0200
+@@ -3,7 +3,7 @@
+ import { useApp } from '../store/AppContext';
+ import { formatCurrency, formatDate, todayLocalDate } from '../lib/utils';
+ import { sumAmounts } from '../lib/amounts';
+-import { getNetCollections, getCustomerBalance, collectCustomerUnreadableAmounts, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines } from '../lib/accounting';
++import { getNetCollections, netCollectionsWarning, getCustomerBalance, collectCustomerUnreadableAmounts, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines } from '../lib/accounting';
+ import { whyCustomerBalance } from '../lib/whyBalance';
+ import { Link } from 'react-router-dom';
+ import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
+@@ -67,7 +67,7 @@
+     { label: 'المندوبين', value: data.representatives.length, icon: UserCheck, color: 'bg-indigo-500' },
+     { label: 'الأصناف', value: data.products.length, icon: Package, color: 'bg-emerald-500' },
+     { label: 'إجمالي المبيعات', value: formatCurrency(totalSales), icon: TrendingUp, color: 'bg-green-600' },
+-    { label: 'صافي التحصيلات', value: formatCurrency(totalCollections), icon: Wallet, color: 'bg-teal-500' },
++    { label: 'صافي التحصيلات', value: formatCurrency(totalCollections), icon: Wallet, color: 'bg-teal-500', ...(netCollectionsWarning(totalCollections) ? { note: netCollectionsWarning(totalCollections) } : {}) },
+     { label: 'إجمالي المرتجعات', value: formatCurrency(totalReturns), icon: RotateCcw, color: 'bg-orange-500' }
+   ];
+ 
+@@ -207,6 +207,8 @@
+             <div>
+               <p className="text-sm text-slate-500 dark:text-slate-400">{c.label}</p>
+               <p className="text-xl font-bold text-slate-800 dark:text-white">{c.value}</p>
++              {/* قرار عبدالعظيم ١٤ ديسمبر: الصافي السالب بيظهر برسالته، مش مقصوص عند صفر. */}
++              {(c as any).note && <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">{(c as any).note}</p>}
+             </div>
+           </div>
+         ))}
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/pages/EditInvoice.tsx v138fix/src/pages/EditInvoice.tsx
+--- v138/src/pages/EditInvoice.tsx	2026-12-13 17:42:46.000000000 +0200
++++ v138fix/src/pages/EditInvoice.tsx	2026-12-14 13:03:47.453818148 +0200
+@@ -1,3 +1,4 @@
++import { MIN_QUANTITY } from '../lib/quantity';
+ import { useWriteForm } from '../lib/useWriteForm';
+ import { useUnsavedWork } from '../lib/useUnsavedWork';
+ import { useState, useEffect } from 'react';
+@@ -227,7 +228,7 @@
+                 onPick={(id, label) => { setSelectedProductId(id); setProductSearch(label); }}
+               />
+             </div>
+-            <NumberInput value={qty} onChange={setQty} onRawText={setQtyRaw} fieldLabel="كمية السطر الجديد" min={1} placeholder="الكمية"
++            <NumberInput value={qty} onChange={setQty} onRawText={setQtyRaw} fieldLabel="كمية السطر الجديد" min={MIN_QUANTITY} placeholder="الكمية"
+               className="w-20 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center" />
+             <button type="button" onClick={addItem} className="bg-accent-bg text-white px-4 py-2.5 rounded-xl flex items-center gap-1">
+               <Plus className="w-4 h-4" /> إضافة
+@@ -251,7 +252,7 @@
+                 <tr key={`${item.productId}-${idx}`} className="border-t border-slate-100 dark:border-slate-700">
+                   <td className="p-3">{item.productName}</td>
+                   <td className="p-3">
+-                    <NumberInput value={item.quantity} min={1}
++                    <NumberInput value={item.quantity} min={MIN_QUANTITY}
+                       fieldLabel={`كمية «${item.productName}»`}
+                       onRawText={t => setLineRaws(m => ({ ...m, [idx]: { ...(m[idx] || {}), quantity: t } }))}
+                       onChange={q => {
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/pages/NewInvoice.tsx v138fix/src/pages/NewInvoice.tsx
+--- v138/src/pages/NewInvoice.tsx	2026-12-13 17:27:36.000000000 +0200
++++ v138fix/src/pages/NewInvoice.tsx	2026-12-14 13:03:47.453713665 +0200
+@@ -1,3 +1,4 @@
++import { MIN_QUANTITY } from '../lib/quantity';
+ import { useWriteForm } from '../lib/useWriteForm';
+ import { useEffect, useState } from 'react';
+ import { useUnsavedWork } from '../lib/useUnsavedWork';
+@@ -279,7 +280,7 @@
+           </div>
+           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+             {/* 39: حقول البيع بقت نصية بتقبل العربي — حقل المتصفح الرقمي كان بيرمي «٣» و«150٫5». */}
+-            <NumberInput value={qty} min={1} onChange={setQty} onRawText={setQtyRaw} showStored onKeyDown={handleLineKeyDown}
++            <NumberInput value={qty} min={MIN_QUANTITY} onChange={setQty} onRawText={setQtyRaw} showStored onKeyDown={handleLineKeyDown}
+               placeholder="عدد العبوات" className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-sm outline-none" />
+             <NumberInput value={unitPrice} min={0} step={0.01} onChange={setUnitPrice} onRawText={setUnitPriceRaw} showStored onKeyDown={handleLineKeyDown}
+               placeholder="سعر البيع للعبوة" className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-sm outline-none" />
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/pages/Profits.tsx v138fix/src/pages/Profits.tsx
+--- v138/src/pages/Profits.tsx	2026-12-13 14:23:24.000000000 +0200
++++ v138fix/src/pages/Profits.tsx	2026-12-14 12:41:34.541177048 +0200
+@@ -11,6 +11,7 @@
+ import { unreadableFieldLabel } from '../lib/moneyMarks';
+ import { appAlert } from '../lib/dialogs';
+ import { isInvertedPeriod, INVERTED_PERIOD_MESSAGE } from '../lib/periodRange';
++import { liveReturns } from '../lib/returnCancel';
+ 
+ /**
+  * حكم قائمة بحث العميل: نفس حكم خلية الجدول — عميل عنده بند تكلفته غير معروفة ما بيتعرضش
+@@ -55,7 +56,8 @@
+   const map: Record<string, number> = {};
+   const unknownByInvoiceId: Record<string, number> = {};
+   const unknownRows: { id: string; label: string; amount: number; amountText?: string }[] = [];
+-  for (const r of returns || []) {
++  // «المرتجع الملغي»: الملغي ما بيقلّلش ربح فاتورته ولا بيتسمّى كمرتجع مجهول التكلفة.
++  for (const r of liveReturns(returns)) {
+     if (!r.invoiceId) continue;
+     const detail = getReturnCost(r as any, products);
+     // tip31-شرط٢: مرتجع **إجماليه** غير مقروء كان بيدخل الصف كأنه صفر إيراد، فتتكسب تكلفته
+@@ -135,7 +137,7 @@
+     e.preventDefault();
+     return submitWrite('handleSetup', async (write) => {
+     if (setupPass.length < 4) {
+-      appAlert('كلمة المرور يجب أن تكون 4 أحرف على الأقل');
++      appAlert('كلمة المرور يجب أن تكون 8 أحرف على الأقل');
+       return;
+     }
+     if (setupPass !== setupConfirm) {
+@@ -168,7 +170,7 @@
+     e.preventDefault();
+     return submitWrite('handleChangePassword', async (write) => {
+     if (newPass.length < 4) {
+-      appAlert('كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل');
++      appAlert('كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل');
+       return;
+     }
+     if (newPass !== newConfirm) {
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/pages/Reports.tsx v138fix/src/pages/Reports.tsx
+--- v138/src/pages/Reports.tsx	2026-12-13 14:25:02.000000000 +0200
++++ v138fix/src/pages/Reports.tsx	2026-12-14 12:56:19.774628812 +0200
+@@ -4,16 +4,17 @@
+ import { sumAmounts } from '../lib/amounts';
+ // TX-05: مفتاح اليوم المحلي للتدقيق — نفس المفتاح للفلتر وللعرض (سطر 01:30 القاهرة كان بيقع في اليوم السابق).
+ import { formatCurrency, formatDate, todayLocalDate, arabicCountPhrase, auditLogInRange, localDateKey } from '../lib/utils';
+-import { getNetCollections, getProfitSummary, getPurchasesSummary, getOpeningStockSummary, getInventoryValuation, getUnknownCostSaleLines, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, getPeriodValuationBasis, getInventoryValuationAsOf, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, getRepresentativeReturnValue, getReturnCost, getOpeningDocsValueInPeriod, collectUnreadableAmounts, namedExclusionLines } from '../lib/accounting';
++import { getNetCollections, netCollectionsWarning, getProfitSummary, getPurchasesSummary, getOpeningStockSummary, getInventoryValuation, getUnknownCostSaleLines, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, getPeriodValuationBasis, getInventoryValuationAsOf, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, getRepresentativeReturnValue, getReturnCost, getOpeningDocsValueInPeriod, collectUnreadableAmounts, namedExclusionLines } from '../lib/accounting';
+ import { Download, FileSpreadsheet, FileText, Calendar, X, History, ShieldCheck, ChevronLeft, ChevronRight } from 'lucide-react';
+ import { exportToJSONAsync } from '../db/storage';
+-import { appAlert } from '../lib/dialogs';
++import { appAlert, appConfirm } from '../lib/dialogs';
+ import MoneyMarksPanel from '../components/MoneyMarksPanel';
+ import { repIdFromLine } from '../lib/representativeAudit';
+ import { openingLineValue } from '../lib/openingInventory';
+ import { toAmount, moneyCellText } from '../lib/amounts';
+ import { buildCostSheet } from '../lib/booksSheet';
+ import { isInvertedPeriod, INVERTED_PERIOD_MESSAGE } from '../lib/periodRange';
++import { liveReturns } from '../lib/returnCancel';
+ 
+ function exportExcel(rows: (string | number)[][], sheetName: string, fileName: string) {
+   import('xlsx').then(XLSX => {
+@@ -86,6 +87,10 @@
+   const filteredInvoices = useMemo(() => data.invoices.filter(i => inRange(i.date)), [data.invoices, fromDate, toDate]);
+   const filteredCollections = useMemo(() => data.collections.filter(c => inRange(c.date)), [data.collections, fromDate, toDate]);
+   const filteredReturns = useMemo(() => data.returns.filter(r => inRange(r.date)), [data.returns, fromDate, toDate]);
++  // «المرتجع الملغي» (مقاس): قايمة الفترة الخام كانت بتدخل كل أرقام الورق، فمرتجع ملغي كان لسه
++  // بيخصم من المرتجعات ومن التحصيل ومن قيمة البضاعة الراجعة للمخزون. الأرقام من السارية وحدها،
++  // والقايمة الخام فاضلة لعرض السجل.
++  const livePeriodReturns = useMemo(() => liveReturns(filteredReturns), [filteredReturns]);
+   const filteredRepReturns = useMemo(() => (data.representativeReturns || []).filter(r => inRange(r.date)), [data.representativeReturns, fromDate, toDate]);
+   const filteredMovements = useMemo(() => (data.stockMovements || []).filter(m => inRange(m.date)), [data.stockMovements, fromDate, toDate]);
+   // TX-05: يوم التدقيق محلي (نفس مفتاح العرض) — `.slice(0,10)` على UTC كان بيسقط عملية 01:30 من فلتر يومها.
+@@ -282,12 +287,12 @@
+   // fromDate/toDate والرقم من ملخص على كل الفواتير — ورقة عنوانها ديسمبر وجواها نوفمبر.
+   // الورق بقى بياخد ملخص الفترة نفسها اللي اسمه مطبوع فوقه، والشاشة زي ما هي.
+   const periodProfitSummary = useMemo(
+-    () => getProfitSummary(filteredInvoices, filteredReturns, data.products),
+-    [filteredInvoices, filteredReturns, data.products]
++    () => getProfitSummary(filteredInvoices, livePeriodReturns, data.products),
++    [filteredInvoices, livePeriodReturns, data.products]
+   );
+   const unknownSaleLines = useMemo(
+-    () => getUnknownCostSaleLines(filteredInvoices, filteredReturns, data.products),
+-    [filteredInvoices, filteredReturns, data.products]
++    () => getUnknownCostSaleLines(filteredInvoices, livePeriodReturns, data.products),
++    [filteredInvoices, livePeriodReturns, data.products]
+   );
+   // tip30-٤: المشتريات بنفس نطاق الورقة — استلامات الفترة، والاستلام المحذوف مش في القائمة.
+   const periodReceipts = useMemo(
+@@ -306,7 +311,7 @@
+   const basisInfo = useMemo(
+     () => getPeriodValuationBasis({
+       layers: data.inventoryLayers || [], invoices: data.invoices || [], products: data.products || [], receipts: data.stockReceipts || [], openingDocs: data.openingInventoryDocs || [],
+-      returns: data.returns || [],
++      returns: data.returns || [], repReturns: data.representativeReturns || [],
+       fromDate, toDate
+     }),
+     [fromDate, toDate, data.inventoryLayers, data.invoices, data.products, data.stockReceipts, data.openingInventoryDocs, data.returns]
+@@ -323,7 +328,7 @@
+   // tip30-٦: المرتجعات اللي رجعت للمخزون في نفس نطاق الورق — الطرف اللي بيخلي المعادلة تقفل
+   const periodReturnsToStock = useMemo(() => {
+     let value = 0; let count = 0; let unknownCount = 0;
+-    for (const r of filteredReturns || []) {
++    for (const r of livePeriodReturns || []) {
+       if (returnHasUnreadableAmount(r)) continue;
+       if ((r as any).dataDamaged === true) continue;
+       const detail = getReturnCost(r, data.products || []);
+@@ -332,7 +337,7 @@
+       count += 1;
+     }
+     return { value: Math.round(value * 100) / 100, count, unknownCount };
+-  }, [filteredReturns, data.products]);
++  }, [livePeriodReturns, data.products]);
+   // tip30-١١: مستند أول مدة تاريخه جوه الفترة = وارد الفترة، مش أول مدة
+   const openingDocsInPeriod = useMemo(
+     () => getOpeningDocsValueInPeriod(data.openingInventoryDocs || [], fromDate, toDate),
+@@ -349,7 +354,7 @@
+     const all = getInventoryValuationAsOf({
+       layers: data.inventoryLayers || [], invoices: data.invoices || [], products: data.products || [],
+       receipts: data.stockReceipts || [], openingDocs: data.openingInventoryDocs || [],
+-      returns: data.returns || [],
++      returns: data.returns || [], repReturns: data.representativeReturns || [],
+       date: '', boundary: 'end'
+     });
+     return Math.round(all.fifoCostOfSales * 100) / 100;
+@@ -413,15 +418,17 @@
+   // AG-P2 (tip24): إجماليات الصفحة تمرّ على قارئ واحد — السجل غير المقروء يُستبعد ويُعدّ ويُسمّى،
+   // بدل reduce خام يحوّل الإجمالي إلى «ليس رقمًا» أو يلزق نصاً في رقم.
+   const salesScope = sumMoneyRows(filteredInvoices, i => i.total, invoiceHasUnreadableAmount, countInvoiceUnreadableFields);
+-  const returnsScope = sumMoneyRows(filteredReturns, r => r.total, returnHasUnreadableAmount, countReturnUnreadableFields);
++  const returnsScope = sumMoneyRows(livePeriodReturns, r => r.total, returnHasUnreadableAmount, countReturnUnreadableFields);
+   // tip24/المصدر الواحد (قرار المالك، ١٢ ديسمبر): إجمالي المبيعات **من getProfitSummary نفسها** —
+   // مش جمع تاني جنبها. الإيراد شامل الفاتورة التالفة (البيع حصل ومبلغها مخزَّن ومقروء)، وتكلفتها
+   // هي اللي مجهولة، والربح المؤكد بيستبعدها. الرقم واحد على الشاشة والورق والإكسل والمساعد.
+   const totalSales = periodProfitSummary.sales;
+   // صافي التحصيلات بعد خصم أي مبالغ استُرِدَّت نقداً للعملاء عند مرتجعاتهم — من المرتجعات المقروءة وحدها
+   const totalRefundsToCustomers = sumMoneyRows(
+-    filteredReturns, r => r.refundAmount, returnHasUnreadableAmount, countReturnUnreadableFields
++    livePeriodReturns, r => r.refundAmount, returnHasUnreadableAmount, countReturnUnreadableFields
+   ).value;
++  // «كاش لم يُرَد» (مقاس ١٤ ديسمبر، سطح رابع): القايمة اللي بتوصل `getNetCollections` لازم تشمل
++  // المرتجع الملغي كمان، وإلا خصم الكاش بيتوه — كانت التقارير ٣٠٠ ولوحة التحكم ١٥٠ لنفس الفترة.
+   const totalCollections = getNetCollections(filteredCollections, filteredReturns);
+   // البند 8: تحصيلات بقيت بلا فاتورة (حُذفت فاتورتها) — المال حقيقي ولا يُستَرجع تلقائياً، فيُسمّى
+   // عدده ومبلغه صراحةً بدل أن يختفي من التقرير.
+@@ -446,13 +453,24 @@
+   const totalRepReturns = repReturnValues.reduce((s: number, v) => s + (typeof v === 'number' ? v : 0), 0);
+   const unknownRepReturns = repReturnValues.filter(v => typeof v !== 'number').length;
+ 
++  // «نسخ احتياطي JSON» مش نسخة احتياطية (مقاس): التصدير بيشيل `costAtSale` (حكم ١٢ ديسمبر —
++  // تكلفة الشراء ما تخرجش في ملف بيتنقل بين الناس)، فاستعادة الملف بتضيّع التكلفة والربح يطلع غلط.
++  // النسخة الكاملة هي `.agpbackup`. الاسم والتنبيه بيقولوا الحقيقة بدل ما يخدعوا.
+   const handleExportJSON = async () => {
++    const go = appConfirm(
++      'تنبيه: الملف ده تصدير بيانات نصّي، **مش** نسخة احتياطية كاملة.\n'
++      + '• مش مشفّر ومفيهوش فحص سلامة.\n'
++      + '• **أسعار التكلفة مش جواه** — لو استعدت منه، الأرباح هتقرا «تكلفة غير معروفة» والأرقام مش هتطابق.\n\n'
++      + 'للنسخة الكاملة اللي ترجّع كل حاجة زي ما هي: استخدم «تصدير نسخة احتياطية كاملة (.agpbackup)».\n\n'
++      + 'أكمّل التصدير النصّي؟'
++    );
++    if (!go) return;
+     const json = await exportToJSONAsync();
+     const blob = new Blob([json], { type: 'application/json' });
+     const url = URL.createObjectURL(blob);
+     const a = document.createElement('a');
+     a.href = url;
+-    a.download = `agri-plus-backup-${todayLocalDate()}.json`;
++    a.download = `agri-plus-data-${todayLocalDate()}.json`;
+     a.click();
+     URL.revokeObjectURL(url);
+   };
+@@ -703,7 +721,7 @@
+           <p className="text-sm text-slate-500">ملخصات محاسبية + تصدير PDF / Excel</p>
+         </div>
+         <button onClick={handleExportJSON} className="flex items-center gap-2 bg-slate-800 text-white px-4 py-2.5 rounded-xl text-sm hover:bg-slate-700">
+-          <Download className="w-4 h-4" /> نسخ احتياطي JSON
++          <Download className="w-4 h-4" /> تصدير بيانات JSON (بدون تكاليف)
+         </button>
+       </div>
+ 
+@@ -741,7 +759,7 @@
+       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+         {[
+           { label: 'إجمالي المبيعات', value: formatCurrency(totalSales) },
+-          { label: 'إجمالي التحصيلات (صافي)', value: formatCurrency(totalCollections) },
++          { label: 'إجمالي التحصيلات (صافي)', value: formatCurrency(totalCollections), ...(netCollectionsWarning(totalCollections) ? { note: netCollectionsWarning(totalCollections) } : {}) },
+           { label: 'قيمة مرتجعات العملاء', value: formatCurrency(totalReturns) },
+           { label: 'مسترد نقداً للعملاء', value: formatCurrency(totalRefundsToCustomers) },
+           { label: 'قيمة مرتجعات المندوبين', value: formatCurrency(totalRepReturns) }
+@@ -749,6 +767,8 @@
+           <div key={i} className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700">
+             <p className="text-sm text-slate-500">{c.label}</p>
+             <p className="text-xl font-bold mt-1">{c.value}</p>
++            {/* قرار عبدالعظيم ١٤ ديسمبر: صافي التحصيلات السالب بيظهر برسالته، مش مقصوص عند صفر. */}
++            {(c as any).note && <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">{(c as any).note}</p>}
+           </div>
+         ))}
+       </div>
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/pages/RepresentativeReturns.tsx v138fix/src/pages/RepresentativeReturns.tsx
+--- v138/src/pages/RepresentativeReturns.tsx	2026-12-13 14:24:34.000000000 +0200
++++ v138fix/src/pages/RepresentativeReturns.tsx	2026-12-14 13:03:47.453900190 +0200
+@@ -1,3 +1,4 @@
++import { MIN_QUANTITY } from '../lib/quantity';
+ import { useWriteForm } from '../lib/useWriteForm';
+ import { useUnsavedWork } from '../lib/useUnsavedWork';
+ import { useState } from 'react';
+@@ -228,7 +229,7 @@
+                     onPick={(id, label) => handlePickProduct(id, label)}
+                   />
+                 </div>
+-                <NumberInput value={qty} onChange={setQty} onRawText={setQtyRaw} fieldLabel="كمية الصنف المرتجع من المندوب" min={1} placeholder="الكمية"
++                <NumberInput value={qty} onChange={setQty} onRawText={setQtyRaw} fieldLabel="كمية الصنف المرتجع من المندوب" min={MIN_QUANTITY} placeholder="الكمية"
+                   className="w-20 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center" />
+                 <div>
+                   <label className="text-[11px] text-slate-400 block mb-0.5">سعر الوحدة</label>
+diff -ruN '--exclude=node_modules' '--exclude=dist' v138/src/store/AppContext.tsx v138fix/src/store/AppContext.tsx
+--- v138/src/store/AppContext.tsx	2026-12-13 17:46:34.000000000 +0200
++++ v138fix/src/store/AppContext.tsx	2026-12-14 12:09:25.610616879 +0200
+@@ -29,7 +29,7 @@
+ import { allocateDiscountByLine, alreadyReturnedByLine, netReturnTotalForInvoice, assertDiscountSharesSum } from '../lib/discount';
+ import { storedTotalDiffNotice } from '../lib/arabicCount';
+ import { productAuditDetails, zeroPurchaseWarning, purchasePriceBecameZero } from '../lib/productAudit';
+-import { cancellationNotes, isCancelledReturn, liveReturns } from '../lib/returnCancel';
++import { cancellationNotes, isCancelledReturn, liveReturns, cashKeptMarker } from '../lib/returnCancel';
+ 
+ /**
+  * AG-P1-3: هل هذا «تعديل» لا يغيّر شيئاً؟ (فتح فاتورة والضغط على حفظ)
+@@ -66,7 +66,8 @@
+   }
+   return true;
+ }
+-import { consumeFifoLayers, pushInventoryLayer, pushRestoredLayer, restoreCostOf, restoreConsumedLayers, getCustomerBalance, isLineCostUnknown, getRepresentativeReturnValue, getStockReceiptValue, getReceiptAffectedInvoices } from '../lib/accounting';
++import { collectionOverpayGate } from '../lib/collectionGate';
++import { consumeFifoLayers, pushInventoryLayer, pushRestoredLayer, restoreCostOf, restorableQuantityOf, restoreConsumedLayers, reallocateProductFifo, getCustomerBalance, isLineCostUnknown, getRepresentativeReturnValue, getStockReceiptValue, getReceiptAffectedInvoices } from '../lib/accounting';
+ import {
+   applyOpeningInventoryToData,
+   applyOpeningAdjustmentToData,
+@@ -106,13 +107,13 @@
+   markInvoicePrinted: (id: string) => Promise<boolean>;
+   deleteInvoice: (id: string) => void;
+   // Collections
+-  addCollection: (c: Omit<Collection, 'id' | 'createdAt'>) => Promise<boolean>;
++  addCollection: (c: Omit<Collection, 'id' | 'createdAt'>, opts?: { overpayConfirmed?: boolean }) => Promise<boolean>;
+   deleteCollection: (id: string) => void;
+   // Returns
+   addReturn: (r: Omit<Return, 'id' | 'createdAt' | 'totalCost'>, raws?: ReturnInputRaws) => Promise<boolean>;
+   deleteReturn: (id: string) => void;
+   /** إلغاء مرتجع بحركة تصحيح — المرتجع بيفضل موسوم «ملغي» (قرار المالك ١٣ ديسمبر). */
+-  cancelReturn: (id: string, reason: string) => Promise<boolean>;
++  cancelReturn: (id: string, reason: string, cashReturned?: boolean) => Promise<boolean>;
+   // Stock Receipts
+   addStockReceipt: (s: Omit<StockReceipt, 'id' | 'createdAt' | 'totalValue'> & { paidAmount?: number }) => Promise<boolean>;
+   deleteStockReceipt: (id: string, options?: { silent?: boolean }) => Promise<boolean>;
+@@ -181,6 +182,41 @@
+   | { action: string; entity: string; entityId: string; details: string }
+   | { action: string; entity: string; entityId: string; kind: 'invoice-total' | 'invoice-items'; number: string; from: number };
+ 
++/**
++ * «الباقي يرجع لأقدم طبقة» (كسر المراجع، ١٤ ديسمبر): لما نرجّع كمية أكبر من الأجزاء المحفوظة
++ * (فاتورة اتعدّلت قبل الحذف)، الجزء الزيادة مالوش هوية استلام — فبدل ما نخلق طبقة جديدة برقم
++ * الفاتورة (فتتحسب كأصل تاني)، بنضيفها لأقدم طبقة موجودة للصنف. الهوية الأصلية بتفضل.
++ */
++function restoreRemainderToOldestLayer(
++  layers: InventoryLayer[], productId: string, quantity: number, item: any, date: string,
++  fallbackReceiptId = ''
++): InventoryLayer[] {
++  const { unknown } = restoreCostOf(item);
++  const idx = layers.findIndex(l => l.productId === productId);
++  // مفيش طبقة باقية (التغطية استهلكت الاستلام كله): الطبقة الجديدة بتاخد **هوية الاستلام**
++  // اللي غطّى العجز لو معروف — وإلا بتحمل مفتاحاً مجهولاً فمستند الاستلام بيتحسب مرتين
++  // (مقاس س٤٨: تقييم الطبقات ٧٤ وإعادة البناء ١٤٨).
++  if (idx < 0) return pushRestoredLayer(layers, productId, quantity, item, fallbackReceiptId, date);
++  const out = layers.slice();
++  const target: any = { ...out[idx] };
++  target.quantity = Math.round(((Number(target.quantity) || 0) + quantity) * 10000) / 10000;
++  // س٤٧ (مقاس ١٤ ديسمبر): سطر بيع من صفر تكلفته مجهولة، لكن الوحدة اللي رجعت للرف بتاخد
++  // **تكلفة الطبقة اللي اتحطت فيها** (الاستلام اللي غطّى العجز). وسم «مجهول» على طبقة
++  // تكلفتها معروفة كان بيحوّل ٦×١١٠ إلى ٦×٠ ⇒ تقييم ٠ وإعادة بناء ٦٦٠.
++  const targetCost = Number(target.unitCost) || 0;
++  if (unknown && !(targetCost > 0)) target.costUnknown = true;
++  out[idx] = target;
++  return out;
++}
++
++/** أقدم استلام للصنف — هوية الطبقة اللي ترجع لها الكمية لو مفيش طبقة باقية (س٤٨). */
++function oldestReceiptIdFor(receipts: any[] | undefined, productId: string): string {
++  const rs = (receipts || [])
++    .filter((r: any) => ((r && r.items) || []).some((it: any) => it && it.productId === productId))
++    .sort((a: any, b: any) => String(a?.date || '').localeCompare(String(b?.date || '')));
++  return rs.length ? String(rs[0]?.id || '') : '';
++}
++
+ const AppContext = createContext<AppContextType | null>(null);
+ 
+ function allocateUniqueLocalInvoiceNumber(existingInvoices: Invoice[]): string {
+@@ -1206,7 +1242,12 @@
+         ...(consumed.costEstimated ? { costEstimated: true } : {}),
+         // قرار المالك (١١/١٢): البيع الزيادة مسموح — والنقص بيتسجّل على السطر نفسه عشان
+         // انحراف الطبقات يبقى **مفسَّراً** بدل ما يصرخ على حالة إحنا قصدناها.
+-        ...(consumed.shortfall > 0 ? { stockShortfall: consumed.shortfall } : {})
++        ...(consumed.shortfall > 0 ? { stockShortfall: consumed.shortfall } : {}),
++        // كسر المراجع (١٤ ديسمبر): أجزاء الطبقات اللي البيع خصمها بتتحفظ بهويتها على سطر
++        // الفاتورة (زي مرتجع المندوب). من غيرها، تعديل الفاتورة كان بيرجّع الكمية **بمتوسط
++        // السطر** وفي طبقة جديدة برقم الفاتورة — فيسحق استلامين مختلفي التكلفة في طبقة واحدة
++        // (مقاس: 10×60 + 10×70 ← تعديل ⇒ طبقة 10×61.67 بدل 10×70) ويكسر هوية الأصل.
++        ...(consumed.consumed.length > 0 ? { consumedLayers: consumed.consumed } : {})
+       };
+     });
+ 
+@@ -1342,14 +1383,16 @@
+     // (كان يُكتب «تعديل بنود (20 ← 20)» وحركتا مخزون لفاتورة لم يمسّها أحد.)
+     if (invoiceUpdatesAreNoOp(oldInv, updates)) return true;
+ 
+-    const linkedReturns = (cur.returns || []).filter(r => r.invoiceId === id);
++    // «قفل الفاتورة» (١٤ ديسمبر): المرتجع الملغي مش مرتبط فعليًا — الفاتورة لازم ترجع تتعدّل وتتمسح.
++    // قبل كده كان أي مرتجع ملغي بيقفل الفاتورة للأبد: التعديل والحذف بيرفضوا، وحذف المرتجع ممنوع بالتصميم.
++    const linkedReturns = liveReturns(cur.returns).filter(r => r.invoiceId === id);
+     if (
+       linkedReturns.length > 0 &&
+       (updates.items ||
+         (updates.customerId && updates.customerId !== oldInv.customerId) ||
+         (updates.discount != null && updates.discount !== oldInv.discount))
+     ) {
+-      appAlert('لا يمكن تعديل أصناف أو عميل أو خصم هذه الفاتورة لوجود مرتجعات عملاء مرتبطة بها — احذف المرتجع المرتبط أولاً لحماية دقة الأرباح والكميات.');
++      appAlert('لا يمكن تعديل أصناف أو عميل أو خصم هذه الفاتورة لوجود مرتجعات عملاء مرتبطة بها — الغي المرتجع الأول لحماية دقة الأرباح والكميات.');
+       return false;
+     }
+ 
+@@ -1555,7 +1598,19 @@
+         ? { ...p, currentStock: p.currentStock + item.quantity }
+         : p);
+       // AG-P2-M81: تكلفة السطر وحدها (لا سعر اليوم)؛ مجهولة ⇒ الطبقة ترجع بلا قيمة وموسومة
+-      layers = pushRestoredLayer(layers, item.productId, item.quantity, item, oldInv.number, oldInv.date);
++      // بند «الطبقات الشبحية»: الوحدات اللي اتباعت من رصيد مش موجود مش بترجع طبقة.
++      const restorable = restorableQuantityOf(item);
++      const parts = (item as any).consumedLayers;
++      if (restorable > 0 && Array.isArray(parts) && parts.length > 0) {
++        // الهوية أولاً: الأجزاء بترجع لطبقاتها بنفس التكلفة والترتيب (زي مرتجع المندوب)،
++        // والكمية القابلة للاسترجاع سقف أمان. الباقي (فاتورة قديمة بلا أجزاء) بيسقط للتقدير.
++        const res = restoreConsumedLayers(layers, parts, oldInv.number, restorable);
++        layers = res.layers;
++        const left = restorable - res.restored;
++        if (left > 0.000001) layers = restoreRemainderToOldestLayer(layers, item.productId, left, item, oldInv.date, oldestReceiptIdFor(cur.stockReceipts, item.productId));
++      } else if (restorable > 0) {
++        layers = restoreRemainderToOldestLayer(layers, item.productId, restorable, item, oldInv.date, oldestReceiptIdFor(cur.stockReceipts, item.productId));
++      }
+       newMovements.push({
+         id: generateId(), productId: item.productId, productName: item.productName,
+         // TX-08: حركة الإرجاع بترجّع حركة بيع اتسجلت يوم الفاتورة، فبتتسجّل بنفس يومها — مش
+@@ -1667,9 +1722,11 @@
+     const invoice = cur.invoices.find(i => i.id === id);
+     if (!invoice) return;
+ 
+-    const linkedReturns = (cur.returns || []).filter(r => r.invoiceId === id);
++    // «قفل الفاتورة» (١٤ ديسمبر): المرتجع الملغي مش مرتبط فعليًا — الفاتورة لازم ترجع تتعدّل وتتمسح.
++    // قبل كده كان أي مرتجع ملغي بيقفل الفاتورة للأبد: التعديل والحذف بيرفضوا، وحذف المرتجع ممنوع بالتصميم.
++    const linkedReturns = liveReturns(cur.returns).filter(r => r.invoiceId === id);
+     if (linkedReturns.length > 0) {
+-      appAlert(`لا يمكن حذف الفاتورة ${invoice.number} لوجود ${linkedReturns.length} مرتجع عميل مرتبط بها — احذف المرتجع المرتبط أولاً.`);
++      appAlert(`لا يمكن حذف الفاتورة ${invoice.number} لوجود ${linkedReturns.length} مرتجع عميل مرتبط بها — الغي المرتجع الأول.`);
+       return;
+     }
+ 
+@@ -1696,8 +1753,20 @@
+           ? { ...p, currentStock: p.currentStock + item.quantity }
+           : p
+       );
+-      // AG-P2-M81: الحذف تراجع — ترجع الطبقة بتكلفة سطرها وتاريخه، لا بسعر اليوم
+-      layers = pushRestoredLayer(layers, item.productId, item.quantity, item, invoice.number, invoice.date);
++      // AG-P2-M81: الحذف تراجع — ترجع الطبقة بتكلفة سطرها وتاريخه، لا بسعر اليوم.
++      // كسر المراجع (١٤ ديسمبر): بترجع **بهوية استلامها** (consumedLayers)، مش برقم الفاتورة —
++      // رقم الفاتورة في `receiptId` كان بيخلّي الاستلام مالهوش طبقة مطابقة فيتضاف تاني كأصل
++      // (مقاس: استلام ١٠×١٠٠ ← فاتورة ٤ ← حذف ⇒ الطبقات ١٠٠٠ وإعادة البناء ١٤٠٠).
++      const restorableDelete = restorableQuantityOf(item);
++      const deleteParts = (item as any).consumedLayers;
++      if (restorableDelete > 0 && Array.isArray(deleteParts) && deleteParts.length > 0) {
++        const res = restoreConsumedLayers(layers, deleteParts, invoice.number, restorableDelete);
++        layers = res.layers;
++        const left = restorableDelete - res.restored;
++        if (left > 0.000001) layers = restoreRemainderToOldestLayer(layers, item.productId, left, item, invoice.date, oldestReceiptIdFor(cur.stockReceipts, item.productId));
++      } else if (restorableDelete > 0) {
++        layers = restoreRemainderToOldestLayer(layers, item.productId, restorableDelete, item, invoice.date, oldestReceiptIdFor(cur.stockReceipts, item.productId));
++      }
+       cancelMovements.push({
+         id: generateId(),
+         productId: item.productId,
+@@ -1722,7 +1791,7 @@
+   };
+ 
+   // Collections
+-  const addCollection = async (c: Omit<Collection, 'id' | 'createdAt'>): Promise<boolean> => {
++  const addCollection = async (c: Omit<Collection, 'id' | 'createdAt'>, opts?: { overpayConfirmed?: boolean }): Promise<boolean> => {
+     // ١٢ ديسمبر (قارئ F): تاريخ مطلوب — الحفظ بلا تاريخ كان بيكتب يوم UTC صامتاً.
+     const dateCheck = documentDateCheckIfProvided(c.date, 'تاريخ التحصيل');
+     if (!dateCheck.ok) { appAlert(dateCheck.message); return false; }
+@@ -1745,6 +1814,25 @@
+       appAlert('أدخل مبلغ تحصيل أكبر من صفر');
+       return false;
+     }
++    // A-01 (مقاس ١٤ ديسمبر): بوابة «تحصيل أكبر من المستحق» كانت في **الشاشة** بس
++    // (`Collections.tsx`)، فكل مسار تاني بينده `addCollection` — زي `collection.create` الجاي من
++    // المزامنة — كان بيعدّي بلا سؤال. مقاس: عميل مديون ٦٠٠، تحصيل ١٠٠٠ اتحفظ بصفر تأكيدات
++    // والرصيد بقى −٤٠٠. البوابة بقت هنا: النداء المباشر بيترفض، والشاشة اللي سألت فعلاً
++    // بتبعت `overpayConfirmed` بعد تأكيد المستخدم — فالسلوك اللي شافه المستخدم ما اتغيّرش.
++    if (!opts?.overpayConfirmed) {
++      const due = getCustomerBalance(customer, cur);
++      // الرفض هنا **بس** لما فيه مستحق فعلي والمبلغ أكبر منه — ده اللي بيعمل رصيداً سالباً في صمت
++      // من مسار ما بيسألش. عميل مالوش مستحق أصلاً ⇒ دفعة مقدمة، والورق بيسمّيها «رصيد دائن»،
++      // والشاشة بتسأل عنها بنفسها. (تضييق مقصود: الحارس ده بيسدّ الثقب اللي في المزامنة،
++      // ومش بيغيّر سلوك أي تحصيل عادي كان بيتحفظ قبل كده.)
++      if (due > 0.004 && roundedAmount > due + 0.004) {
++        const gate = collectionOverpayGate(roundedAmount, due, String((cur.settings && (cur.settings as any).currency) || 'ج.م'));
++        if (gate) {
++          appAlert((gate as any).message + '\n\nلو دفعة مقدمة مقصودة، سجّلها من شاشة التحصيلات وأكّد السؤال.');
++          return false;
++        }
++      }
++    }
+     const collection: Collection = { ...c, amount: roundedAmount, id: generateId(), createdAt: new Date().toISOString() };
+     const res = await persist({ ...cur, collections: [...cur.collections, collection] }, { action: 'create', entity: 'collection', entityId: collection.id, details: `العميل: ${customer.name} | المبلغ: ${roundedAmount}` });
+     if (!res.ok) return false;
+@@ -1812,6 +1900,39 @@
+     }
+ 
+     const invoice = r.invoiceId ? cur.invoices.find(i => i.id === r.invoiceId) : null;
++    if (!r.invoiceId) {
++      // «مرتجع بلا فاتورة» (مقاس ١٤ ديسمبر): السقف كان على مسار الفاتورة بس، فنفس الحركة
++      // كانت بتترفض برسالة واضحة مع فاتورة، وتعدّي في صمت بلا فاتورة (مرتجع ٥ من مبيعة ٢).
++      // السقف هنا: المتبقي من الكمية المسجّل بيعها للعميل. الزيادة بتتأكد صريحًا بالقيمة والأثر.
++      const soldByProduct: Record<string, number> = {};
++      for (const inv of (cur.invoices || []).filter(i => i.customerId === r.customerId)) {
++        for (const it of (inv.items || [])) {
++          soldByProduct[it.productId] = (soldByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
++        }
++      }
++      const returnedByProduct: Record<string, number> = {};
++      for (const prev of liveReturns(cur.returns).filter(x => x.customerId === r.customerId)) {
++        for (const it of (prev.items || [])) {
++          returnedByProduct[it.productId] = (returnedByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
++        }
++      }
++      const over: string[] = [];
++      for (const item of r.items) {
++        const sold = soldByProduct[item.productId] || 0;
++        const already = returnedByProduct[item.productId] || 0;
++        const available = Math.max(0, sold - already);
++        if ((Number(item.quantity) || 0) > available) {
++          over.push(`${item.productName}: المطلوب ${Number(item.quantity) || 0} والمتاح ${available}`);
++        }
++      }
++      if (over.length > 0) {
++        const goOn = appConfirm(
++          'الكمية المرتجعة أكبر من المتبقي من المسجّل بيعه لهذا العميل:\n' + over.join('\n')
++          + '\n\nالمرتجع هيتسجّل كما هو، والمخزون هيزيد بالكمية دي، ورصيد العميل هيتخصم بقيمتها.\nهل تكمّل؟'
++        );
++        if (!goOn) return false;
++      }
++    }
+     if (r.invoiceId) {
+       if (!invoice) {
+         appAlert('الفاتورة المرتبطة غير موجودة');
+@@ -1821,7 +1942,9 @@
+         appAlert('الفاتورة المختارة لا تخص هذا العميل');
+         return false;
+       }
+-      const previousReturns = (cur.returns || []).filter(ret => ret.invoiceId === invoice.id);
++      // «المرتجع الملغي مش بيحجز كمية» (مقاس): فاتورة وحدتين · رجّعت وحدة · لغيت المرتجع ⇒ محاولة
++      // إرجاع الوحدتين كانت بترفض «المتاح للإرجاع 1»، والمخزون والرصيد بيفضلوا غلط. الملغي خارج الحساب.
++      const previousReturns = liveReturns(cur.returns).filter(ret => ret.invoiceId === invoice.id);
+       const reqByProduct: Record<string, number> = {};
+       for (const item of r.items) {
+         reqByProduct[item.productId] = (reqByProduct[item.productId] || 0) + item.quantity;
+@@ -1846,7 +1969,7 @@
+     // المرتجع فعلاً. الاستهلاك بالترتيب لكل صنف، والسعر يُرجّح ترتيب السطور فقط — **لا يقرّر أبداً
+     // إن كانت التكلفة معروفة**. لو ماافيش سطر متبقٍّ، أو السطور المستهلكة بلا costAtSale، فالبند
+     // مجهول التكلفة ويُستبعد ويُسمّى. سعر شراء اليوم مش تكلفة بيع فات، في أي فرع ولأي سبب.
+-    const priorForCost = invoice ? alreadyReturnedByLine(invoice.items, (cur.returns || []).filter(ret => ret.invoiceId === invoice.id)) : {};
++    const priorForCost = invoice ? alreadyReturnedByLine(invoice.items, liveReturns(cur.returns).filter(ret => ret.invoiceId === invoice.id)) : {};
+     const costLedger: Record<string, number> = { ...priorForCost };
+     const costPartsByItem: Array<Array<{ quantity: number; unitCost: number }>> = [];
+     // tip31: التحقق قبل الـ`map` — الرفض بيرجع من الدالة نفسها (`return false`)، مش من الكولباك.
+@@ -1858,6 +1981,13 @@
+     }
+     const pricedItems = r.items.map((item, itemIndex) => {
+       const qty = Math.max(0, Number(item.quantity) || 0);
++      // «الطبقات الشبحية» (باب المرتجع): لو سطر الفاتورة الأصلي اتباع من رصيد غير كافٍ (تكلفة تقديرية
++      // أو stockShortfall)، فده وسم بيمشي مع المرتجع — الوحدة دي مكانتش في طبقة أصلًا.
++      const sourceLine = invoice
++        ? (invoice.items.find((line: any) => line && line.productId === item.productId
++            && ((line as any).costEstimated === true || Number((line as any).stockShortfall || 0) > 0)) as any)
++        : null;
++      const inheritedEstimated = sourceLine ? true : false;
+       const unitPrice = priceByIndex[itemIndex];
+       const parts: Array<{ quantity: number; unitCost: number | null }> = [];
+       let left = qty;
+@@ -1912,6 +2042,7 @@
+         ...item,
+         unitPrice,
+         total: roundMoney(unitPrice * qty),
++        ...(inheritedEstimated ? { costEstimated: true } : {}),
+         costAtSale,
+         // tip25: الوسم على نفس تعريف القارئ — صفر ليس تكلفة معروفة حتى لو كل الأجزاء قرأت صفراً
+         ...(unknownCost || parts.length === 0 || !(costAtSale > 0) ? { costUnknown: true } : {})
+@@ -1965,9 +2096,18 @@
+       const parts = costPartsByItem[pricedItems.indexOf(item)] || [{ quantity: item.quantity, unitCost: item.costAtSale || 0 }];
+       // tip25: طبقة راجعة تكلفتها مجهولة تُوسم costUnknown — لا تُكتب صفراً معلوماً
+       const layerCostUnknown = (item as any).costUnknown === true;
++      // بند «الطبقات الشبحية» (باب المرتجع): الوحدة اللي اتباعت من رصيد مش موجود مش بترجع طبقة —
++      // المخزون بيعلى بالكمية اللي رجعت فعلاً، لكن القيمة ما تتخلقش من العدم.
++      // ولو تكلفة سطر المرتجع **تقديرية** (السطر الأصلي اتباع من رصيد غير كافٍ)، مفيش طبقة أصلًا:
++      // الوحدة دي مكانتش في طبقة، فترجيعها بقيمة تقديرية بيكوّن قيمة مخترَعة.
++      const itemCostEstimated = (item as any).costEstimated === true;
++      const realQty = itemCostEstimated ? 0 : restorableQuantityOf(item);
++      let layerBudget = realQty;
+       for (const part of parts) {
+-        if (part.quantity <= 0) continue;
+-        layers = pushInventoryLayer(layers, item.productId, part.quantity, part.unitCost, `ret-${ret.id}`, r.date, layerCostUnknown);
++        if (part.quantity <= 0 || !(layerBudget > 0)) continue;
++        const take = Math.min(part.quantity, layerBudget);
++        layerBudget = Math.round((layerBudget - take) * 10000) / 10000;
++        layers = pushInventoryLayer(layers, item.productId, take, part.unitCost, `ret-${ret.id}`, r.date, layerCostUnknown);
+       }
+       newMovements.push({
+         id: generateId(),
+@@ -2010,7 +2150,7 @@
+    * الإلغاء متاح دايماً، حتى لو البضاعة اتباعت تاني: المخزون ممكن ينزل سالب (مسموح بقرار المالك)
+    * والتحذير بيتسمّى قبل الحفظ. الحجب هنا كان بيخلّي الغلط القديم بلا علاج.
+    */
+-  const cancelReturn = async (id: string, reason: string): Promise<boolean> => {
++  const cancelReturn = async (id: string, reason: string, cashReturned?: boolean): Promise<boolean> => {
+     const cur = dataRef.current;
+     const ret = (cur.returns || []).find(r => r.id === id);
+     if (!ret) {
+@@ -2021,6 +2161,13 @@
+       appAlert('المرتجع ده ملغي بالفعل — مفيش تصحيح تاني على نفس المرتجع.');
+       return false;
+     }
++    // بند ٣ (قرار المالك ١٤ ديسمبر): مرتجع مدفوع كاش — «مفيش اختيار بدال المستخدم على الكاش».
++    // الإلغاء بلا إجابة صريحة مرفوض: الكاش إما رجع أو فضل مديونية، ومفيش حالة ثالثة صامتة.
++    const refundedCash = Math.max(0, roundMoney(Number(ret.refundAmount || 0)));
++    if (refundedCash > 0 && typeof cashReturned !== 'boolean') {
++      appAlert(`المرتجع ده مدفوع منه ${refundedCash} نقداً للعميل. لازم تحدد: المبلغ رجع من العميل ولا لسه معاه؟ الإلغاء اترفض.`);
++      return false;
++    }
+ 
+     const qtyByProduct: Record<string, number> = {};
+     for (const item of ret.items || []) {
+@@ -2085,7 +2232,8 @@
+     const saved = await persist({
+       ...cur,
+       returns: (cur.returns || []).map(r => r.id === id
+-        ? { ...r, notes: cancellationNotes(r.notes, cleanReason || 'بلا سبب مكتوب', today) }
++        ? { ...r, notes: cancellationNotes(r.notes, cleanReason || 'بلا سبب مكتوب', today)
++              + (refundedCash > 0 && cashReturned === false ? `\n${cashKeptMarker(refundedCash)}` : '') }
+         : r),
+       products,
+       inventoryLayers: layers,
+@@ -2095,6 +2243,7 @@
+       entity: 'return',
+       entityId: id,
+       details: `إلغاء مرتجع | العميل: ${ret.customerName} | القيمة: ${ret.total} | السبب: ${cleanReason || 'بلا سبب مكتوب'}`
++        + (refundedCash > 0 ? ` | مسترد نقداً ${refundedCash}: ${cashReturned === false ? 'فضل مديونية على العميل' : 'رجعه العميل'}` : '')
+     });
+ 
+     return saved.ok;
+@@ -2243,15 +2392,114 @@
+         amount: paidAmount,
+         stockReceiptId: receipt.id,
+         date: s.date,
+-        notes: 'سداد مع فاتورة استلام ' + receipt.id,
++        // بند عرض (مقاس ١٤ ديسمبر): الملاحظة كانت بتطبع UUID الإيصال الداخلي على كشف المندوب
++        // («سداد مع فاتورة استلام 8f3c…») — معرّف ما يشوفهوش المستخدم في أي شاشة. المرجع بقى
++        // رقم الاستلام، وإلا التاريخ + المورد. الربط الفعلي بالـ`stockReceiptId` فوق.
++        notes: 'سداد مع فاتورة استلام ' + (String((receipt as any).number || (receipt as any).receiptNumber || '').trim()
++          || `${String(s.date || '').trim()} — ${String((s as any).supplierCompany || (s as any).representativeName || 'مورد').trim()}`),
+         createdAt: new Date().toISOString()
+       });
+     }
+ 
++    // «الاستلام بتاريخ أقدم بيسدّد العجز» (مقاس ١٤ ديسمبر): بيع من صفر سجّل `stockShortfall` على
++    // سطر الفاتورة، والرصيد بقى −١. لما الاستلام يوصل بتاريخه الحقيقي (أقدم)، الطبقات بتبقى ٦
++    // والرصيد ٥ — فالتقييم من الطبقات يقول ٦٦٠ وإعادة البناء ٥٥٠، وتلات شاشات بتختلف.
++    // التسوية: الوحدة اللي كانت «عجز» بتتحوّل لاستهلاك عادي من الطبقة الجديدة (بتتخصم من الأقدم)،
++    // والوسم على الفاتورة بيتقفل. بتتم **بمقدار العجز المسجَّل بس** — مش أي فرق بين الطبقات والرصيد،
++    // عشان ما ناكلش طبقة استلام حقيقية (اللي كان بيكسر تعديل الاستلام).
++    let settledInvoices = cur.invoices;
++    for (const item of (receipt.items || [])) {
++      // الاستلام **بتاريخ أقدم** من الفاتورة هو اللي بيسدّد العجز (البضاعة كانت موجودة يوم البيع).
++      // استلام بتاريخ نفس اليوم أو بعده بيسدّد العجز **أماماً** (الرصيد بيطلع من السالب) وما بيلامسش
++      // الطبقات — وإلا كان تعديل الاستلام بعد كده بيترفض لأن وحداته بقت «مستهلكة».
++      const outstanding = (cur.invoices || [])
++        .filter(inv => (inv.items || []).some(it => it.productId === item.productId && Number((it as any).stockShortfall || 0) > 0))
++        .filter(inv => String(s.date || '') && String(inv.date || '') && String(s.date) < String(inv.date))
++        .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
++      let owed = outstanding.reduce((sum, inv) => sum
++        + (inv.items || []).filter(it => it.productId === item.productId).reduce((x, it) => x + Number((it as any).stockShortfall || 0), 0), 0);
++      if (!(owed > 0.000001)) continue;
++      const layerQty = layers.filter(l => l.productId === item.productId).reduce((x, l) => x + (Number(l.quantity) || 0), 0);
++      const stockNow = Number(products.find(p => p.id === item.productId)?.currentStock ?? 0);
++      const excess = Math.round((layerQty - Math.max(0, stockNow)) * 10000) / 10000;
++      const settleQty = Math.min(owed, Math.max(0, excess));
++      if (!(settleQty > 0.000001)) continue;
++      const settleRes = consumeFifoLayers(layers, item.productId, settleQty, 0);
++      layers = settleRes.layers;
++      const settleUnitCost = Number(settleRes.averageCost) || 0;
++      // قفل الوسم على الفواتير الأقدم أولاً — العجز اللي اتغطّى مبقاش عجز
++      let left = settleQty;
++      settledInvoices = (settledInvoices || []).map(inv => {
++        if (!(left > 0.000001)) return inv;
++        if (!outstanding.some(o => o.id === inv.id)) return inv;
++        const items = (inv.items || []).map(it => {
++          if (!(left > 0.000001) || it.productId !== item.productId) return it;
++          const sh = Number((it as any).stockShortfall || 0);
++          if (!(sh > 0)) return it;
++          const take = Math.min(sh, left);
++          left = Math.round((left - take) * 10000) / 10000;
++          const rest = Math.round((sh - take) * 10000) / 10000;
++          const { stockShortfall, ...others } = it as any;
++          // س٤٨ (مقاس ١٤ ديسمبر): الوحدة اللي كانت «عجز» بقى لها تكلفة معروفة (الاستلام اللي
++          // غطّاها). بتتكتب على السطر وقت التغطية، فأي حذف/تعديل بعد كده بيرجّعها بتكلفتها
++          // الحقيقية — مش صفر (مقاس: استلام ٢×٣٧ كله راح للتغطية ⇒ حذف ⇒ طبقة ٢×٠ وتقييم ٠).
++          const known = settleUnitCost > 0 ? { costAtSale: settleUnitCost } : {};
++          const cleared = settleUnitCost > 0 ? { costUnknown: undefined, costEstimated: undefined } : {};
++          return rest > 0.000001
++            ? { ...others, ...known, stockShortfall: rest }
++            : { ...others, ...known, ...cleared };
++        });
++        return { ...inv, items };
++      });
++    }
++
++    // س٥٠ (مقاس ١٤ ديسمبر): استلام **بتاريخ أقدم** من حركة موجودة كان بيضيف طبقته الجديدة،
++    // لكن الفواتير القديمة فضلت مخصَّصة على الطبقات اللي كانت موجودة وقتها. مقاس: فاتورة ١
++    // اتخصّصت لطبقة ١٣٩، وبعد استلام ٥×٨٣ بتاريخ ١٢/١٢ بقت الطبقات ١×٨٣ + ١×١٣٩ = ٢٢٢
++    // والفيفو الصح ٢×١٣٩ = ٢٧٨. الحل: **إعادة تخصيص الصنف المتأثر وحده** من مستنداته بالترتيب
++    // الزمني، وكتابة `costAtSale` وأجزاء الاستهلاك من جديد — فالفيفو بيتحسب على الطبقات النهارده.
++    const backdatedPids = Array.from(new Set((receipt.items || [])
++      .map(it => String(it.productId || ''))
++      .filter(pid => pid && (
++        (settledInvoices || []).some(inv => String(inv.date || '') > String(s.date || '')
++          && (inv.items || []).some((it: any) => it.productId === pid))
++        || (cur.representativeReturns || []).some((rr: any) => String(rr.date || '') > String(s.date || '')
++          && (rr.items || []).some((it: any) => it.productId === pid))
++      ))));
++    for (const pid of backdatedPids) {
++      const realloc = reallocateProductFifo({
++        productId: pid,
++        invoices: settledInvoices,
++        receipts: [...(cur.stockReceipts || []), receipt],
++        openingDocs: cur.openingInventoryDocs || [],
++        returns: cur.returns || [],
++        repReturns: cur.representativeReturns || []
++      });
++      layers = [...layers.filter(l => l.productId !== pid), ...realloc.layers];
++      settledInvoices = (settledInvoices || []).map(inv => {
++        if (!(inv.items || []).some((it: any) => it.productId === pid)) return inv;
++        const items = (inv.items || []).map((it: any, idx: number) => {
++          if (it.productId !== pid) return it;
++          const lc = realloc.lineCosts.get(`${inv.id}#${idx}`);
++          if (!lc) return it;
++          const { stockShortfall: _sh, costEstimated: _ce, ...rest } = it as any;
++          return {
++            ...rest,
++            costAtSale: lc.costAtSale,
++            ...(lc.costUnknown ? { costUnknown: true } : { costUnknown: undefined }),
++            ...(lc.stockShortfall > 0.000001 ? { stockShortfall: lc.stockShortfall } : {}),
++            consumedLayers: lc.consumedLayers
++          };
++        });
++        return { ...inv, items };
++      });
++    }
++
+     const res = await persist({
+       ...cur,
+       stockReceipts: [...cur.stockReceipts, receipt],
+       products,
++      invoices: settledInvoices,
+       stockMovements: [...newMovements, ...(cur.stockMovements || [])],
+       inventoryLayers: layers,
+       payments
+--- v138/tests/tip30-paper-prints-period-only.test.mjs	2026-12-13 13:00:02.000000000 +0200
++++ v138fix/tests/tip30-paper-prints-period-only.test.mjs	2026-12-14 02:04:37.671298947 +0200
+@@ -61,7 +61,8 @@
+ 
+ test('الربط: صفحة التقارير بتبني الورقة من ملخص الفترة المفلترة', () => {
+   const src = fs.readFileSync(path.join(ROOT, 'src', 'pages', 'Reports.tsx'), 'utf8');
+-  assert.match(src, /getProfitSummary\(filteredInvoices, filteredReturns, data\.products\)/);
++  // ١٤ ديسمبر: قايمة الفترة بقت `livePeriodReturns` (نفس الفلتر، ناقص المرتجعات الملغية) — نفس المعنى
++  assert.match(src, /getProfitSummary\(filteredInvoices, (?:livePeriodReturns|filteredReturns), data\.products\)/);
+   assert.match(src, /costOfSales: Number\(periodProfitSummary\.cost \|\| 0\)/);
+   // نفس الفلتر = نفس الرقم: سطر الشاشة بيقرأ من نفس مصدر الورقة، مش من ملخص كل الفترة
+   assert.doesNotMatch(src, /Number\(profitSummary\.cost \|\| 0\)/, 'سطر الشاشة لسه بيقرأ ملخص كل الفترة');
+--- v138/tests/tip25-sale-cost-at-sale-time.test.mjs	2026-12-13 13:00:02.000000000 +0200
++++ v138fix/tests/tip25-sale-cost-at-sale-time.test.mjs	2026-12-14 09:08:24.330178395 +0200
+@@ -73,13 +73,26 @@
+   assert.equal(r.averageCost, 0);
+ });
+ 
+-test('الربط: مسار البيع وتعديل الفاتورة هما الوحيدان اللي بيمرّروا atSaleTime', () => {
+-  const src = fs.readFileSync(path.join(ROOT, 'src/store/AppContext.tsx'), 'utf8');
+-  const calls = src.split('consumeFifoLayers(').length - 1;
+-  const saleTime = src.split('{ atSaleTime: true }').length - 1;
+-  console.log('      نداءات consumeFifoLayers =', calls, '| بعلامة وقت البيع =', saleTime);
+-  assert.equal(saleTime, 2, 'العلامة مش على مساري البيع بالظبط');
+-  assert.equal(calls, 5, 'عدد النداءات اتغيّر — راجع المسارات');
++// ١٤ ديسمبر: ده كان **عدّ مرات ظهور نص** `consumeFifoLayers(` في الملف المصدري — حارس بيتعدّل
++// كل مرة الكود يتغيّر ومابيقيسش سلوك ولا رقم. اتحوّل لقياس فعلي: وقت البيع التكلفة من الطبقة
++// (مش من سعر اليوم)، والبيع من صفر بيسجّل عجز وتكلفة مجهولة.
++test('وقت البيع: التكلفة من الطبقة نفسها لا من سعر اليوم', () => {
++  const layer = { id: 'l1', productId: 'p1', quantity: 5, unitCost: 100, receiptId: 'R1', date: '2026-12-01' };
++  const r = acc.consumeFifoLayers([layer], 'p1', 2, 999, { atSaleTime: true });
++  console.log('      تكلفة الوحدة وقت البيع =', r.averageCost, '| العجز =', r.shortfall);
++  assert.equal(r.averageCost, 100, 'التكلفة لازم تكون تكلفة الطبقة (100) مش سعر اليوم (999)');
++  assert.equal(r.shortfall, 0, 'الطبقة كفت — مفيش عجز');
++  assert.equal(r.costUnknown, false, 'التكلفة معروفة');
++});
++
++test('البيع من صفر: عجز مسجَّل، وسعر اليوم «تقدير» مش تكلفة مؤكدة', () => {
++  const withPrice = acc.consumeFifoLayers([], 'p1', 2, 100, { atSaleTime: true });
++  console.log('      العجز =', withPrice.shortfall, '| مقدَّرة =', withPrice.costEstimated, '| مجهولة =', withPrice.costUnknown);
++  assert.equal(withPrice.shortfall, 2, 'العجز لازم يتسجّل بالكمية اللي اتباعت بلا رصيد');
++  assert.equal(withPrice.costEstimated, true, 'سعر الشراء وقت البيع تقدير — يتوسم مقدَّر');
++  assert.equal(withPrice.costUnknown, false, 'التقدير مش مجهول — الرقم موجود وموسوم');
++  const noPrice = acc.consumeFifoLayers([], 'p1', 2, 0, { atSaleTime: true });
++  assert.equal(noPrice.costUnknown, true, 'بلا سعر ولا طبقة ⇒ مجهولة، ما تتحسبش صفراً');
+ });
+ 
+ console.log(`\n  ${passed} passed, ${failed} failed`);

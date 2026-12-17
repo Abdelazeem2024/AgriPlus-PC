@@ -1,0 +1,20 @@
+/** قرار عبدالعظيم (١٤ ديسمبر): صافي التحصيلات السالب يظهر بالسالب مع رسالته، مش مقصوص عند صفر. */
+import assert from 'node:assert/strict';
+import path from 'node:path'; import fs from 'node:fs'; import esbuild from 'esbuild';
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const out = path.join(ROOT, 'node_modules', '.tmp', `net-${process.pid}.mjs`); fs.mkdirSync(path.dirname(out), { recursive: true });
+esbuild.buildSync({ stdin: { contents: `export { getNetCollections, netCollectionsWarning, NET_COLLECTIONS_NEGATIVE_MESSAGE } from ${JSON.stringify(path.join(ROOT, 'src/lib/accounting.ts'))};`, resolveDir: ROOT, loader: 'tsx' }, bundle: true, format: 'esm', platform: 'node', outfile: out, logLevel: 'silent', jsx: 'automatic', external: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'lucide-react', 'react-router-dom'], loader: { '.ttf': 'dataurl' } });
+const { getNetCollections, netCollectionsWarning, NET_COLLECTIONS_NEGATIVE_MESSAGE } = await import(out);
+let pass = 0, fail = 0;
+const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.stringify(want); globalThis.__agriCheck?.(ok ? 1 : 0, ok ? 0 : 1);  ok ? pass++ : fail++; console.log(`  ${ok ? '✓' : '✗'} ${name}${ok ? '' : ` — متوقع ${JSON.stringify(want)} · مقاس ${JSON.stringify(got)}`}`); };
+const ret = (refundAmount) => ({ id: 'r' + refundAmount, invoiceId: 'i1', customerId: 'c1', customerName: 'ع', items: [], total: 0, totalCost: 0, refundAmount, date: '2026-12-13', notes: '', createdAt: '2026-12-13' });
+const neg = getNetCollections([], [ret(200)]);
+console.log(`  صافي بلا تحصيلات ومرتجع مسترد ٢٠٠ = ${neg}`);
+eq('١) الصافي بالسالب (−٢٠٠) مش صفر', neg, -200);
+eq('٢) والرسالة المعتمدة ظاهرة', netCollectionsWarning(neg), NET_COLLECTIONS_NEGATIVE_MESSAGE);
+eq('٣) صفر ⇒ مفيش رسالة', netCollectionsWarning(0), null);
+eq('٤) موجب ⇒ مفيش رسالة', netCollectionsWarning(300), null);
+eq('٥) تحصيل ٣٠٠ ومرتجع ١٠٠ ⇒ ٢٠٠ موجب', getNetCollections([{ id: 'c1', customerId: 'c1', customerName: 'ع', amount: 300, date: '2026-12-13', notes: '', createdAt: '2026-12-13' }], [ret(100)]), 200);
+assert.equal(fail, 0, 'في فحوصات فاشلة في الحارس ده');
+console.log(`\nالنتيجة: ${pass} ناجح · ${fail} فاشل`);
+process.exit(fail ? 1 : 0);

@@ -1,0 +1,154 @@
+--- a/src/types/index.ts
++++ b/src/types/index.ts
+@@ -67,6 +67,8 @@
+ export interface InvoiceUpdateRaws {
+   discount?: string;
+   items?: LineRaws[];
++  /** بند ١٧: «مسدد الآن» في شاشة التعديل — نص الخانة كما كتبها المستخدم. */
++  paidAmount?: string;
+ }
+ 
+ /** نصوص مرتجع العميل. */
+--- a/src/store/AppContext.tsx
++++ b/src/store/AppContext.tsx
+@@ -1339,6 +1339,32 @@
+       return false;
+     }
+ 
++    // بند ١٧ (مقيس على القرص، ١٣ ديسمبر): فاتورة 1000 مدفوعة بالكامل، تعديل الإجمالي لـ1400 ⇒
++    // المدفوع فضل 1000 والدين طلع 400 **بصمت**: مافيش أي تنبيه، و`EditInvoice` مافيهاش خانة مدفوع.
++    // يعني «تصحيح غلطة في فاتورة نقدية» بيحوّل العميل لمدين بلا كلمة. الحاجز هنا في الستور (مش الزر)
++    // عشان أي مستدعي يعدّي عليه: الزيادة في الدين بتتقال بأرقامها، ولو الفرق بيتسدد في نفس الحفظ
++    // (raws.paidAmount) ما فيش سؤال — الحفظ بيقول اللي هو بيعمله.
++    const paidOnInvoiceBefore = (cur.collections || [])
++      .filter(c => c.invoiceId === id)
++      .reduce((sum, c) => sum + Number(c.amount || 0), 0);
++    const nextItemsTotal = Array.isArray(updates.items)
++      ? (updates.items as any[]).reduce((sum, it) => sum + Number(it && it.total || 0), 0)
++      : Number(oldInv.subtotal || 0);
++    const nextDiscountForDebt = updates.discount != null ? Number(updates.discount) : Number(oldInv.discount || 0);
++    const nextTotalForDebt = Math.max(0, roundMoney(nextItemsTotal - nextDiscountForDebt));
++    const debtIncrease = roundMoney((nextTotalForDebt - paidOnInvoiceBefore) - (Number(oldInv.total || 0) - paidOnInvoiceBefore));
++    const payingNowRead = readMoney(String((raws as any)?.paidAmount ?? '').trim() === '' ? 0 : (raws as any).paidAmount);
++    const payingNow = payingNowRead.ok ? Number(payingNowRead.value) : 0;
++    if (debtIncrease > 0.005 && !(payingNow > 0)) {
++      const debtConfirm = appConfirm(
++        `⚠️ الإجمالي بيتغيّر من ${formatCurrency(Number(oldInv.total || 0))} إلى ${formatCurrency(nextTotalForDebt)}\n\n`
++        + `المدفوع على الفاتورة: ${formatCurrency(paidOnInvoiceBefore)}\n`
++        + `دين العميل «${oldInv.customerName}» هيزيد ${formatCurrency(debtIncrease)} (يبقى ${formatCurrency(nextTotalForDebt - paidOnInvoiceBefore)}).\n\n`
++        + `لو العميل دفع الفرق، سجّله في خانة «مسدد الآن» قبل الحفظ.\nهل أنت متأكد؟`
++      );
++      if (!debtConfirm) return false;
++    }
++
+     // AG-P2-M71b: نقل فاتورة إلى عميل آخر ينقل معها التحصيل المرتبط بها — بسؤال يسمّي العميلين
+     // والمبلغ، وفي حفظ واحد يحمل الفاتورة والتحصيل وسطر التدقيق معاً. الرفض لا يحرّك شيئاً.
+     const customerChanged = !!(updates.customerId && updates.customerId !== oldInv.customerId);
+--- a/src/pages/EditInvoice.tsx
++++ b/src/pages/EditInvoice.tsx
+@@ -12,7 +12,7 @@
+ 
+ export default function EditInvoice() {
+   const { id } = useParams<{ id: string }>();
+-  const { data, updateInvoice } = useApp();
++  const { data, updateInvoice, addCollection } = useApp();
+   const navigate = useNavigate();
+   const invoice = data.invoices.find(i => i.id === id);
+ 
+@@ -29,6 +29,10 @@
+   const [discountRaw, setDiscountRaw] = useState<string | null>(null);
+   // نص سطور الفاتورة القائمة بالفهرس — بيتفضّى عند حذف سطر عشان ما يزحلقش لسطر تاني.
+   const [lineRaws, setLineRaws] = useState<Record<number, { quantity?: string; unitPrice?: string }>>({});
++  // بند ١٧: الفرق المدفوع مع التعديل. الفاتورة كانت بتتعدّل بلا أي طريق لتسجيل إن العميل دفع الفرق،
++  // ففاتورة نقدية مدفوعة بالكامل كانت بتتحول لدين بصمت (مقيس: 1000 مدفوعة ⇒ تعديل لـ1400 ⇒ دين 400).
++  const [paidNow, setPaidNow] = useState(0);
++  const [paidNowRaw, setPaidNowRaw] = useState<string | null>(null);
+ 
+   useEffect(() => {
+     if (invoice) {
+@@ -44,7 +48,8 @@
+ 
+   useUnsavedWork(Boolean(invoice && (customerId !== invoice.customerId || discount !== invoice.discount ||
+     notes !== invoice.notes || date !== invoice.date || JSON.stringify(items) !== JSON.stringify(invoice.items) ||
+-    productSearch || selectedProductId || qtyRaw != null || discountRaw != null || Object.keys(lineRaws).length)));
++    productSearch || selectedProductId || qtyRaw != null || discountRaw != null || paidNow > 0 ||
++    paidNowRaw != null || Object.keys(lineRaws).length)));
+   if (!invoice) {
+     return (
+       <div className="text-center py-20">
+@@ -57,6 +62,10 @@
+   const customer = data.customers.find(c => c.id === customerId);
+   const subtotal = items.reduce((s, i) => s + i.total, 0);
+   const total = Math.max(0, subtotal - discount);
++  const paidOnInvoice = (data.collections || [])
++    .filter(c => c.invoiceId === invoice.id)
++    .reduce((sum, c) => sum + Number(c.amount || 0), 0);
++  const remainingAfterSave = Math.max(0, total - paidOnInvoice - (paidNow > 0 ? paidNow : 0));
+ 
+   const getAvailableForProduct = (productId: string) => {
+     const product = data.products.find(p => p.id === productId);
+@@ -159,8 +168,25 @@
+       date
+     }, {
+       discount: discountRaw ?? undefined,
+-      items: items.map((_, i) => lineRaws[i] || {})
++      items: items.map((_, i) => lineRaws[i] || {}),
++      paidAmount: paidNowRaw ?? (paidNow > 0 ? String(paidNow) : undefined)
+     });
++      // التحصيل بيتسجّل بعد نجاح التعديل، وفي نفس العميل — سطر تحصيل مرتبط بالفاتورة زي فاتورة البيع.
++      if (ok && paidNow > 0) {
++        const collected = await addCollection({
++          customerId: invoice.customerId,
++          customerName: customer?.name || invoice.customerName,
++          amount: paidNow,
++          invoiceId: invoice.id,
++          date,
++          notes: `سداد مع تعديل الفاتورة ${invoice.number}`
++        });
++        if (!collected) {
++          appAlert('التعديل اتحفظ، لكن تسجيل المبلغ المسدد فشل — سجّله من شاشة التحصيل عشان دين العميل يبان صح.');
++          navigate('/invoices');
++          return;
++        }
++      }
+     } catch (e) {
+       appAlert(`تعذّر الحفظ: ${String((e as any)?.message || e)}` + '\nلم يُحفظ شيء.');
+     }
+@@ -275,14 +301,33 @@
+         )}
+ 
+         <div className="flex flex-wrap gap-4 items-center justify-between pt-4 border-t border-slate-100 dark:border-slate-700">
+-          <div className="flex items-center gap-2">
+-            <label className="text-sm">الخصم:</label>
+-            <NumberInput value={discount} min={0} onChange={setDiscount} onRawText={setDiscountRaw} fieldLabel="الخصم"
+-              className="w-28 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
++          <div className="flex flex-wrap items-center gap-4">
++            <div className="flex items-center gap-2">
++              <label className="text-sm">الخصم:</label>
++              <NumberInput value={discount} min={0} onChange={setDiscount} onRawText={setDiscountRaw} fieldLabel="الخصم"
++                className="w-28 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
++            </div>
++            <div className="flex items-center gap-2">
++              <label className="text-sm">مسدد الآن:</label>
++              <NumberInput value={paidNow} min={0} onChange={setPaidNow} onRawText={setPaidNowRaw} fieldLabel="مسدد الآن"
++                className="w-28 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
++              <span className="text-xs text-slate-500">بيتسجّل تحصيل على العميل مع الحفظ</span>
++            </div>
+           </div>
+           <div className="text-left space-y-1">
+             <div className="text-sm text-slate-500">المجموع: {formatCurrency(subtotal)}</div>
+             <div className="text-xl font-bold text-secondary">الصافي: {formatCurrency(total)}</div>
++            <div className="text-sm text-slate-600 dark:text-slate-300">
++              المدفوع على الفاتورة: {formatCurrency(paidOnInvoice)}
++              {invoice.total !== total && (
++                <span className="block text-xs font-bold text-amber-700 dark:text-amber-300">
++                  التعديل بيغيّر الإجمالي من {formatCurrency(invoice.total)} إلى {formatCurrency(total)}
++                </span>
++              )}
++              <span className={`block text-xs font-bold ${remainingAfterSave > 0 ? 'text-danger' : 'text-emerald-700 dark:text-emerald-300'}`}>
++                المتبقي على العميل بعد الحفظ: {formatCurrency(remainingAfterSave)}
++              </span>
++            </div>
+             {/* م6-أ: الرقم صح ومش مفهوم. التكلفة المحفوظة على السطر مش بتتغيّر بتعديل الكمية أو
+                 السعر، فالربح بيتحرك بفرق السعر — والسطر ده بيقول كده للموظف بدل ما يسأل كل مرة. */}
+             <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">

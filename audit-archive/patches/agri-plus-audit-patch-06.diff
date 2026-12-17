@@ -1,0 +1,37 @@
+--- a/src/lib/openingInventory.ts
++++ b/src/lib/openingInventory.ts
+@@ -752,12 +752,23 @@
+       if (adjValue.value != null && adjValue.value > 0) lastPositiveCost.set(item.productId, adjValue.value);
+     } else {
+       const decrease = Math.abs(item.deltaQuantity);
+-      nextLayers = consumeFifoLayers(
++      const consumed = consumeFifoLayers(
+         nextLayers,
+         item.productId,
+         decrease,
+         prod.purchasePrice || 0
+-      ).layers;
++      );
++      nextLayers = consumed.layers;
++      // تدقيق مستقل (١.٧.٣٤): تسوية النقص كانت بتتسجّل **بتكلفة صفر** في سجل التسوية
++      // (القراءة كانت لسطور الزيادة بس)، فمستند جرد بيقول إن اللي نقص مالوش قيمة. التقييم
++      // نفسه كان صح (الطبقات بتتستهلك بتكلفتها)، اللي كان غلط هو السجل اللي المحاسب بيقراه.
++      // دلوقتي التكلفة المقاسة من الطبقات اللي اتخصمت بتتكتب، والمجهولة تتحوّل وسم «غير معروفة».
++      if (consumed.costUnknown) {
++        (item as any).costUnknown = true;
++        item.unitCost = 0;
++      } else {
++        item.unitCost = roundRate(Number(consumed.averageCost) || 0);
++      }
+     }
+ 
+     const prefix = input.adjustmentType === 'extra_batch' ? 'دفعة افتتاحية إضافية' : 'تسوية فرق جرد';
+@@ -773,6 +784,8 @@
+         `${prefix}: ${input.reason}`,
+         // tip25 (بند D): الكمية المضافة تقول تكلفتها، أو تقول إنها غير معروفة — لا صفر ولا سكوت
+         item.deltaQuantity > 0 ? `التكلفة: ${(item as any).costUnknown === true ? 'غير معروفة' : item.unitCost}` : '',
++        // تدقيق مستقل: النقص يقوله بالتكلفة المسجّلة من الطبقات، أو يقول إنها غير معروفة
++        item.deltaQuantity < 0 ? `تكلفة النقص: ${(item as any).costUnknown === true ? 'غير معروفة' : item.unitCost}` : '',
+         item.batchNumber ? `تشغيلة: ${item.batchNumber}` : '',
+         item.notes || ''
+       ].filter(Boolean).join(' | ')

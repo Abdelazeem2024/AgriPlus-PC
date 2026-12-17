@@ -1,0 +1,91 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { generateKeyPairSync, sign } = require('node:crypto');
+const Module = require('node:module');
+const { EventEmitter } = require('node:events');
+const { DOMAIN, digestFile, installerUrl, validThrough, versionFloor } = require('../electron/updates/manifest.cjs');
+const original = Module._load;
+let transfers = 0;
+const { BaseUpdater } = require('electron-updater');
+let launched = 0, quits = 0, spawnError = false;
+const app = { getPath: () => work, getVersion: () => '1.7.35', isPackaged: true, quit: () => { quits++; } };
+Module._load = function(id, parent, main) {
+  if (id === './feed.cjs' && parent?.filename.endsWith('updater.cjs')) return { downloadInstaller: async (_p, target) => { transfers++; fs.writeFileSync(target, 'synthetic installer'); } };
+  if (id === 'electron') return { app, net: {}, autoUpdater: new EventEmitter() };
+  if (id === 'node:child_process' && parent?.filename.endsWith('updater.cjs')) return { spawn(p, args, opts) {
+    assert.ok(p.endsWith('powershell.exe'));
+    assert.ok(opts.env.AGRI_INSTALL_FILE.endsWith('actual-installer.exe'));
+    const script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
+    assert.match(script, /FileShare\]::Read/);
+    assert.ok(script.indexOf('ComputeHash') < script.indexOf('Process]::Start'));
+    assert.ok(script.indexOf('Process]::Start') < script.indexOf('$stream.Dispose'));
+    launched++;
+    const child = new EventEmitter(); child.unref = () => {}; child.kill = () => {};
+    process.nextTick(() => child.emit(spawnError ? 'error' : 'exit', spawnError ? new Error('fixture spawn error') : 0));
+    return child;
+  } };
+  return original.apply(this, arguments);
+};
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'agri-install-guard-'));
+(async () => {
+  try {
+    const { SignedNsisUpdater } = require('../electron/updates/updater.cjs');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const file = path.join(work, 'actual-installer.exe');
+    fs.writeFileSync(file, Buffer.from('synthetic installer'));
+    const issuedAt = new Date().toISOString();
+    const data = Buffer.from(JSON.stringify({ schema: 1, product: 'com.agriplus.app', platform: 'win32', arch: 'x64', channel: 'stable',
+      version: '1.7.36', sequence: versionFloor('1.7.36'), issuedAt, expiresAt: validThrough(issuedAt), tag: 'v1.7.36', url: installerUrl('v1.7.36'), ...digestFile(file) }));
+    const sig = sign(null, Buffer.concat([DOMAIN, data]), privateKey);
+    const good = Buffer.from(JSON.stringify({ payload: data.toString('base64url'), signature: sig.toString('base64url') }));
+    function newUpdater() {
+      const u = new SignedNsisUpdater(publicKey, '1.7.35');
+      u.verifiedPath = file;
+      u.offer = good;
+      return u;
+    }
+    const u = newUpdater();
+    assert.ok(u instanceof BaseUpdater);
+    assert.equal(u.autoInstallOnAppQuit, false);
+    assert.equal(u.autoDownload, false);
+    assert.equal(u.disableDifferentialDownload, true);
+    assert.equal(u.disableWebInstaller, true);
+    assert.equal((await u.getUpdateInfoAndProvider()).info.version, '1.7.36');
+    assert.equal((await u.getUpdateInfoAndProvider()).info.files[0].url, installerUrl('v1.7.36'));
+    u.quitAndInstall();
+    assert.equal(launched, 0, 'Direct library install bypass fails.');
+    fs.appendFileSync(file, '.');
+    u.quitAndInstallAuthorized();
+    assert.equal(launched, 0, 'File that changed after download does not launch.');
+    assert.equal(quits, 0);
+    fs.writeFileSync(file, Buffer.from('synthetic installer'));
+    u.offer = Buffer.from('{}');
+    u.quitAndInstallAuthorized();
+    assert.equal(launched, 0, 'A missing signature does not launch.');
+    assert.equal(quits, 0);
+    spawnError = true;
+    const failed = newUpdater(); failed.quitAndInstallAuthorized();
+    await new Promise(r => setImmediate(r));
+    assert.equal(launched, 1); assert.equal(quits, 0, 'Spawn failure does not quit the running app.');
+    spawnError = false;
+    newUpdater().quitAndInstallAuthorized();
+    await new Promise(r => setImmediate(r));
+    assert.equal(launched, 2); assert.equal(quits, 1);
+    const fresh = newUpdater();
+    fresh.checkForUpdates = async () => ({ isUpdateAvailable: true });
+    await fresh.downloadApproved(good);
+    assert.equal(transfers, 1);
+    const restarted = newUpdater();
+    restarted.checkForUpdates = fresh.checkForUpdates;
+    await restarted.downloadApproved(good);
+    assert.equal(transfers, 1, 'A verified cache survives restarting the updater without another transfer.');
+    assert.equal(restarted.installerPath, fresh.installerPath);
+    fs.appendFileSync(restarted.installerPath, '.');
+    await restarted.downloadApproved(good);
+    assert.equal(transfers, 2, 'A damaged cache is discarded, never offered.');
+    console.log('PASS: actual pinned NsisUpdater adapter, final digest gate and authorization gate; Windows process launch mocked.');
+  } finally { Module._load = original; fs.rmSync(work, { recursive: true, force: true }); }
+})().catch(e => { console.error(e); process.exitCode = 1; });

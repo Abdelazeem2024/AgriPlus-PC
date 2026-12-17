@@ -1,0 +1,144 @@
+# بناء نسخة الكمبيوتر (Windows) من GitHub — نفس اللي بيتبني على جهاز المطوّر.
+#
+# ١٢ ديسمبر (طلب المالك): «نسخة الكمبيوتر تتبني من GitHub زي الهاتف».
+# ١٣ ديسمبر (قرار القائد): بوابة الحراس مفصولة عن سلسلة البناء. الحراس بتشتغل كاملة على
+# `ubuntu-latest` (هي مكتوبة لينكس: chrome، /tmp، sh)، والبناء على `windows-latest` بيعتمد
+# عليها بـ`needs: gate` — المثبّت ما يتولدش لو البوابة حمرا. مفيش أي علم تخطّي ولا متغير
+# بيقفل الحراس: نفس المعنى، مش تخطّي.
+name: Build Windows (installer)
+
+# مفيش تريجر تاج: البناء من التشغيل اليدوي ده بس. `release.yml` اتشال (كان بيبني وينشر من غير
+# بوابة)، ومفيش نشر تلقائي — المثبّت بيتنزّل كـartifact من التشغيل.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # الحراس كاملة على نفس الكوميت. لو أحمر، الوظيفة التانية ما بتشتغلش أصلاً.
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      # حراس الباندل بتقيس `dist` مبني. على شيك أوت نضيف مفيش `dist`، فالبوابة تحمرّ قبل ما تقيس
+      # أي حاجة. الخطوة دي بتبني التطبيق (بلا حراس وبلا تغليف) عشان الحراس تلاقي باندل.
+      # أدوات الحراس على لينكس: xvfb للنافذة الحقيقية، poppler-utils لـpdftotext/pdfinfo/pdffonts
+      # (٥ و٤ و٣ مواضع في الحراس، وphase5-logo-on-real-pdf بيفشل لو pdftotext مش موجود).
+      - name: Install gate system tools (xvfb + poppler)
+        run: sudo apt-get update && sudo apt-get install -y xvfb poppler-utils
+
+      - name: Build app for bundle guards
+        run: npm run build:app
+        env:
+          AGRI_ANNOUNCE_URL: ${{ vars.AGRI_ANNOUNCE_URL }}
+          AGRI_ANNOUNCE_PUBKEY_HEX: ${{ vars.AGRI_ANNOUNCE_PUBKEY_HEX }}
+
+      - name: Guards gate (full)
+        run: npm run verify:guards
+
+      # بوابة الأمان بتفتح نافذة إلكترون حقيقية — مكانها هنا (ubuntu + xvfb)، مش على ويندوز.
+      - name: Electron security gate (real window)
+        run: xvfb-run -a npm run verify:security-gate
+
+  # البناء على ويندوز، بعد بوابة خضرا بس.
+  build:
+    needs: gate
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Inject separate public update key (variable only, never a secret/private key)
+        shell: pwsh
+        env:
+          AGRI_UPDATE_PUBKEY_HEX: ${{ vars.AGRI_UPDATE_PUBKEY_HEX }}
+          AGRI_REQUIRE_UPDATE_KEY: '1'
+        run: |
+          node scripts/inject-update-pubkey.cjs
+          node scripts/update-key-gate.cjs --require
+
+      # الاعتماديات بالإصدارات المقفولة. `npm ci` مش `npm install` — عشان اللي بيتبني هنا
+      # هو نفس اللي بيتبني على جهاز المطوّر، مش نسخة أحدث من مكتبة.
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      # better-sqlite3 موديول أصلي: لازم يُبنى **على ويندوز** لـABI بتاع Electron، مش يتنقل من لينكس.
+      - name: Rebuild native modules for Electron
+        run: npx electron-builder install-app-deps
+        env:
+          npm_config_runtime: electron
+          npm_config_target: 43.10.0
+
+      # سلسلة البناء بلا حراس (الحراس اتشغلت في وظيفة gate على نفس الكوميت).
+      - name: Build app (no guards)
+        run: npm run build:app
+        env:
+          AGRI_ANNOUNCE_URL: ${{ vars.AGRI_ANNOUNCE_URL }}
+          AGRI_ANNOUNCE_PUBKEY_HEX: ${{ vars.AGRI_ANNOUNCE_PUBKEY_HEX }}
+
+      # ربط المثبّت بالكوميت اللي عدّى البوابة: الختم اللي جوه البناء لازم يسمّي نفس الكوميت.
+      - name: Assert build commit matches the gated commit
+        run: node scripts/assert-build-commit.mjs --commit ${{ github.sha }}
+
+      - name: Package NSIS installer
+        run: npx electron-builder --win --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Measure Windows installer lock and fail-closed digest
+        shell: pwsh
+        run: powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/windows/test-update-lock.ps1 -Installer release/AgriPlus-Setup-x64.exe
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Copy-Item release/*.exe artifacts/ -ErrorAction SilentlyContinue
+          if (Test-Path release/win-unpacked) {
+            Compress-Archive -Path release/win-unpacked -DestinationPath artifacts/AgriPlus-win-unpacked.zip -Force
+          }
+          Get-ChildItem artifacts | Format-Table Name, Length
+
+      # بصمة المثبّت في ملخص التشغيل: الدليل اللي بيوصل للمالك فيه تحقق من البصمة.
+      - name: Print installer SHA-256
+        shell: pwsh
+        run: |
+          Get-ChildItem artifacts/*.exe | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "SHA256 $($_.Name) = $h ($($_.Length) bytes)" | Tee-Object -FilePath artifacts/SHA256SUMS.txt -Append
+            "### SHA-256: ``$($_.Name)`` = ``$h``" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }
+
+      - name: Upload installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4887f43607fa02 # v4.6.2
+        with:
+          name: AgriPlus-Windows-installer
+          path: artifacts/*.exe
+          if-no-files-found: error
+
+      - name: Upload unpacked build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4887f43607fa02 # v4.6.2
+        with:
+          name: AgriPlus-Windows-unpacked
+          path: artifacts/*.zip
+          if-no-files-found: warn

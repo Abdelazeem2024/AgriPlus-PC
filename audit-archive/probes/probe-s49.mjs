@@ -1,0 +1,31 @@
+process.env.AGRI_SRC = process.env.AGRI_SRC || new URL('.', import.meta.url).pathname;
+const { boot } = await import('./tests/helpers/repro/_harness.mjs');
+import path from 'node:path'; import fs from 'node:fs'; import esbuild from 'esbuild';
+const ROOT=path.resolve(path.dirname(new URL(import.meta.url).pathname));
+const b=boot(); const db=b.load('db.cjs'); db.initDatabase();
+const D12='2026-12-12', D13='2026-12-13';
+db.saveAllData({customers:[{id:'c1',name:'عميل',phone:'',address:'',region:'',notes:'',status:'active',openingBalance:0,createdAt:D12,updatedAt:D12}],representatives:[],products:[{id:'p1',name:'صنف',unit:'عبوة',purchasePrice:83,salePrice:300,minStock:0,currentStock:0,createdAt:D12,updatedAt:D12}],invoices:[],collections:[],returns:[],stockReceipts:[],inventoryLayers:[],representativeReturns:[],payments:[],stockMovements:[],openingInventoryDocs:[],openingInventoryAdjustments:[],settings:{name:'محل',phone:'',address:'',currency:'ج.م',profitPassword:''},license:{activated:false,type:'trial',machineId:'',state:'trial',canWrite:true},auditLogs:[],trialStart:D12});
+const { JSDOM } = await import('jsdom');
+const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'http://localhost/'});
+globalThis.window=dom.window;globalThis.document=dom.window.document;globalThis.HTMLElement=dom.window.HTMLElement;globalThis.Element=dom.window.Element;globalThis.Node=dom.window.Node;
+globalThis.requestAnimationFrame=(cb)=>setTimeout(()=>cb(Date.now()),0);globalThis.cancelAnimationFrame=(id)=>clearTimeout(id);globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+const store=new Map();globalThis.localStorage={getItem:(k)=>store.get(k)??null,setItem:(k,v)=>store.set(k,v),removeItem:(k)=>store.delete(k)};
+window.electronAPI={getMachineId:async()=>({success:true,machineId:'T'}),dbInitStatus:async()=>({ok:true}),dbLoad:async()=>({success:true,data:db.loadAllData()}),dbSave:async(p)=>db.saveAllData(p),licenseRead:async()=>({success:true,license:{activated:false,type:'trial',machineId:'',state:'trial',canWrite:true}}),dbNextInvoiceNumber:async()=>({success:true,number:'INV-'+Math.floor(Math.random()*1e9)}),showMessageSync:()=>{},showConfirmSync:()=>true};
+const out=path.join(ROOT,'node_modules','.tmp',`p49-${process.pid}.mjs`);fs.mkdirSync(path.dirname(out),{recursive:true});
+esbuild.buildSync({stdin:{contents:`export { AppProvider, useApp } from ${JSON.stringify(path.join(ROOT,'src/store/AppContext.tsx'))}; export { getInventoryValuationAsOf } from ${JSON.stringify(path.join(ROOT,'src/lib/accounting.ts'))};`,resolveDir:ROOT,loader:'tsx'},bundle:true,format:'esm',platform:'node',outfile:out,logLevel:'silent',jsx:'automatic',external:['react','react-dom','react-dom/client','react/jsx-runtime','lucide-react','react-router-dom'],loader:{'.ttf':'dataurl'}});
+const React=(await import('react')).default;const {createRoot}=await import('react-dom/client');const {act}=await import('react-dom/test-utils');
+const {AppProvider,useApp,getInventoryValuationAsOf}=await import(out);
+let api=null;function Probe(){api=useApp();return null;}
+const root=createRoot(document.createElement('div'));
+await act(async()=>{root.render(React.createElement(AppProvider,null,React.createElement(Probe)));});
+for(let i=0;i<200&&!api;i++) await new Promise(r=>setTimeout(r,25));
+const snap=(label)=>{const d=db.loadAllData();const ls=(d.inventoryLayers||[]);const shelf=Math.round(ls.reduce((s,l)=>s+Number(l.quantity||0)*Number(l.unitCost||0),0)*100)/100;const base={invoices:d.invoices||[],products:d.products||[],receipts:d.stockReceipts||[],openingDocs:[],returns:d.returns||[],repReturns:[]};const rebuilt=getInventoryValuationAsOf({...base,layers:ls,date:D13,boundary:'end'}).value;const oracle=getInventoryValuationAsOf({...base,layers:[],date:D13,boundary:'end'}).value;console.log(JSON.stringify({خطوة:label,الرف:shelf,'إعادة البناء':rebuilt,الأوراكل:oracle,الرصيد:(d.products||[])[0]?.currentStock,طبقات:ls.map(l=>`${l.quantity}×${l.unitCost}@${l.date}`)}));};
+const inv=async(qty,date)=>{const before=new Set((db.loadAllData().invoices||[]).map(i=>i.id));await act(async()=>{await api.addInvoice({customerId:'c1',customerName:'عميل',items:[{productId:'p1',productName:'صنف',quantity:qty,unitPrice:300,total:qty*300}],subtotal:qty*300,discount:0,total:qty*300,notes:'',date},0);});await new Promise(r=>setTimeout(r,350));return (db.loadAllData().invoices||[]).find(i=>!before.has(i.id));};
+const rec=async(qty,cost,date)=>{await act(async()=>{await api.addStockReceipt({representativeId:'',supplierCompany:'شركة',date,notes:'',items:[{productId:'p1',productName:'صنف',quantity:qty,unitCost:cost,total:qty*cost}],total:qty*cost});});await new Promise(r=>setTimeout(r,400));};
+// عجز ٣: بيع ٣ من صفر بتاريخ ١٢/١٢
+await inv(3, D13); snap('بيع ٣ من صفر ١٣/١٢');
+await rec(5, 83, D12); snap('استلام ٥×٨٣ ١٢/١٢ (تغطية)');
+await rec(2, 139, D13); snap('استلام ٢×١٣٩ ١٣/١٢');
+await inv(1, D13); snap('فاتورة ١ ١٣/١٢');
+await inv(4, D13); snap('فاتورة ٤ ١٣/١٢');
+process.exit(0);

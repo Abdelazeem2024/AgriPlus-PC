@@ -1,0 +1,6 @@
+{
+  "name": "Agri Plus",
+  "description": "Agri Plus - Professional Accounting for Agricultural Pesticide Stores",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

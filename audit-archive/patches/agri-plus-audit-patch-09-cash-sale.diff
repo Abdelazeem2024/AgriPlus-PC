@@ -1,0 +1,40 @@
+--- a/src/pages/NewInvoice.tsx
++++ b/src/pages/NewInvoice.tsx
+@@ -49,6 +49,8 @@
+   const currency = shopCurrency(data.settings);
+   const subtotal = items.reduce((s, i) => s + i.total, 0);
+   const total = Math.max(0, subtotal - discount);
++  // تدقيق مستقل (١.٧.٣٦): الباقي على العميل — رقم واحد مقروء بدل ما الموظف يحسبه في دماغه
++  const remaining = Math.max(0, Math.round((total - paidNow) * 100) / 100);
+ 
+   const pickCustomer = (id: string, name: string) => {
+     setCustomerId(id);
+@@ -186,7 +188,7 @@
+     }
+ 
+     if (items.length > 0 && paidNow <= 0) {
+-      if (!appConfirm('أنت لم تدخل مبلغاً مسدداً.\nهل تريد الاستمرار؟')) return;
++      if (!appConfirm(`أنت لم تدخل مبلغاً مسدداً.\n\nالفاتورة كلها هتتسجل **دين على العميل** بقيمة ${formatCurrency(total, currency)}.\nلو العميل دفع، اكتب المبلغ في خانة «المبلغ المسدد» أو اضغط «دفع الكل».\n\nتحب تكمل كفاتورة آجلة؟`)) return;
+     }
+ 
+     // حفظ بلا سكوت: لو الحارس رمى، المحل يشوف كلمة بدل ما يقعد يستنى حفظ ما حصلش
+@@ -328,6 +330,19 @@
+             <div className="text-sm text-slate-500">عدد الأصناف: {items.length}</div>
+             <div className="text-sm text-slate-500">المجموع: {formatCurrency(subtotal, currency)}</div>
+             <div className="text-xl font-bold text-secondary">الصافي: {formatCurrency(total, currency)}</div>
++            {/* تدقيق مستقل (١.٧.٣٦): المسدد والباقي كانوا مش ظاهرين — موظف بيسيب الخانة فاضية
++                والفاتورة بتتسجل دين كامل وهو فاكرها نقدي. السطرين دول يجعلوا الحالة مقروءة قبل الحفظ. */}
++            <div className="text-sm text-slate-600 dark:text-slate-300" data-invoice-paid-line="1">
++              المسدد: {formatCurrency(paidNow, currency)}
++            </div>
++            <div className={`text-sm font-bold ${remaining > 0.004 ? 'text-danger' : 'text-emerald-600'}`} data-invoice-remaining-line="1">
++              {remaining > 0.004 ? `الباقي (دين على العميل): ${formatCurrency(remaining, currency)}` : 'مدفوعة بالكامل'}
++            </div>
++            <button type="button" data-invoice-pay-full="1"
++              onClick={() => { setPaidNow(total); setPaidNowRaw(null); }}
++              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700">
++              دفع الكل ({formatCurrency(total, currency)})
++            </button>
+           </div>
+         </div>
+ 

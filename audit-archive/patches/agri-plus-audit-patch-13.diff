@@ -1,0 +1,14 @@
+--- a/src/store/AppContext.tsx
++++ b/src/store/AppContext.tsx
+@@ -1012,7 +1012,10 @@
+       // HW33: كل حقل اتغيّر بيسجّل قيمته القديمة والجديدة ({old,new}) — الاسم والمادة الفعالة
+       // والشركة وسعر الشراء وسعر البيع والحد الأدنى. قبل كده كان الاسم بس، فسعر الصنف مالوش تاريخ.
+       // تعديل بلا أي تغيير بيرجع للشكل القديم (اسم الصنف أو المعرّف) — مفيش سطر بيدّعي تغييراً.
+-      details: (nextProduct ? productAuditDetails('update', storedProduct, nextProduct) : '') || (updates.name || id)
++      // تعديل بلا تغيير: السطر لازم يقول اسم الصنف — كان بيرجع معرّفه الخام (UUID) في التقارير،
++      // والمالك بيقرا السطر ده وهو بيحقق في تغيير سعر، فـUUID مكان الاسم بيخليه يلف ويدور.
++      details: (nextProduct ? productAuditDetails('update', storedProduct, nextProduct) : '')
++        || (updates.name || (storedProduct && storedProduct.name) || id)
+     });
+     if (!res.ok) return false;
+     // نفس تحذير الصفر المسمّى على باب التعديل: الصفر المكتوب بيتحفظ، والكلمة بتظهر معاه.
