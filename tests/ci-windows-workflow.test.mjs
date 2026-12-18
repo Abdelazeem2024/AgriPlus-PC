@@ -169,5 +169,13 @@ assert.ok(idxTools >= 0, 'مفيش خطوة تنصيب poppler-utils في gate')
 assert.ok(idxTools < idxGuards, 'تنصيب poppler/xvfb لازم يكون قبل الحراس');
 assert.match(gateRunSteps[idxTools], /xvfb/, 'خطوة الأدوات مش بتنصّب xvfb');
 
-console.log('\nالنتيجة: نجح (18 فحص)');
+// ١٩) Python 3.11 قبل npm ci في build: gyp القديم بيستورد distutils المتشالة من 3.12
+const buildSteps = stepsOf(build);
+const idxPy = buildSteps.findIndex((s) => /actions\/setup-python@[0-9a-f]{40}/.test(String(s.uses || '')));
+assert.ok(idxPy >= 0, 'مفيش خطوة setup-python مثبّتة SHA كامل في build');
+assert.equal(String(buildSteps[idxPy].with?.['python-version']), '3.11', 'إصدار Python في build لازم يكون 3.11 (distutils)');
+const idxCi = buildSteps.findIndex((s) => /npm ci/.test(String(s.run || '')));
+assert.ok(idxCi >= 0 && idxPy < idxCi, 'setup-python لازم يكون قبل npm ci في build');
+
+console.log('\nالنتيجة: نجح (19 فحص)');
 process.exit(0);
