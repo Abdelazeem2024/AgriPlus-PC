@@ -283,6 +283,16 @@ function unknownMessage(reasons, integrity) {
   return msg;
 }
 
+/**
+ * A11 + سياسة المالك المعتمدة (١٨ ديسمبر): التصدير مفتوح دائماً — بيانات العميل مش مقفولة
+ * بانتهاء الترخيص. مصدر الحكم الواحد للحقل والرسائل والبوابة هو الدالة دي؛ قفل الاستخدام
+ * حكم تاني مستقل (`canWrite`). Excel/CSV/JSON/الأرشيف/PDF كلها على الحكم ده بلا استثناء.
+ */
+function canBackupExportFor(state) {
+  void state;
+  return true;
+}
+
 function shapeFor(state, graceDays, i) {
   switch (state) {
     case 'tampered':
@@ -290,7 +300,7 @@ function shapeFor(state, graceDays, i) {
         state,
         canRead: true,
         canWrite: false,
-        canBackupExport: true,
+        canBackupExport: canBackupExportFor(state),
         graceDaysLeft: null,
         transient: false,
         message: 'فشل فحص سلامة ملفات البرنامج' +
@@ -302,7 +312,7 @@ function shapeFor(state, graceDays, i) {
         state,
         canRead: true,
         canWrite: false,
-        canBackupExport: true,
+        canBackupExport: canBackupExportFor(state),
         graceDaysLeft: null,
         transient: false,
         message: 'انتهت صلاحية الترخيص. البرنامج يعمل للقراءة فقط، وبياناتك كاملة، والتصدير والنسخ الاحتياطي مسموحان. أدخل كود تجديد لاستعادة الكتابة.'
@@ -312,7 +322,7 @@ function shapeFor(state, graceDays, i) {
         state,
         canRead: true,
         canWrite: true,
-        canBackupExport: true,
+        canBackupExport: canBackupExportFor(state),
         graceDaysLeft: null,
         transient: false,
         message: 'تغيّرت بصمة الجهاز (ترقية أو استعادة على جهاز آخر). الكتابة مسموحة ' + graceDays + ' يوماً، والبيانات لا تُقفل أبداً. أدخل كود التفعيل لتثبيت الجهاز الجديد.'
@@ -322,7 +332,7 @@ function shapeFor(state, graceDays, i) {
         state,
         canRead: true,
         canWrite: true,
-        canBackupExport: true,
+        canBackupExport: canBackupExportFor(state),
         graceDaysLeft: null,
         transient: false,
         message: ''
@@ -332,7 +342,7 @@ function shapeFor(state, graceDays, i) {
         state: 'valid',
         canRead: true,
         canWrite: true,
-        canBackupExport: true,
+        canBackupExport: canBackupExportFor(state),
         graceDaysLeft: null,
         transient: false,
         message: 'الترخيص صالح'
@@ -347,7 +357,9 @@ function shapeFor(state, graceDays, i) {
  * حكم 13:20 رجّعه: 'full' دائم **بس لما كود الصف يتحقق لهذا الجهاز**؛ بلا كود متحقق يفضل `unknown`
  * زي أي صف مفعّل بلا دليل — فالاسم لوحده ما بيديش ترخيص.
  */
-const LEGACY_PERMANENT_TYPES = new Set(['full']);
+// A4: 'lifetime' القديم زي 'full' بالحرف — دائم بس لما كود الصف يتحقق لهذا الجهاز
+// (licenseEvidence هي البوابة)، والاسم لوحده ما بيديش ترخيص.
+const LEGACY_PERMANENT_TYPES = new Set(['full', 'lifetime']);
 function isLegacyPermanentType(type) {
   const t = typeof type === 'string' ? type.trim().toLowerCase() : '';
   return LEGACY_PERMANENT_TYPES.has(t);
@@ -424,7 +436,10 @@ function resolveValidationMachineId(providedFromRenderer, currentFromMain) {
  */
 function licenseValidateMessage(verified, state) {
   if (verified && verified.valid) return verified.message;
-  if (state.state === 'expired') return state.message;
+  // A5: الحالة هي حكم الصف المخزَّن، والرسالة هي سبب رفض المحاولة — كود غلط لمحل منتهي
+  // أو دافع ما يتبدّلش برسالة الحالة، وكود مستعمل منتهي بيقول سببه باسمه.
+  if (verified && (verified.reason === 'code_already_used' || verified.reason === 'code_other_device')) return verified.message;
+  if (state.state === 'expired' && verified && verified.reason === 'code_expired') return state.message;
   const integrityReason = Array.isArray(state.reasons) && state.reasons.some((r) => r === 'integrity_unreadable' || r === 'build_id_unreadable' || r === 'manifest_missing');
   if (state.state === 'unknown' && integrityReason) return state.message;
   return verified ? verified.message : state.message;
@@ -566,6 +581,16 @@ function licenseEvidence(storedLicense, verification, now, trialStart, opts) {
  * مدخلات آلة الحالة كاملة من دليل واحد — يستخدمها الإقلاع (حيث يُختم firstDifferedAt)،
  * وlicense-validate، ومسار القراءة في db.cjs. مكان واحد للختم، والثلاثة نفس الحساب (بند 17).
  */
+/** A7: أحدث lastSeenAt معروف من أي مصدر (صف القاعدة/السجل المشترك) — ما بينزلش أبداً. */
+function maxLastSeenAt(...values) {
+  let best = null;
+  for (const v of values) {
+    const t = toMs(v);
+    if (t != null && (best == null || t > best)) best = t;
+  }
+  return best == null ? null : new Date(best).toISOString();
+}
+
 function licenseStateInput(opts) {
   const o = opts || {};
   // M-41: الصف مربوط بالاسم الحالي وبصمة العتاد مطابقة ⇒ الكود القديم (اللي اتصدر للاسم القديم)
@@ -600,11 +625,11 @@ function licenseStateInput(opts) {
       expiry: evidence.expiry,
       record,
       legacyPaidMigrated,
-      clock: clockStatusFor(o.storedLicense && o.storedLicense.lastSeenAt, o.now),
+      clock: clockStatusFor(maxLastSeenAt(o.storedLicense && o.storedLicense.lastSeenAt, record.lastSeenAt, o.lastSeenAt), o.now),
       now: o.now
     },
     codeStatus: evidence.codeStatus
   };
 }
 
-module.exports = { setLicenseReadOnly, isLicenseReadOnlyForced, TRIAL_DAYS, trialExpiredAt, effectiveTrialStart, parseStoredTime, deviceNameChangeVerdict, clockStatusFor, CLOCK_ROLLBACK_MARGIN_MS, isPermanentType, isLegacyPermanentType, integrityStatusOf, integrityInput, codeStatusFrom, licenseEvidence, licenseStateInput, licenseValidateMessage, evaluateLicenseState, resolveValidationMachineId, fingerprintStatusFor, expiryStatusFrom, STATES, PRIORITY, GRACE_DAYS };
+module.exports = { canBackupExportFor, maxLastSeenAt, setLicenseReadOnly, isLicenseReadOnlyForced, TRIAL_DAYS, trialExpiredAt, effectiveTrialStart, parseStoredTime, deviceNameChangeVerdict, clockStatusFor, CLOCK_ROLLBACK_MARGIN_MS, isPermanentType, isLegacyPermanentType, integrityStatusOf, integrityInput, codeStatusFrom, licenseEvidence, licenseStateInput, licenseValidateMessage, evaluateLicenseState, resolveValidationMachineId, fingerprintStatusFor, expiryStatusFrom, STATES, PRIORITY, GRACE_DAYS };

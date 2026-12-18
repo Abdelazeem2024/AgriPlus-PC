@@ -32,13 +32,16 @@ const inv = (total) => ({
   subtotal: total, discount: 0, total, notes: '', date: '2026-12-01',
   createdAt: '2026-12-01T09:00:00.000Z', updatedAt: '2026-12-01T09:00:00.000Z'
 });
-const dataWith = (amounts) => ({
+const dataWith = (amounts, total) => ({
   settings: { name: 'محل', phone: '0100', address: 'القاهرة', logo: '' },
   customers: [{ id: 'c1', name: 'عميل', phone: '', openingBalance: 0 }],
+  // M10: الفاتورة نفسها في بيانات الحساب — بلا بيها الرصيد سالب بمقدار التحصيل
+  // كله وبيتسمّى رصيدًا دائنًا بحق، فالضابط كان بيقيس بيانات ناقصة.
+  invoices: [inv(total)], returns: [],
   collections: amounts.map((a, i) => ({ id: 'col' + i, customerId: 'c1', customerName: 'عميل', invoiceId: 'i1', amount: a, date: '2026-12-01', notes: '' }))
 });
 const textOf = async (amounts, total) => {
-  const d = dataWith(amounts);
+  const d = dataWith(amounts, total);
   const html = (await sheet.buildInvoiceSheetHtml(inv(total), d, { forPrint: false })).html || '';
   const notes = (sheet.buildInvoiceSheet(inv(total), d).options?.notes || []).join(' | ');
   return String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ') + ' ' + notes;

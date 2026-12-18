@@ -72,7 +72,7 @@ function formatDateTimeAr(iso?: string): string {
   });
 }
 
-export default function BackupRestoreSection() {
+export default function BackupRestoreSection({ exportOnly = false }: { exportOnly?: boolean } = {}) {
   const submitWrite = useWriteForm();
   const { darkMode, applyRestoredState, data } = useApp();
   const isElectron = typeof window !== 'undefined' && !!window.electronAPI?.backupExportArchive;
@@ -146,7 +146,10 @@ export default function BackupRestoreSection() {
 
   const uiPreferencesPayload = () => ({
     darkMode,
-    darkDefaultFlag: localStorage.getItem('agri-dark-default-v175') || '1'
+    darkDefaultFlag: localStorage.getItem('agri-dark-default-v175') || '1',
+    // D3: كود دعوة المكافآت مخزَّن في localStorage بس — من غيره النسخة الكاملة
+    // بتفقد كود المحل، والجهاز الجديد بيولّد كوداً تانياً وتضيع دعواته.
+    inviteCode: localStorage.getItem('agp_reward_invite_code_v2') || undefined
   });
 
   // ── التصدير الآمن (.agpbackup) ──
@@ -337,6 +340,18 @@ export default function BackupRestoreSection() {
       const restoredDark = typeof res.restoredUiPreferences?.darkMode === 'boolean'
         ? res.restoredUiPreferences.darkMode
         : undefined;
+      // D3: كود دعوة المكافآت وعلم الوضع الليلي الافتراضي يرجعان لمكانهما —
+      // كانا يُحملان في النسخة (أو لا يُحملان) ولا يُطبَّقان.
+      try {
+        const invite = res.restoredUiPreferences?.inviteCode;
+        if (typeof invite === 'string' && /^AGP-[A-Z0-9]{5}-[A-Z0-9]{5}$/.test(invite)) {
+          localStorage.setItem('agp_reward_invite_code_v2', invite);
+        }
+        const darkFlag = res.restoredUiPreferences?.darkDefaultFlag;
+        if (typeof darkFlag === 'string' && darkFlag) {
+          localStorage.setItem('agri-dark-default-v175', darkFlag);
+        }
+      } catch { /* التخزين المحلي غير متاح — الاستعادة نفسها نجحت */ }
       // قرار ١٤ ديسمبر: تواريخ النسخة المستوردة بتتفحص قبل ما تدخل الذاكرة — المستحيل ما يتخزنش،
       // والمستقبلي بتأكيد صريح، والقديم جدًا بتحذير. كل ده قبل الاستعادة مش بعدها.
       const dateReport = inspectRestoreDates(res.restoredData);
@@ -625,14 +640,14 @@ export default function BackupRestoreSection() {
               >
                 <FileArchive className="w-4 h-4" /> تصدير نسخة كاملة (.agpbackup)
               </button>
-              <button
+              {!exportOnly && (<button
                 type="button"
                 disabled={busy}
                 onClick={handlePickAndInspect}
                 className="flex items-center gap-2 bg-slate-800 text-white dark:bg-slate-700 dark:hover:bg-slate-600 px-4 py-2.5 rounded-xl text-sm font-medium hover:bg-slate-700 disabled:opacity-50"
               >
                 <Upload className="w-4 h-4" /> استعادة نسخة احتياطية (معاينة وفحص أولاً)
-              </button>
+              </button>)}
               <button
                 type="button"
                 disabled={busy}
@@ -652,17 +667,18 @@ export default function BackupRestoreSection() {
               >
                 <Download className="w-4 h-4" /> تصدير JSON
               </button>
+              {!exportOnly && (
               <label className="flex items-center gap-2 bg-slate-100 dark:bg-slate-700 px-4 py-2.5 rounded-xl text-sm cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-600">
                 <Upload className="w-4 h-4" /> استيراد JSON
                 <input type="file" accept=".json" onChange={handleWebImport} className="hidden" />
-              </label>
+              </label>)}
             </>
           )}
         </div>
       </div>
 
       {/* 2. النسخ الاحتياطي التلقائي المجدول */}
-      {isElectron && (
+      {isElectron && !exportOnly && (
         <div className="bg-surface rounded-2xl p-6 shadow-soft border border-slate-100 dark:border-slate-700 space-y-5">
           <div className="flex items-center justify-between flex-wrap gap-3">
             <h3 className="font-bold flex items-center gap-2 text-slate-900 dark:text-slate-100">

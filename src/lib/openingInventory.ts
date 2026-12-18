@@ -12,7 +12,7 @@ import type {
   StockMovement
 } from '../types';
 import { consumeFifoLayers, pushInventoryLayer } from './accounting';
-import { formatCurrency, generateId, normalizeArabic, todayLocalDate, roundMoney, roundRate4 } from './utils';
+import { formatCurrency, generateId, normalizeArabic, todayLocalDate, roundMoney, roundRate4, getCurrentShopCurrency } from './utils';
 import { readRate, rateProblemMessage } from './amounts';
 import { readOpeningLineCost, openingLineValue } from './lineCost';
 import { readImportDate } from './importDates';
@@ -1383,7 +1383,7 @@ export async function downloadOpeningTemplateXlsx(products: Product[] = [], hide
   const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'بضاعة أول المدة');
-  XLSX.writeFile(wb, 'نموذج-بضاعة-أول-المدة.xlsx');
+  XLSX.writeFile(wb, `نموذج-بضاعة-أول-المدة-${todayLocalDate()}.xlsx`);
 }
 
 export function downloadOpeningTemplateCsv(products: Product[] = [], hideFinancials = false): void {
@@ -1394,7 +1394,7 @@ export function downloadOpeningTemplateCsv(products: Product[] = [], hideFinanci
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'نموذج-بضاعة-أول-المدة.csv';
+  a.download = `نموذج-بضاعة-أول-المدة-${todayLocalDate()}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -1436,7 +1436,14 @@ export async function exportOpeningDocToExcel(
   ]);
 
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([headers, ...rows]), 'بضاعة أول المدة');
+  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+  // P13: خلايا الفلوس أرقام خام بتنسيق عملة المحل، مش نص.
+  const cur = getCurrentShopCurrency().replace(/"/g, '');
+  rows.forEach((r, ri) => [5, 6].forEach(ci => {
+    const addr = XLSX.utils.encode_cell({ r: ri + 1, c: ci });
+    if (ws[addr] && typeof r[ci] === 'number') ws[addr].z = `#,##0.00 "${cur}"`;
+  }));
+  XLSX.utils.book_append_sheet(wb, ws, 'بضاعة أول المدة');
 
   if (adjustments.length > 0) {
     const adjHeaders = ['التاريخ', 'نوع التسوية', 'السبب', 'القائم بالتعديل', 'الصنف', 'الرصيد السابق', 'التعديل', 'الرصيد الجديد', 'التكلفة'];
@@ -1459,7 +1466,7 @@ export async function exportOpeningDocToExcel(
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([adjHeaders, ...adjRows]), 'التسويات والدفعات الإضافية');
   }
 
-  XLSX.writeFile(wb, `opening-inventory-${doc.docNumber}.xlsx`);
+  XLSX.writeFile(wb, `بضاعة-أول-المدة-${doc.docNumber}-${todayLocalDate()}.xlsx`);
 }
 
 export function exportOpeningDocToCsv(doc: OpeningInventoryDocument, hideFinancials = false): void {
@@ -1494,7 +1501,7 @@ export function exportOpeningDocToCsv(doc: OpeningInventoryDocument, hideFinanci
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `opening-inventory-${doc.docNumber}.csv`;
+  a.download = `بضاعة-أول-المدة-${doc.docNumber}-${todayLocalDate()}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }

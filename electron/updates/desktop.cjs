@@ -1,5 +1,5 @@
 'use strict';
-const { app, ipcMain, net, powerMonitor, dialog, Notification } = require('electron');
+const { app, ipcMain, net, powerMonitor, Notification } = require('electron');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { randomUUID } = require('node:crypto');
@@ -44,18 +44,12 @@ function startDesktopUpdates(getWindow, safeToClose, trustedUpdateBoot, backupBe
     send: (state) => {
       send('agri-update:state', state);
       if (state && state.banner && state.phase === 'available' && Notification && Notification.isSupported()) {
-        try { new Notification({ title: 'تحديث Agri Plus', body: `الإصدار ${state.version} متاح` }).show(); } catch { /* إشعار */ }
+        try { new Notification({ title: 'Agri Plus', body: 'يوجد تحديث، هل تريد التحديث الآن؟' }).show(); } catch { /* إشعار */ }
       }
     }, online: () => net.isOnline(), prepareInstall,
-    confirmInstall: async (version) => {
-      const window = win();
-      if (!window) return false;
-      const result = await dialog.showMessageBox(window, { type: 'question', title: 'تحديث Agri Plus',
-        message: `تثبيت الإصدار ${version} وإعادة تشغيل البرنامج؟`,
-        detail: 'لو عندك فاتورة مش محفوظة، التثبيت هيتوقف من غير ما يقفلها.',
-        buttons: ['لاحقًا', 'موافق'], defaultId: 0, cancelId: 0, noLink: true });
-      return result.response === 1;
-    },
+    // «موافق» في الواجهة هي الموافقة الوحيدة: تنزيل وتثبيت مباشرة بلا حوار تاني.
+    // حماية الشغل غير المحفوظ في prepareInstall (flush + نسخة قبل التثبيت) زي ما هي.
+    confirmInstall: async () => true,
     makeUpdater: (key, version, retired) => new SignedNsisUpdater(key, version, retired) });
   const handlers = { state: 'snapshot', check: 'check', dismiss: 'dismiss', download: 'download', install: 'install', approve: 'approve' };
   for (const [channel, action] of Object.entries(handlers)) {

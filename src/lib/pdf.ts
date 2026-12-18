@@ -32,6 +32,12 @@ export interface PrintReportOptions {
   notes?: string[];
   /** أعمدة رقمية (يمين المحاذاة الرقمية تبقى كما هي، لكن تُستخدم لتمييز عمود الإجمالي بصرياً) */
   totalsRowIndex?: number; // إن أردت تمييز صف معيّن (مثل الإجمالي) بخط عريض وخلفية مختلفة
+  /** P1: سطر تعريف يكرر في thead كل صفحة (رقم فاتورة/عميل/تقرير+فترة). الافتراضي العنوان+العنوان الفرعي. */
+  identityLine?: string;
+  /** P2: أول صف إجماليات — الصفوف من هنا في tbody منفصل break-inside:avoid (مش tfoot اللي بيكرر كل صفحة). */
+  totalsStartIndex?: number;
+  /** عملة المحل لبطاقة الرصيد — الافتراضي عملة المحل الحالية من utils. */
+  currency?: string;
   /** بطاقة ملخص مديونية/رصيد مميزة تُعرض أسفل الجدول — لكشوف الحساب */
   /**
    * ١٧ ديسمبر (مراجعة بكسلات، ملاحظة المالك): ورقة الأصناف ٩ أعمدة على عرض A4 طولي بتقصّ
@@ -188,17 +194,30 @@ export async function buildReportHtml(opts: PrintReportOptions, includeAutoPrint
     : '';
 
   const thead = opts.headers.map(h => `<th>${escapeHtml(String(h))}</th>`).join('');
+  // P1: سطر التعريف داخل thead نفسه، فبيتكرر مع رأس الأعمدة في كل صفحة مطبوعة —
+  // صفحة تانية من كشف/فاتورة بلا رقم ولا عميل ورقة مجهولة.
+  const identity = String(opts.identityLine || [opts.title, subtitle].filter(Boolean).join(' — ')).trim();
+  const identityRow = identity
+    ? `<tr class="identity-row"><th colspan="${Math.max(1, opts.headers.length)}">${escapeHtml(identity)}</th></tr>`
+    : '';
+  const rowHtml = (r: (string | number)[], ri: number) => {
+    const isTotals = opts.totalsRowIndex != null && ri === opts.totalsRowIndex;
+    const cells = r.map(c => {
+      const val = c ?? '';
+      const numCls = isNumericCell(val) ? ' class="num"' : '';
+      return `<td${numCls}>${escapeHtml(String(val))}</td>`;
+    }).join('');
+    return `<tr${isTotals ? ' class="totals"' : ''}>${cells}</tr>`;
+  };
+  const totalsStart = opts.totalsStartIndex != null && opts.totalsStartIndex > 0 && opts.totalsStartIndex < opts.rows.length
+    ? opts.totalsStartIndex : null;
   const tbody = opts.rows.length
-    ? opts.rows.map((r, ri) => {
-        const isTotals = opts.totalsRowIndex != null && ri === opts.totalsRowIndex;
-        const cells = r.map(c => {
-          const val = c ?? '';
-          const numCls = isNumericCell(val) ? ' class="num"' : '';
-          return `<td${numCls}>${escapeHtml(String(val))}</td>`;
-        }).join('');
-        return `<tr${isTotals ? ' class="totals"' : ''}>${cells}</tr>`;
-      }).join('')
-    : `<tr><td colspan="${Math.max(1, opts.headers.length)}" class="empty">لا توجد بيانات لعرضها</td></tr>`;
+    ? (totalsStart == null
+        ? `<tbody>${opts.rows.map(rowHtml).join('')}</tbody>`
+        // P2: الإجماليات في tbody منفصل ممنوع ينقسم على صفحتين — مش tfoot (بيتكرر كل صفحة).
+        : `<tbody>${opts.rows.slice(0, totalsStart).map(rowHtml).join('')}</tbody>`
+          + `<tbody class="totals-body">${opts.rows.slice(totalsStart).map((r, i) => rowHtml(r, totalsStart + i)).join('')}</tbody>`)
+    : `<tbody><tr><td colspan="${Math.max(1, opts.headers.length)}" class="empty">لا توجد بيانات لعرضها</td></tr></tbody>`;
 
   const bs = opts.balanceSummary;
   const colgroupHtml = Array.isArray(opts.colWidths) && opts.colWidths.length === (opts.headers || []).length
@@ -210,30 +229,30 @@ export async function buildReportHtml(opts: PrintReportOptions, includeAutoPrint
       <div class="balance-grid">
         <div class="balance-item">
           <span class="balance-item-label">${escapeHtml(bs.debitLabel || 'إجمالي ما أخذ')}</span>
-          <span class="balance-item-value debit">${escapeHtml(formatMoney(bs.totalDebit))}</span>
+          <span class="balance-item-value debit">${escapeHtml(formatMoney(bs.totalDebit, opts.currency))}</span>
         </div>
         <div class="balance-item">
           <span class="balance-item-label">${escapeHtml(bs.creditLabel || 'إجمالي ما دفع')}</span>
-          <span class="balance-item-value credit">${escapeHtml(formatMoney(bs.totalCredit))}</span>
+          <span class="balance-item-value credit">${escapeHtml(formatMoney(bs.totalCredit, opts.currency))}</span>
         </div>
         ${bs.totalReturns ? `
         <div class="balance-item">
           <span class="balance-item-label">إجمالي المرتجعات</span>
-          <span class="balance-item-value returns">${escapeHtml(formatMoney(bs.totalReturns))}</span>
+          <span class="balance-item-value returns">${escapeHtml(formatMoney(bs.totalReturns, opts.currency))}</span>
         </div>` : ''}
         ${bs.totalRefunds ? `
         <div class="balance-item">
           <span class="balance-item-label">مسترد نقداً للعميل</span>
-          <span class="balance-item-value refund">${escapeHtml(formatMoney(bs.totalRefunds))}</span>
+          <span class="balance-item-value refund">${escapeHtml(formatMoney(bs.totalRefunds, opts.currency))}</span>
         </div>` : ''}
         ${bs.cashKept ? `
         <div class="balance-item">
           <span class="balance-item-label">كاش محتجز لم يُرَد (من مرتجع ملغي)</span>
-          <span class="balance-item-value">${escapeHtml(formatMoney(bs.cashKept))}</span>
+          <span class="balance-item-value">${escapeHtml(formatMoney(bs.cashKept, opts.currency))}</span>
         </div>` : ''}
         <div class="balance-item remaining">
           <span class="balance-item-label">${escapeHtml(bs.remainingLabel || 'المتبقي (الرصيد الحالي)')}</span>
-          <span class="balance-item-value">${escapeHtml(typeof bs.remaining === 'number' ? formatMoney(bs.remaining) : String(bs.remaining))}</span>
+          <span class="balance-item-value">${escapeHtml(typeof bs.remaining === 'number' ? formatMoney(bs.remaining, opts.currency) : String(bs.remaining))}</span>
         </div>
       </div>
       ${bs.scopeNote ? `<div class="balance-scope-note">${escapeHtml(bs.scopeNote)}</div>` : ''}
@@ -274,9 +293,11 @@ export async function buildReportHtml(opts: PrintReportOptions, includeAutoPrint
   /* علامة مائية خفيفة جداً باسم الشركة — محصورة داخل منطقة الجدول فقط
      حتى لا تتداخل مع رأس/تذييل الصفحة، ولمسة احترافية بدون التأثير على وضوح القراءة */
   .watermark {
-    position: absolute;
-    top: 130px;
-    bottom: 60px;
+    /* P3 (قرار مالك منفذ): fixed ممركزة — بتتكرر كاملة في وسط كل صفحة مطبوعة
+       بدل absolute على طول المستند اللي كانت بتتجزأ فوق الجدول. */
+    position: fixed;
+    top: 0;
+    bottom: 0;
     left: 0;
     right: 0;
     overflow: hidden;
@@ -365,6 +386,9 @@ export async function buildReportHtml(opts: PrintReportOptions, includeAutoPrint
   tbody td.num { font-variant-numeric: tabular-nums; }
   tbody tr:nth-child(even) { background: var(--zebra); }
   tbody tr:hover { background: #f0fdf4; }
+  thead tr.identity-row th { background: var(--brand-dark); font-size: 11.5px; padding: 6px 12px; white-space: normal; }
+  tbody.totals-body { break-inside: avoid; page-break-inside: avoid; }
+  .balance-card { break-inside: avoid; page-break-inside: avoid; }
   tbody tr.totals { background: #ecfdf5 !important; font-weight: 700; }
   tbody tr.totals td { border-top: 2px solid var(--brand); }
   td.empty { text-align: center; padding: 28px; color: var(--muted); }
@@ -462,8 +486,8 @@ export async function buildReportHtml(opts: PrintReportOptions, includeAutoPrint
 
 ${notesHtml}    <table>
       ${colgroupHtml}
-      <thead><tr>${thead}</tr></thead>
-      <tbody>${tbody}</tbody>
+      <thead>${identityRow}<tr>${thead}</tr></thead>
+      ${tbody}
     </table>
 
     ${balanceSummaryHtml}
@@ -570,6 +594,13 @@ export interface ExportPdfOptions {
   filename?: string;
   orientation?: 'portrait' | 'landscape';
   ltrColumns?: number[];
+  colWidths?: number[];
+  firstColumnEmphasis?: boolean;
+  identityLine?: string;
+  totalsStartIndex?: number;
+  totalsRowIndex?: number;
+  currency?: string;
+  notes?: string[];
 }
 
 /**
@@ -593,7 +624,14 @@ export async function exportPdf(opts: ExportPdfOptions) {
     headers: opts.head,
     rows: opts.body,
     landscape: opts.orientation === 'landscape',
-    footerNote: opts.filename || undefined
+    colWidths: opts.colWidths,
+    firstColumnEmphasis: opts.firstColumnEmphasis,
+    identityLine: opts.identityLine,
+    totalsStartIndex: opts.totalsStartIndex,
+    totalsRowIndex: opts.totalsRowIndex,
+    currency: opts.currency,
+    notes: opts.notes,
+    footerNote: undefined
   }, opts.filename);
 }
 
@@ -612,10 +650,18 @@ export interface ExportArabicTablePdfOptions {
   footerNote?: string;
   orientation?: 'portrait' | 'landscape';
   ltrColumns?: number[];
+  colWidths?: number[];
+  firstColumnEmphasis?: boolean;
+  identityLine?: string;
+  totalsStartIndex?: number;
+  totalsRowIndex?: number;
+  currency?: string;
 }
 
 export async function exportArabicTablePdf(opts: ExportArabicTablePdfOptions) {
-  await printRtlReport({
+  // P6: خيارات الأعمدة/الاتجاه كانت موجودة في المحرك ومش موصولة من هنا، والزر
+  // المكتوب PDF كان بيفتح حوار طباعة. دلوقتي ملف PDF فعلي بنفس الخيارات.
+  await exportReportPdf({
     title: opts.title,
     companyName: opts.companyName,
     companyPhone: opts.companyPhone,
@@ -625,8 +671,14 @@ export async function exportArabicTablePdf(opts: ExportArabicTablePdfOptions) {
     headers: opts.headers,
     rows: opts.rows,
     landscape: opts.orientation === 'landscape',
+    colWidths: opts.colWidths,
+    firstColumnEmphasis: opts.firstColumnEmphasis,
+    identityLine: opts.identityLine,
+    totalsStartIndex: opts.totalsStartIndex,
+    totalsRowIndex: opts.totalsRowIndex,
+    currency: opts.currency,
     notes: opts.notes,
     // اسم الملف اسم تنزيل، مش محتوى ورقة: ما بيتطبعش على أي مستند بيطلع من المسار ده.
     footerNote: opts.footerNote
-  });
+  }, opts.fileName);
 }

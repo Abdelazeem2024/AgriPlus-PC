@@ -155,7 +155,9 @@ export function classifyClause(rawClause: string, index: AIIndex, now: Date = ne
         };
       }
     }
-    if (/^(ازاي|كيف|طريقه|علمني)(?:\s|$)/.test(normalized) && !has('sales') && !has('profit') && !has('debt')) {
+    // P9: ازاي/كيف + فعل تشغيلي = مساعدة، حتى لو الكلام فيه مبيعات/ربح/دين.
+    const operationalVerb = /^(?:ازاي|كيف)\s+(?:اعمل|اضيف|اسجل|انشئ|احسب|اطبع|اصدر|اعدل|احذف|الغي|افتح|اغير|ابيع|اشتري|اخد|اعرض|اشوف|اراجع|اصحح)(?:\s|$)/.test(normalized);
+    if (operationalVerb || (/^(ازاي|كيف|طريقه|علمني)(?:\s|$)/.test(normalized) && !has('sales') && !has('profit') && !has('debt'))) {
       return {
         raw: rawClause,
         normalized,
@@ -221,7 +223,7 @@ export function classifyClause(rawClause: string, index: AIIndex, now: Date = ne
     add('product_profit', 22 + hit('profit'));
   }
   // «سعر سماد ب» كان بيرجع «رصيد الصنف» — رقم مخزون على سؤال سعر. النية دي بترد بسعر البيع/الشراء.
-  if (hasProductSignal && /(?:^|\s)(سعر|بكام|بكم|سعره|سعرها|تمن|ثمن)(?=\s|$)/.test(normalized) && !has('profit')) {
+  if (hasProductSignal && /(?:^|\s)(سعر|السعر|بكام|بكم|سعره|سعرها|تمن|ثمن|تمنه|ثمنه)(?=\s|$)/.test(normalized) && !has('profit')) {
     add('product_price', 21);
   }
   // «خصم سماد ب» كان بيرد بمبيعات الصنف — رقم صحيح على سؤال تاني.

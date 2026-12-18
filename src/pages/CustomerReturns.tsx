@@ -14,6 +14,7 @@ import { appAlert, appConfirm } from '../lib/dialogs';
 import { isCancelledReturn, cancellationLabel, liveReturns, visibleNotes, cancellationNotes, cashKeptMarker } from '../lib/returnCancel';
 import SearchSelect from '../components/SearchSelect';
 import NumberInput, { readFieldMoney, fieldTextHint } from '../components/NumberInput';
+import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
 
 /**
  * مرتجعات العملاء:
@@ -153,7 +154,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
       return;
     }
     if (qty <= 0 || unitPrice < 0) {
-      appAlert('أدخل كمية وسعراً صالحين');
+      appAlert(qty <= 0 ? quantityProblemMessage('الكمية', qty) : priceProblemMessage('السعر', unitPrice));
       return;
     }
     const existing = items.find(i => i.productId === product.id && i.unitPrice === unitPrice);
@@ -446,7 +447,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                     ما يحفظ، والنص بيقولها كتحذير مش كخيار محايد. */}
                 {!invoiceId && (
                   <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1" data-return-unlinked-warning="1">
-                    لو سبته فارغ: المرتجع هيتسجل بلا ربط بفاتورة، وتكلفته هتفضل غير معروفة — الأرباح هتقول «بنود تكلفتها غير معروفة» لحد ما تتسجّل.
+                    بلا فاتورة: التكلفة غير معروفة في الأرباح.
                   </p>
                 )}
               </div>
@@ -545,7 +546,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                 className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none"
               />
               <p className="text-[11px] text-slate-400 mt-1">
-                أدخل هذا المبلغ فقط إذا أعطيت العميل نقوداً فعلياً عند استلام المرتجع (مثلاً كان قد دفع جزءاً من ثمن البضاعة المرتجعة). سيُخصَم تلقائياً من إجمالي التحصيلات في كل التقارير ويظهر في كشف حسابه كمبلغ مسترد.
+                نقداً للعميل فقط.
               </p>
             </div>
 

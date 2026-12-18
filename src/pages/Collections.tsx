@@ -14,6 +14,7 @@ import { readMoney, sumAmounts, ambiguousMoneyMessage, unreadableMoneyMessage } 
 import { collectionOverpayGate } from '../lib/collectionGate';
 import { getCustomerBalance } from '../lib/accounting';
 import { readPaymentDate } from '../lib/paymentDate';
+import { amountProblemMessage } from '../lib/fieldTexts';
 
 export default function Collections() {
   const submitWrite = useWriteForm();
@@ -50,7 +51,7 @@ export default function Collections() {
       return;
     }
     if (!customer || amount <= 0) {
-      appAlert('اختر عميلاً وأدخل مبلغاً صحيحاً');
+      appAlert(!customer ? 'اختر عميلاً الأول' : amountProblemMessage('مبلغ التحصيل', amount));
       return;
     }
     // N2-03: التاريخ يُفحص قبل أي سؤال تأكيد — مستقبلي كان بيتسأل «هل تكمّل؟» وبعدين يترفض قاطعاً.

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { ArrowRight, FileText, Printer, FileDown } from 'lucide-react';
 import { useApp } from '../store/AppContext';
-import { formatCurrency, formatDate, formatPhone } from '../lib/utils';
+import { formatCurrency, formatDate, formatPhone, shopCurrency, todayLocalDate } from '../lib/utils';
 import { getStockReceiptValue, getStockReceiptValueBreakdown, getRepresentativeReturnValueBreakdown, statementDirectionLabel } from '../lib/accounting';
 import { printRtlReport, exportReportPdf } from '../lib/pdf';
 import { buildRepresentativeStatement } from '../lib/representativeStatement';
@@ -12,9 +12,9 @@ import { visibleNotes } from '../lib/returnCancel';
 
 /**
  * كشف حساب مندوب محاسبي كامل (صفحة مستقلة)
- * مدين على المندوب = قيمة البضاعة المستلمة (بسعر وقت الاستلام)
- * دائن للمندوب = المرتجعات + المدفوعات
- * الرصيد = المستلم − المرتجعات − المدفوعات
+ * مدين (مستحق للمندوب على المحل) = بضاعة أول المدة باسمه + البضاعة المستلمة
+ * دائن = المرتجعات + المدفوعات
+ * الرصيد = الافتتاحي + أول المدة + المستلم − المرتجعات − المدفوعات
  */
 export default function RepresentativeStatement() {
   const { id } = useParams<{ id: string }>();
@@ -25,8 +25,9 @@ export default function RepresentativeStatement() {
 
   const rep = data.representatives.find(r => r.id === id);
 
-  // AG-P2-03: بضاعة أول المدة المسجّلة باسم هذا المندوب — تُعرض في كشفه بسطرها الخاص، وحدها:
-  // البنود التي بلا مندوب (اسم «غير محدد») لا تُحمَّل على أحد، ولا تدخل رصيده ولا هذا السطر.
+  // AG-P2-03/M4: تفصيل بضاعة أول المدة باسم هذا المندوب — دَين على المحل له داخل رصيده
+  // وكشفه (سطر مدين في buildRepresentativeStatement)؛ التفصيل هنا للعرض فقط لا حساب ثانٍ.
+  // البنود التي بلا مندوب (اسم «غير محدد») لا تُحمَّل على أحد.
   const repOpeningLines = useMemo(() => {
     if (!rep) return [] as Array<{ id: string; productName: string; quantity: number; unitCost: number | null; docNumber: string; openingDate: string }>;
     const out: Array<{ id: string; productName: string; quantity: number; unitCost: number | null; docNumber: string; openingDate: string }> = [];
@@ -72,10 +73,10 @@ export default function RepresentativeStatement() {
       companyAddress: data.settings?.address,
       companyLogo: data.settings?.logo,
       subtitle: `المندوب: ${rep.name}${rep.phone ? ' — ' + formatPhone(rep.phone) : ''}`,
+      currency: shopCurrency(data.settings),
       headers: ['التاريخ', 'النوع', 'المرجع', 'مدين', 'دائن', 'الرصيد', 'ملاحظات'],
-      // PC-055 (قرار ١٤ ديسمبر): الورق كان بيطبع **سطور الفترة بس**، فبيسقط سطر «بضاعة أول المدة»
-      // وسطر الرصيد اللي قبل الفترة — والورق بيروح للمندوب ومستند بيتوقّع. الورق بقى يطابق
-      // الشاشة بالحرف: رصيد ما قبل الفترة أولاً، وبعده بنود أول المدة في عهدته.
+      // PC-055/M4: الورق يطابق الشاشة بالحرف: رصيد ما قبل الفترة أولاً، وسطر «بضاعة أول
+      // المدة» مدين داخل سطور الكشف نفسها (دَين على المحل) — لا سطر جانبي مكرر.
       rows: [
         ...(Number(statement.openingBalance) !== 0 ? [[
           '',
@@ -86,15 +87,6 @@ export default function RepresentativeStatement() {
           formatCurrency(Number(statement.openingBalance)),
           'رصيد افتتاحي محسوب من الحركة السابقة للفترة'
         ]] : []),
-        ...repOpeningLines.map(l => ([
-          formatDate(l.openingDate),
-          'بضاعة أول المدة',
-          l.docNumber || '',
-          l.unitCost == null ? 'غير معروف' : formatCurrency(l.quantity * l.unitCost),
-          '',
-          '',
-          `رصيد افتتاحي في عهدته — لا يُعاد احتسابه${l.unitCost == null ? ' · التكلفة غير معروفة' : ''}`
-        ])),
         ...statement.rows.map(r => [
           formatDate(r.date), r.type, r.ref,
           r.debit === null ? 'غير معروف' : (r.debit ? formatCurrency(r.debit) : ''),
@@ -118,7 +110,7 @@ export default function RepresentativeStatement() {
         // «المندوب هنا مش بيستلم بضاعه من المحل / المندوب هنا يقصد به مندوب الشركات التي اشتريت منها»)
         // ص1/دفعة المندوب: الرصيد المجهول ما يتطبعش كرقم جزئي — «غير معروف» بنفس نص الشاشة.
         remaining: statement.unknownRows > 0 ? statement.remainingText : Math.abs(statement.balance),
-        debitLabel: 'إجمالي بضاعة مستلمة',
+        debitLabel: 'إجمالي أول المدة + بضاعة مستلمة',
         creditLabel: 'إجمالي مرتجعات + مدفوعات',
         // tip31: نفس حكم الشاشة على الورق — الحكم اللي بيظهر على شاشة واحدة مش حكم.
         // ولما فيه مجهول، الخانة نفسها ما تقولش «الحالي»: الرقم للمعروف بس.
@@ -142,7 +134,7 @@ export default function RepresentativeStatement() {
   const handleExportPdf = async () => {
     const opts = buildReportOptions();
     if (!opts) return;
-    const res = await exportReportPdf(opts, `كشف-حساب-مندوب-${rep.name}.pdf`);
+    const res = await exportReportPdf(opts, `كشف-حساب-مندوب-${rep.name}-${todayLocalDate()}.pdf`);
     if (!res.success && !res.canceled) {
       appAlert('تعذّر تصدير الملف: ' + (res.message || 'خطأ غير معروف'));
     }
@@ -194,7 +186,7 @@ export default function RepresentativeStatement() {
         <>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700">
-              <p className="text-sm text-slate-500">بضاعة مستلمة (على المندوب)</p>
+              <p className="text-sm text-slate-500">بضاعة أول المدة + مستلمة (مستحق للمندوب)</p>
               <p className="text-xl font-bold text-orange-600 mt-1">{formatCurrency(statement.totalDebit)}</p>
               {statement.unknownRows > 0 && (
                 <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1 leading-relaxed" data-statement-unknown-receipts="1">
@@ -235,7 +227,7 @@ export default function RepresentativeStatement() {
           {repOpeningLines.length > 0 && (
             <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <h3 className="font-bold">بضاعة أول المدة في عهدته</h3>
+                <h3 className="font-bold">بضاعة أول المدة باسمه — دَين على المحل له</h3>
                 <p className="text-sm text-slate-600 dark:text-slate-300">
                   الإجمالي: <span className="font-bold">{repOpeningQty}</span> وحدة بقيمة <span className="font-bold">{repOpeningValue}</span>
                   {repOpeningUnknownLines > 0 && (
@@ -244,7 +236,7 @@ export default function RepresentativeStatement() {
                 </p>
               </div>
               <p className="text-xs text-slate-500">
-                مسجّلة في مستند {repOpeningLines[0].docNumber || '—'} بتاريخ {repOpeningLines[0].openingDate || '—'} — رصيد افتتاحي في عهدته، لا يُعاد احتسابه ولا يدخل حركة الفترة.
+                مسجّلة في مستند {repOpeningLines[0].docNumber || '—'} بتاريخ {repOpeningLines[0].openingDate || '—'} — داخلة في رصيده وكشفه، والمدفوعات والمرتجعات تنقصها.
               </p>
               <table className="w-full text-sm">
                 <thead className="bg-slate-50 dark:bg-slate-800">
@@ -331,7 +323,7 @@ export default function RepresentativeStatement() {
           </div>
 
           <p className="text-xs text-slate-400 text-center">
-            الرصيد = قيمة البضاعة المستلمة (وقت الاستلام) − المرتجعات − المدفوعات
+            الرصيد = الرصيد الافتتاحي + بضاعة أول المدة باسمه + البضاعة المستلمة − المرتجعات − المدفوعات
           </p>
         </>
       )}

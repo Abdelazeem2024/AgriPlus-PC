@@ -25,6 +25,7 @@ import {
   isLineCostUnknown
 } from '../accounting';
 import { totalExpenses } from '../expenses';
+import { countPhrase, type CountForms } from '../arabicCount';
 import { cashKeptOf } from '../returnCancel';
 import { PRODUCT_CATEGORIES, roundMoney } from '../utils';
 // AG-P2-N3: نفس القاعدة — لا نص في مسار حسابي.
@@ -105,12 +106,34 @@ const AR_MONEY_FMT = new Intl.NumberFormat('en-US', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2
 });
-const AR_INT_FMT = new Intl.NumberFormat('ar-EG', { maximumFractionDigits: 0 });
-const AR_QTY_FMT = new Intl.NumberFormat('ar-EG', { maximumFractionDigits: 2 });
+// P8: أرقام لاتينية موحدة في كل ردود المساعد — ar-EG كانت بتطلع ١٣ جنب 1,631.50.
+const AR_INT_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const AR_QTY_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 
 function money(n: number): string {
   return AR_MONEY_FMT.format(Number(n || 0));
 }
+
+// P10: صياغة العدد — صفر/مفرد/مثنى/جمع/11+، والصفة بتطابق العدد.
+const CNT = {
+  invoice: { zero: 'لا فواتير', one: 'فاتورة واحدة', two: 'فاتورتان', few: 'فواتير', many: 'فاتورة' },
+  invoiceGen: { zero: 'دون فواتير', one: 'فاتورة واحدة', two: 'فاتورتين', few: 'فواتير', many: 'فاتورة' },
+  ret: { zero: 'لا مرتجعات', one: 'مرتجع واحد', two: 'مرتجعان', few: 'مرتجعات', many: 'مرتجع' },
+  retGen: { zero: 'دون مرتجعات', one: 'مرتجع واحد', two: 'مرتجعين', few: 'مرتجعات', many: 'مرتجع' },
+  customer: { zero: 'لا عملاء', one: 'عميل واحد', two: 'عميلان', few: 'عملاء', many: 'عميلاً' },
+  customerGen: { zero: 'دون عملاء', one: 'عميل واحد', two: 'عميلين', few: 'عملاء', many: 'عميل' },
+  product: { zero: 'لا أصناف', one: 'صنف واحد', two: 'صنفان', few: 'أصناف', many: 'صنفاً' },
+  productGen: { zero: 'دون أصناف', one: 'صنف واحد', two: 'صنفين', few: 'أصناف', many: 'صنف' },
+  expense: { zero: 'لا مصروفات', one: 'مصروف واحد', two: 'مصروفان', few: 'مصروفات', many: 'مصروفاً' },
+  movement: { zero: 'لا حركات', one: 'حركة واحدة', two: 'حركتان', few: 'حركات', many: 'حركة' },
+  collection: { zero: 'لا تحصيلات', one: 'تحصيل واحد', two: 'تحصيلان', few: 'تحصيلات', many: 'تحصيل' },
+  rep: { zero: 'لا مندوبين', one: 'مندوب واحد', two: 'مندوبان', few: 'مندوبين', many: 'مندوباً' },
+  line: { zero: 'لا بنود', one: 'بند واحد', two: 'بندان', few: 'بنود', many: 'بند' },
+  doc: { zero: 'لا مستندات', one: 'مستند واحد', two: 'مستندان', few: 'مستندات', many: 'مستند' },
+  available: { zero: 'لا أصناف متاحة', one: 'صنف واحد متاح', two: 'صنفان متاحان', few: 'أصناف متاحة', many: 'صنفاً متاحاً' },
+  registered: { zero: 'لا أصناف مسجلة', one: 'صنف واحد مسجل', two: 'صنفان مسجلان', few: 'أصناف مسجلة', many: 'صنفاً مسجلاً' }
+} as const;
+const cnt = (n: number, forms: CountForms): string => countPhrase(n, forms);
 
 function qtyFmt(n: number): string {
   const num = Number(n || 0);
@@ -331,7 +354,7 @@ export function executeParsedClause(
             title: `عمولات المندوبين — ${periodLabel}`,
             periodLabel,
             summary: rows.length
-              ? `عمولات المندوبين المسجلة (${periodLabel}) ${money(total)} ${currency} في ${rows.length} مصروف.`
+              ? `عمولات المندوبين المسجلة (${periodLabel}) ${money(total)} ${currency} (${cnt(rows.length, CNT.expense)}).`
               : `مفيش عمولات مندوبين مسجلة (${periodLabel}) — بتتسجل من صفحة المصروفات بفئة «عمولة مندوب».`,
             table: byRep.size ? {
               headers: ['المندوب', 'العمولة'],
@@ -351,7 +374,7 @@ export function executeParsedClause(
             title: `المصروفات — ${periodLabel}`,
             periodLabel,
             summary: exp.count
-              ? `مصروفات (${periodLabel}) ${money(exp.total)} ${currency} في ${exp.count} مصروف، ومخصومة من صافي الربح.`
+              ? `مصروفات (${periodLabel}) ${money(exp.total)} ${currency} (${cnt(exp.count, CNT.expense)})، ومخصومة من صافي الربح.`
               : `مفيش مصروفات مسجلة (${periodLabel}).`,
             warning: exp.unreadable > 0 ? `${exp.unreadable} مبلغ مصروف غير مقروء مستبعد من الإجمالي.` : 'المصروفات المعروضة هي المسجلة في صفحة المصروفات فقط — أي مصروف مش مسجل مش داخل الرقم.',
             table: exp.byCategory.length ? {
@@ -394,11 +417,11 @@ export function executeParsedClause(
       const excludedReturns = summary.unknownCostReturns || 0;
       const damagedCount = summary.damagedDocumentCount || 0;
       const inheritedNotes: string[] = [];
-      if (excludedLines > 0) inheritedNotes.push(`${excludedLines} بند تكلفته غير معروفة`);
+      if (excludedLines > 0) inheritedNotes.push(`${cnt(excludedLines, CNT.line)} تكلفته غير معروفة`);
       if (excludedReturns > 0) inheritedNotes.push(`مرتجع بقيمة ${money(excludedReturns)} ${currency} مجهول التكلفة`);
       if (damagedCount > 0) {
         const numbers = (summary.damagedDocumentNumbers || []).filter(Boolean).slice(0, 5).join('، ');
-        inheritedNotes.push(`${damagedCount} مستند بنوده لا تُقرأ (${numbers || 'بلا رقم'}) تكلفته غير معروفة`);
+        inheritedNotes.push(`${cnt(damagedCount, CNT.doc)} بنوده لا تُقرأ (${numbers || 'بلا رقم'}) تكلفته غير معروفة`);
       }
 
       return {
@@ -407,7 +430,7 @@ export function executeParsedClause(
           intent,
           title: `صافي الربح — ${periodLabel}`,
           periodLabel,
-          summary: `صافي الربح المعروف بعد المصروفات (${periodLabel}) هو ${money(knownProfit)} ${currency} من ${invoices.length} فاتورة و${returns.length} مرتجع.`,
+          summary: `صافي الربح المعروف بعد المصروفات (${periodLabel}) هو ${money(knownProfit)} ${currency} من ${cnt(invoices.length, CNT.invoiceGen)} و${cnt(returns.length, CNT.retGen)}.`,
           calculationNote: `صافي الربح المعروف = المبيعات (${money(sales)}) - التكلفة (${money(cost)}) - المرتجعات (${money(returnsTotal)}) + تكلفة المرتجعات (${money(returnsCost)}) - المصروفات (${money(periodExp.total)})، بعد استبعاد البنود المجهولة.${exclNote ? ' ' + exclNote : ''}`,
           stats: [
             { label: 'صافي المبيعات', value: `${money(sales)} ${currency}` },
@@ -444,7 +467,7 @@ export function executeParsedClause(
           intent,
           title: `مقارنة الأرباح: ${pair.comparisonLabel}`,
           periodLabel: `${pair.current.label} مقابل ${pair.previous.label}`,
-          summary: `${trend} الأرباح المعروفة في ${pair.current.label} (${money(cur.knownNetProfit)} ${currency}) مقارنةً بـ ${pair.previous.label} (${money(prev.knownNetProfit)} ${currency}) بفارق ${money(Math.abs(diff))} ${currency} (${pctText}).` + ((cur.unknownCostLines || prev.unknownCostLines) ? ` مستبعد من الربح المعروف: ${(cur.unknownCostLines || 0) + (prev.unknownCostLines || 0)} بند تكلفته غير معروفة.` : ''),
+          summary: `${trend} الأرباح المعروفة في ${pair.current.label} (${money(cur.knownNetProfit)} ${currency}) مقارنةً بـ ${pair.previous.label} (${money(prev.knownNetProfit)} ${currency}) بفارق ${money(Math.abs(diff))} ${currency} (${pctText}).` + ((cur.unknownCostLines || prev.unknownCostLines) ? ` مستبعد من الربح المعروف: ${cnt((cur.unknownCostLines || 0) + (prev.unknownCostLines || 0), CNT.line)} تكلفته غير معروفة.` : ''),
           calculationNote: 'حُسبت كلا الفترتين بنفس معادلة getProfitSummary المعتمدة على تكلفة FIFO وقت البيع.',
           stats: [
             { label: pair.current.label, value: `${money(cur.knownNetProfit)} ${currency}`, tone: cur.knownNetProfit >= 0 ? 'good' : 'bad' },
@@ -489,13 +512,13 @@ export function executeParsedClause(
             intent,
             title: `أرباح العميل — ${cust.name}`,
             periodLabel,
-            summary: `صافي الربح المعروف من العميل ${cust.name} (${periodLabel}) هو ${money(sum.knownNetProfit)} ${currency} عبر ${invs.length} فاتورة.` + ((sum.unknownCostLines || sum.damagedDocumentCount) ? ` مستبعد: ${sum.unknownCostLines || 0} بند تكلفته غير معروفة${sum.damagedDocumentCount ? ` و${sum.damagedDocumentCount} مستند بنوده لا تُقرأ` : ''}.` : ''),
+            summary: `الربح المعروف قبل مصروفات المحل من العميل ${cust.name} (${periodLabel}) هو ${money(sum.knownNetProfit)} ${currency} عبر ${cnt(invs.length, CNT.invoiceGen)}.` + ((sum.unknownCostLines || sum.damagedDocumentCount) ? ` مستبعد: ${cnt(sum.unknownCostLines || 0, CNT.line)} تكلفته غير معروفة${sum.damagedDocumentCount ? ` و${cnt(sum.damagedDocumentCount, CNT.doc)} بنوده لا تُقرأ` : ''}.` : ''),
             calculationNote: 'معادلة: المبيعات - التكلفة - المرتجعات + تكلفة المرتجعات.',
             stats: [
               { label: 'المبيعات', value: `${money(sum.sales)} ${currency}` },
               { label: 'التكلفة', value: `${money(sum.cost)} ${currency}` },
               { label: 'المرتجعات', value: `${money(sum.returnsTotal)} ${currency}` },
-              { label: 'صافي الربح المعروف', value: `${money(sum.knownNetProfit)} ${currency}`, tone: sum.knownNetProfit >= 0 ? 'good' : 'bad' }
+              { label: 'الربح المعروف قبل مصروفات المحل', value: `${money(sum.knownNetProfit)} ${currency}`, tone: sum.knownNetProfit >= 0 ? 'good' : 'bad' }
             ],
             actionLinks: [
               { label: 'كشف حساب العميل', to: `/customers/${cust.id}/statement` },
@@ -548,14 +571,14 @@ export function executeParsedClause(
           title: `الأرباح حسب العميل — ${periodLabel}`,
           periodLabel,
           summary: rows.length > 0
-            ? `أعلى عميل ربحية هو ${rows[0].name} بصافي ربح معروف ${money(rows[0].netProfit)} ${currency}.`
+            ? `أعلى عميل ربحية هو ${rows[0].name} بربح معروف قبل مصروفات المحل ${money(rows[0].netProfit)} ${currency}.`
               + (rows.some(r => r.excluded > 0)
-                ? ` بعض العملاء لهم بنود مستبعدة من الربح المعروف (${rows.filter(r => r.excluded > 0).length} عميل).`
+                ? ` بعض العملاء لهم بنود مستبعدة من الربح المعروف (${cnt(rows.filter(r => r.excluded > 0).length, CNT.customerGen)}).`
                 : '')
             : 'لا توجد فواتير في هذه الفترة لحساب ربحية العملاء.',
           table: rows.length > 0
             ? {
-                headers: ['العميل', 'المبيعات', 'التكلفة', 'المرتجعات', 'صافي الربح المعروف'],
+                headers: ['العميل', 'المبيعات', 'التكلفة', 'المرتجعات', 'الربح المعروف قبل مصروفات المحل'],
                 rows: rows.map(r => [r.name, money(r.sales), money(r.cost), money(r.returns), money(r.netProfit)])
               }
             : undefined,
@@ -635,15 +658,15 @@ export function executeParsedClause(
           title: `الأصناف الأعلى ربحية — ${periodLabel}`,
           periodLabel,
           summary: list.length
-            ? `أعلى صنف ربحاً هو ${list[0].name} بصافي ربح معروف ${money(list[0].profit)} ${currency} من بيع ${qtyFmt(list[0].qty)} وحدة.`
+            ? `أعلى صنف ربحاً هو ${list[0].name} بربح معروف قبل مصروفات المحل ${money(list[0].profit)} ${currency} من بيع ${qtyFmt(list[0].qty)} وحدة.`
               + (unknownProducts.length
-                ? ` مستبعد من الربح المعروف: ${unknownUnits} وحدة في ${unknownProducts.length} صنف تكلفتها وقت البيع غير معروفة (${unknownProducts.slice(0, 5).map(s => s.name).join('، ')}).`
+                ? ` مستبعد من الربح المعروف: ${unknownUnits} وحدة في ${cnt(unknownProducts.length, CNT.productGen)} تكلفتها وقت البيع غير معروفة (${unknownProducts.slice(0, 5).map(s => s.name).join('، ')}).`
                 : '')
             : 'لا توجد مبيعات كافية في هذه الفترة.',
-          calculationNote: 'صافي ربح الصنف = صافي مبيعاته (بعد خصم المرتجعات ونسبة خصم الفاتورة) - تكلفته الفعلية وقت البيع (costAtSale). سطر بلا تكلفة وقت البيع خارج الربح المعروف، ولا يُقدَّر بسعر شراء اليوم.',
+          calculationNote: 'ربح الصنف قبل مصروفات المحل = صافي مبيعاته (بعد خصم المرتجعات ونسبة خصم الفاتورة) - تكلفته الفعلية وقت البيع (costAtSale). سطر بلا تكلفة وقت البيع خارج الربح المعروف، ولا يُقدَّر بسعر شراء اليوم.',
           table: list.length
             ? {
-                headers: ['الصنف', 'صافي الكمية', 'المبيعات', 'التكلفة', 'صافي الربح'],
+                headers: ['الصنف', 'صافي الكمية', 'المبيعات', 'التكلفة', 'الربح قبل مصروفات المحل'],
                 rows: list.map(r => [r.name, qtyFmt(r.qty), money(r.revenue), money(r.cost), money(r.profit)])
               }
             : undefined,
@@ -781,7 +804,7 @@ export function executeParsedClause(
           intent,
           title: `تعاملات العميل — ${cust.name}`,
           periodLabel,
-          summary: `يوجد ${txs.length} حركة (${invs.length} فاتورة، ${cols.length} تحصيل، ${rets.length} مرتجع) للعميل ${cust.name}. الرصيد الحالي الكلي: ${money(balance)} ${currency}.`,
+          summary: `يوجد ${cnt(txs.length, CNT.movement)} (${cnt(invs.length, CNT.invoiceGen)}، ${cnt(cols.length, CNT.collection)}، ${cnt(rets.length, CNT.retGen)}) للعميل ${cust.name}. الرصيد الحالي الكلي: ${money(balance)} ${currency}.`,
           stats: [
             { label: 'فواتير الفترة', value: `${money(sumAmounts(invs, (i: any) => i.total))} ${currency}` },
             { label: 'تحصيلات الفترة', value: `${money(sumAmounts(cols, (c: any) => c.amount))} ${currency}`, tone: 'good' },
@@ -920,7 +943,7 @@ export function executeParsedClause(
       // قاعدة ١٤:٣٢: عميل رصيده غير مقروء ما يتشالش من العدّ والإجمالي في السكوت — يتسمّى.
       const unreadableBalances = withBalance.filter(r => r.unreadable || isUnreadableAmount(r.balance));
       const unreadableNote = unreadableBalances.length
-        ? `ملحوظة: ${unreadableBalances.length} عميل رصيده غير مقروء (${unreadableBalances.slice(0, 5).map(r => r.name).join(' · ')}${unreadableBalances.length > 5 ? ' وغيرهم' : ''}) — مش داخلين في العدّ ولا في الإجمالي.`
+        ? `ملحوظة: ${cnt(unreadableBalances.length, CNT.customerGen)} رصيده غير مقروء (${unreadableBalances.slice(0, 5).map(r => r.name).join(' · ')}${unreadableBalances.length > 5 ? ' وغيرهم' : ''}) — مش داخلين في العدّ ولا في الإجمالي.`
         : '';
       const rows = withBalance
         .filter(r => !r.unreadable && !isUnreadableAmount(r.balance) && r.balance > 0 && matchesThreshold(r.balance, thresh))
@@ -949,7 +972,7 @@ export function executeParsedClause(
           intent,
           title: `العملاء المديونون${filterNote}`,
           periodLabel: 'الرصيد التراكمي حتى الآن',
-          summary: `يوجد ${rows.length} عميلاً عليهم مديونية${filterNote} بإجمالي ${money(totalDebt)} ${currency}. أكبر مديونية على ${rows[0].name} (${money(rows[0].balance)} ${currency}).` + (unreadableNote ? ' ' + unreadableNote : ''),
+          summary: `يوجد ${cnt(rows.length, { zero: 'لا عملاء عليهم مديونية', one: 'عميل واحد عليه مديونية', two: 'عميلان عليهما مديونية', few: 'عملاء عليهم مديونية', many: 'عميلاً عليهم مديونية' })}${filterNote} بإجمالي ${money(totalDebt)} ${currency}. أكبر مديونية على ${rows[0].name} (${money(rows[0].balance)} ${currency}).` + (unreadableNote ? ' ' + unreadableNote : ''),
           warning: unreadableNote || undefined,
           calculationNote: exclNote,
           stats: [
@@ -994,7 +1017,7 @@ export function executeParsedClause(
           title: 'العملاء الأكثر تأخراً عن السداد',
           periodLabel: `حتى تاريخ ${today}`,
           summary: rows.length
-            ? `يوجد ${rows.length} عميلاً لديهم مديونية مفتوحة، مرتبين حسب أقدم تاريخ آخر تحصيل/فاتورة.`
+            ? `يوجد ${cnt(rows.length, { zero: 'لا عملاء لديهم مديونية مفتوحة', one: 'عميل واحد لديه مديونية مفتوحة', two: 'عميلان لديهما مديونية مفتوحة', few: 'عملاء لديهم مديونية مفتوحة', many: 'عميلاً لديهم مديونية مفتوحة' })}، مرتبين حسب أقدم تاريخ آخر تحصيل/فاتورة.`
             : 'لا توجد مديونيات مفتوحة حالياً.',
           warning: 'لا يوجد حقل تاريخ استحقاق (Due Date) في البرنامج؛ تم الترتيب بناءً على المدة منذ آخر تحصيل مسجل أو آخر فاتورة.',
           table: rows.length
@@ -1033,11 +1056,11 @@ export function executeParsedClause(
           title: `أكثر العملاء شراءً — ${periodLabel}`,
           periodLabel,
           summary: rows.length
-            ? `أكثر عميل شراءً هو ${rows[0].name} بإجمالي ${money(rows[0].total)} ${currency} (${rows[0].count} فاتورة).`
+            ? `أكثر عميل شراءً هو ${rows[0].name} بإجمالي ${money(rows[0].total)} ${currency} (${cnt(rows[0].count, CNT.invoiceGen)}).`
             : 'لا توجد فواتير في هذه الفترة.',
           calculationNote: [
             entities.negatedDiscount === 'before_discount' ? 'القيم محسوبة قبل الخصم.' : '',
-            unreadableInvoices > 0 ? `${unreadableInvoices} فاتورة مبلغها غير مقروء — مستبعدة من الإجمالي ومسمّاة، ومش محسوبة صفراً.` : ''
+            unreadableInvoices > 0 ? `${cnt(unreadableInvoices, CNT.invoiceGen)} مبلغها غير مقروء — مستبعدة من الإجمالي ومسمّاة، ومش محسوبة صفراً.` : ''
           ].filter(Boolean).join(' ') || undefined,
           table: rows.length
             ? {
@@ -1088,7 +1111,7 @@ export function executeParsedClause(
             intent,
             title: `ملخص مبيعات (${catLabel}) — ${periodLabel}`,
             periodLabel,
-            summary: `إجمالي مبيعات "${catLabel}" (${periodLabel}) هو ${money(primary)} ${currency} ضمن ${matchedInvs.length} فاتورة.`,
+            summary: `إجمالي مبيعات "${catLabel}" (${periodLabel}) هو ${money(primary)} ${currency} ضمن ${cnt(matchedInvs.length, CNT.invoiceGen)}.`,
             calculationNote: `تم حصر بنود فئة ${catLabel} مع توزيع نسبة خصم الفواتير على البنود.${exclNote ? ' ' + exclNote : ''}`,
             stats: [
               { label: 'عدد الفواتير', value: String(matchedInvs.length) },
@@ -1114,7 +1137,7 @@ export function executeParsedClause(
       );
       invoices = invoices.filter(i => !unreadableInvoices.includes(i));
       const unreadableNote = unreadableInvoices.length
-        ? `ملحوظة: ${unreadableInvoices.length} فاتورة قيمتها غير مقروءة (${unreadableInvoices.slice(0, 5).map(i => i.number).join(' · ')}${unreadableInvoices.length > 5 ? ' وغيرها' : ''}) — مش داخلة في الإجمالي.`
+        ? `ملحوظة: ${cnt(unreadableInvoices.length, CNT.invoiceGen)} قيمتها غير مقروءة (${unreadableInvoices.slice(0, 5).map(i => i.number).join(' · ')}${unreadableInvoices.length > 5 ? ' وغيرها' : ''}) — مش داخلة في الإجمالي.`
         : '';
 
       if (thresh) {
@@ -1135,8 +1158,8 @@ export function executeParsedClause(
           title: `ملخص المبيعات${threshNote} — ${periodLabel}`,
           periodLabel,
           summary: (beforeDiscount
-            ? `إجمالي المبيعات قبل الخصم${threshNote} (${periodLabel}) هو ${money(subtotalSum)} ${currency} من ${invoices.length} فاتورة (الخصومات ${money(discountSum)} والصافي ${money(netTotal)}).`
-            : `إجمالي المبيعات${threshNote} (${periodLabel}) هو ${money(netTotal)} ${currency} من ${invoices.length} فاتورة.`
+            ? `إجمالي المبيعات قبل الخصم${threshNote} (${periodLabel}) هو ${money(subtotalSum)} ${currency} من ${cnt(invoices.length, CNT.invoiceGen)} (الخصومات ${money(discountSum)} والصافي ${money(netTotal)}).`
+            : `إجمالي المبيعات${threshNote} (${periodLabel}) هو ${money(netTotal)} ${currency} من ${cnt(invoices.length, CNT.invoiceGen)}.`
           ) + (unreadableNote ? ' ' + unreadableNote : ''),
           warning: unreadableNote || undefined,
           calculationNote: exclNote,
@@ -1218,7 +1241,7 @@ export function executeParsedClause(
           intent,
           title: 'أعلى شهور المبيعات تحقيقاً',
           periodLabel,
-          summary: `أعلى شهر في المبيعات هو ${list[0].month} بإجمالي ${money(list[0].total)} ${currency} (${list[0].count} فاتورة).`,
+          summary: `أعلى شهر في المبيعات هو ${list[0].month} بإجمالي ${money(list[0].total)} ${currency} (${cnt(list[0].count, CNT.invoiceGen)}).`,
           table: {
             headers: ['الشهر', 'عدد الفواتير', 'إجمالي المبيعات'],
             rows: list.slice(0, 12).map(r => [r.month, r.count, money(r.total)])
@@ -1395,8 +1418,8 @@ export function executeParsedClause(
           intent,
           title: `خصم الصنف — ${productDisplayName(prodD)}`,
           periodLabel,
-          summary: `نصيب ${prodD.name} من خصومات الفواتير في ${periodLabel}: ${money(shareR)} ${currency} في ${docs} فاتورة. (الخصم بيتسجل على الفاتورة كلها، والنصيب محسوب بنسبة سطر الصنف.)`
-            + (unreadableDocs > 0 ? ` و${unreadableDocs} فاتورة خصمها غير مقروء خارج الحساب.` : ''),
+          summary: `نصيب ${prodD.name} من خصومات الفواتير في ${periodLabel}: ${money(shareR)} ${currency} في ${cnt(docs, CNT.invoiceGen)}. (الخصم بيتسجل على الفاتورة كلها، والنصيب محسوب بنسبة سطر الصنف.)`
+            + (unreadableDocs > 0 ? ` و${cnt(unreadableDocs, CNT.invoiceGen)} خصمها غير مقروء خارج الحساب.` : ''),
           stats: [
             { label: 'نصيب الصنف من الخصومات', value: `${money(shareR)} ${currency}` },
             { label: 'عدد الفواتير', value: String(docs) },
@@ -1525,7 +1548,7 @@ export function executeParsedClause(
           summary:
             returnedQty > 0
               ? `صافي المبيعات من ${prod.name} (${periodLabel}): ${qtyFmt(netQty)} ${prod.unit || 'وحدة'} بقيمة ${money(netRev)} ${currency} (بعد خصم مرتجعات ${qtyFmt(returnedQty)} ${prod.unit || 'وحدة'}).`
-              : `تم بيع ${qtyFmt(netQty)} ${prod.unit || 'وحدة'} من ${prod.name} (${periodLabel}) بقيمة صافية ${money(netRev)} ${currency} في ${invCount} فاتورة. الرصيد المتاح حالياً: ${qtyFmt(prod.currentStock)}.`,
+              : `تم بيع ${qtyFmt(netQty)} ${prod.unit || 'وحدة'} من ${prod.name} (${periodLabel}) بقيمة صافية ${money(netRev)} ${currency} في ${cnt(invCount, CNT.invoiceGen)}. الرصيد المتاح حالياً: ${qtyFmt(prod.currentStock)}.`,
           stats: [
             { label: 'صافي الكمية المباعة', value: `${qtyFmt(netQty)} ${prod.unit || 'وحدة'}`, tone: 'good' },
             { label: 'صافي المبيعات', value: `${money(netRev)} ${currency}`, tone: 'good' },
@@ -1574,7 +1597,7 @@ export function executeParsedClause(
             periodLabel,
             summary:
               linkedCustomerIds.size > 0
-                ? `مبيعات العملاء المرتبطين بالمندوب ${rep.name} (${linkedCustomerIds.size} عميل) خلال ${periodLabel}: ${money(total)} ${currency} من ${linkedInvs.length} فاتورة.`
+                ? `مبيعات العملاء المرتبطين بالمندوب ${rep.name} (${cnt(linkedCustomerIds.size, CNT.customerGen)}) خلال ${periodLabel}: ${money(total)} ${currency} من ${cnt(linkedInvs.length, CNT.invoiceGen)}.`
                 : `المندوب ${rep.name} غير مرتبط بعملاء؛ إجمالي بضاعة التوريد المستلمة منه ${money(repAcc.receivedValue)} ${currency}.`,
             warning:
               'تنبيه: فواتير البيع في Agri Plus لا تحمل حقل مندوب مباشرة؛ المندوبون مخصصون كموردي بضاعة (فواتير التوريد)، وما يعرض هنا يربط الفواتير عبر حقل "مندوب العميل" إن وجد.',
@@ -1640,7 +1663,7 @@ export function executeParsedClause(
           title: `عملاء المندوب — ${rep.name}`,
           periodLabel: dateRange ? periodLabel : 'كل الفترات المسجلة',
           summary: linked.length
-            ? `المندوب ${rep.name} مرتبط به ${linked.length} عميلاً بإجمالي مديونية حالية ${money(totalDebt)} ${currency}.`
+            ? `المندوب ${rep.name} مرتبط به ${cnt(linked.length, CNT.customer)} بإجمالي مديونية حالية ${money(totalDebt)} ${currency}.`
             : `لا يوجد عملاء مرتبطون حالياً بالمندوب ${rep.name} في بيانات العملاء.`,
           stats: [
             { label: 'عدد العملاء', value: String(linked.length) },
@@ -1688,7 +1711,7 @@ export function executeParsedClause(
           intent,
           title: `ملخص المشتريات والتوريدات${titleSuffix} — ${periodLabel}`,
           periodLabel,
-          summary: `إجمالي المشتريات المستلمة من الموردين${titleSuffix} خلال (${periodLabel}): ${money(receivedTotal)} ${currency} من ${receipts.length} فاتورة شراء، والمسدد للموردين خلال نفس الفترة ${money(paidTotal)} ${currency}.`
+          summary: `إجمالي المشتريات المستلمة من الموردين${titleSuffix} خلال (${periodLabel}): ${money(receivedTotal)} ${currency} من ${cnt(receipts.length, CNT.invoiceGen)} شراء، والمسدد للموردين خلال نفس الفترة ${money(paidTotal)} ${currency}.`
             + (receiptUnknownLines > 0
               ? ` مستبعد من القيمة: ${receiptUnknownLines} سطر تكلفته غير معروفة${receiptUnknownNames.length ? ` (${receiptUnknownNames.slice(0, 5).join('، ')})` : ''}.`
               : ''),
@@ -1734,7 +1757,7 @@ export function executeParsedClause(
           intent,
           title: `ملخص المرتجعات — ${periodLabel}`,
           periodLabel,
-          summary: `مرتجعات العملاء (${periodLabel}): ${custRets.length} مرتجع بقيمة ${money(custRetTotal)} ${currency} (منها مسترد نقدي ${money(custRefunds)}). ومرتجعات للمندوبين: ${repRets.length} بقيمة ${money(repRetTotal)} ${currency}.`,
+          summary: `مرتجعات العملاء (${periodLabel}): ${cnt(custRets.length, CNT.retGen)} بقيمة ${money(custRetTotal)} ${currency} (منها مسترد نقدي ${money(custRefunds)}). ومرتجعات للمندوبين: ${repRets.length} بقيمة ${money(repRetTotal)} ${currency}.`,
           stats: [
             { label: 'مرتجعات العملاء', value: `${money(custRetTotal)} ${currency}`, tone: custRetTotal > 0 ? 'bad' : 'neutral' },
             { label: 'المسترد نقداً للعملاء', value: `${money(custRefunds)} ${currency}` },
@@ -1811,7 +1834,7 @@ export function executeParsedClause(
           title: `العملاء المسدّدون — ${periodLabel}`,
           periodLabel,
           summary: rows.length
-            ? `قام ${rows.length} عميلاً بالسداد (${periodLabel}) بإجمالي ${money(totalPaid)} ${currency}.`
+            ? `قام ${cnt(rows.length, CNT.customer)} بالسداد (${periodLabel}) بإجمالي ${money(totalPaid)} ${currency}.`
             : `لم يسجل أي سداد من العملاء خلال (${periodLabel}).`,
           stats: [
             { label: 'عدد المسددين', value: String(rows.length) },
@@ -1904,15 +1927,21 @@ export function executeParsedClause(
           // والمساعد كان بيرد الرقم كامل بلا وسم — نفس الدالة، نفس الوسم، نفس الجملة.
           summary:
             (acc.unknownReceipts + acc.unknownReturns > 0
-              ? `الرصيد مش شامل ${acc.unknownReceipts + acc.unknownReturns} مستند قيمته غير مقروءة. `
+              ? `الرصيد مش شامل ${cnt(acc.unknownReceipts + acc.unknownReturns, CNT.doc)} قيمته غير مقروءة. `
+              : '')
+            + (acc.unknownOpeningLines > 0
+              ? `الرصيد مش شامل ${cnt(acc.unknownOpeningLines, CNT.line)} بضاعة أول مدة بتكلفة غير معروفة. `
               : '')
             + (acc.balance > 0
               ? `المحل مستحق عليه للمندوب ${rep.name} مبلغ ${money(acc.balance)} ${currency}.`
               : acc.balance < 0
                 ? `للمحل رصيد زائد عند المندوب ${rep.name} بمبلغ ${money(Math.abs(acc.balance))} ${currency}.`
                 : `حساب المندوب ${rep.name} متزن تماماً (0 ${currency}).`),
-          calculationNote: 'رصيد المندوب = قيمة البضاعة المستلمة - مرتجعات المندوب - المدفوعات له.',
+          calculationNote: 'رصيد المندوب = الرصيد الافتتاحي + بضاعة أول المدة باسمه + قيمة البضاعة المستلمة - مرتجعات المندوب - المدفوعات له.',
           stats: [
+            ...(acc.openingStockValue > 0 || acc.unknownOpeningLines > 0
+              ? [{ label: 'بضاعة أول المدة باسمه (دَين على المحل)', value: `${money(acc.openingStockValue)} ${currency}` }]
+              : []),
             { label: 'قيمة البضاعة المستلمة', value: `${money(acc.receivedValue)} ${currency}` },
             { label: 'مرتجعات للمندوب', value: `${money(acc.returnedValue)} ${currency}` },
             { label: 'المدفوع للمندوب', value: `${money(acc.paid)} ${currency}`, tone: 'good' },
@@ -1937,7 +1966,7 @@ export function executeParsedClause(
         .sort((a, b) => b.balance - a.balance);
 
       const totalOwed = rows.reduce((s, r) => s + Math.max(0, r.balance), 0);
-      const unknownRepDocs = rows.reduce((s, r) => s + (Number((r as any).unknownReceipts) || 0) + (Number((r as any).unknownReturns) || 0), 0);
+      const unknownRepDocs = rows.reduce((s, r) => s + (Number((r as any).unknownReceipts) || 0) + (Number((r as any).unknownReturns) || 0) + (Number((r as any).unknownOpeningLines) || 0), 0);
       return {
         result: {
           understood: true,
@@ -1946,8 +1975,8 @@ export function executeParsedClause(
           periodLabel: 'الرصيد التراكمي حتى الآن',
           // PC-054: نفس وسم القائمة — الرقم مش شامل مستندات غير مقروءة، ويتقال بالعدد.
           summary: rows.length
-            ? `إجمالي المستحق للمندوبين على المحل: ${money(totalOwed)} ${currency} عبر ${rows.length} مندوباً.`
-              + (unknownRepDocs > 0 ? ` الرصيد مش شامل ${unknownRepDocs} مستند قيمته غير مقروءة.` : '')
+            ? `إجمالي المستحق للمندوبين على المحل: ${money(totalOwed)} ${currency} عبر ${cnt(rows.length, CNT.rep)}.`
+              + (unknownRepDocs > 0 ? ` الرصيد مش شامل ${cnt(unknownRepDocs, CNT.doc)} قيمته غير مقروءة.` : '')
             : 'لا يوجد مندوبون مسجلون حالياً.',
           stats: [
             { label: 'عدد المندوبين', value: String(rows.length) },
@@ -1955,8 +1984,8 @@ export function executeParsedClause(
           ],
           table: rows.length
             ? {
-                headers: ['المندوب', 'الشركة', 'المستلم', 'المدفوع', 'الرصيد المتبقي'],
-                rows: rows.map(r => [r.rep.name, r.rep.company || '—', money(r.receivedValue), money(r.paid), money(r.balance)])
+                headers: ['المندوب', 'الشركة', 'أول المدة + المستلم', 'المدفوع', 'الرصيد المتبقي'],
+                rows: rows.map(r => [r.rep.name, r.rep.company || '—', money(r.openingStockValue + r.receivedValue), money(r.paid), money(r.balance)])
               }
             : undefined,
           actionLinks: [{ label: 'فتح شاشة المندوبين', to: '/representatives' }]
@@ -1991,8 +2020,8 @@ export function executeParsedClause(
           periodLabel: 'المخزون الحالي',
           summary: rows.length
             ? zeroOnly
-              ? `يوجد ${rows.length} صنفاً نفدت تماماً (رصيدها صفر في المخزون).`
-              : `يوجد ${rows.length} صنفاً مطابقاً لمعيار النواقص.`
+              ? `يوجد ${cnt(rows.length, { zero: 'لا أصناف نفدت', one: 'صنف واحد نفد تماماً', two: 'صنفان نفدا تماماً', few: 'أصناف نفدت تماماً', many: 'صنفاً نفد تماماً' })} (رصيدها صفر في المخزون).`
+              : `يوجد ${cnt(rows.length, { zero: 'لا أصناف مطابقة', one: 'صنف واحد مطابق', two: 'صنفان مطابقان', few: 'أصناف مطابقة', many: 'صنفاً مطابقاً' })} لمعيار النواقص.`
             : zeroOnly
               ? 'لا توجد أصناف برصيد صفر حالياً.'
               : 'كل الأصناف في مستوى آمن — لا توجد نواقص حالياً.',
@@ -2034,8 +2063,8 @@ export function executeParsedClause(
               : 'المنتجات المتاحة بالمخزون',
           periodLabel: 'المخزون الحالي',
           summary: thresh
-            ? `يوجد ${rows.length} صنفاً مخزونها ${threshNote} (من إجمالي ${data.products.length} صنفاً مسجلاً).`
-            : `يوجد ${rows.length} صنفاً متاحاً برصيد أكبر من صفر (من إجمالي ${data.products.length} صنفاً مسجلاً).`,
+            ? `يوجد ${cnt(rows.length, CNT.product)} مخزونها ${threshNote} (من إجمالي ${cnt(data.products.length, CNT.registered)}).`
+            : `يوجد ${cnt(rows.length, CNT.available)} برصيد أكبر من صفر (من إجمالي ${cnt(data.products.length, CNT.registered)}).`,
           stats: [
             { label: 'أصناف متوفرة', value: String(rows.length), tone: 'good' },
             { label: 'أصناف نفدت', value: String(data.products.filter(p => p.currentStock <= 0).length) }
@@ -2059,7 +2088,7 @@ export function executeParsedClause(
     case 'product_stock': {
       // PC-098: سؤال السعر ما يتجاوبش برصيد. لو الكلام فيه كلمة سعر، الرد من نية السعر — مش رقم مخزون
       // يُقرأ كأنه سعر. (شبكة أمان في المنفّذ كمان، مش في المصنّف بس.)
-      if (/(?:^|\s)(سعر|بكام|بكم|سعره|سعرها|تمن|ثمن)(?=\s|$)/.test(clause.normalized)) {
+      if (/(?:^|\s)(سعر|السعر|بكام|بكم|سعره|سعرها|تمن|ثمن|تمنه|ثمنه)(?=\s|$)/.test(clause.normalized)) {
         return executeParsedClause({ ...clause, intent: 'product_price' }, data, index, options);
       }
       if (entities.productAmbiguous) {
@@ -2151,7 +2180,7 @@ export function executeParsedClause(
             : 'لا توجد مبيعات في هذه الفترة.',
           calculationNote: [
             'القيم محسوبة بصافي المبيعات بعد خصم المرتجعات ونسبة خصم الفواتير.',
-            unreadableInvoices > 0 ? `${unreadableInvoices} فاتورة مبلغها غير مقروء — مستبعدة من الإجمالي ومسمّاة.` : ''
+            unreadableInvoices > 0 ? `${cnt(unreadableInvoices, CNT.invoiceGen)} مبلغها غير مقروء — مستبعدة من الإجمالي ومسمّاة.` : ''
           ].filter(Boolean).join(' '),
           table: list.length
             ? {
@@ -2188,7 +2217,7 @@ export function executeParsedClause(
           title: `الأصناف الراكدة (لم تُبع منذ ${cutoffStr} — آخر ${windowDays} يوم)`,
           periodLabel: `منذ ${cutoffStr} حتى الآن`,
           summary: stagnant.length
-            ? `يوجد ${stagnant.length} صنفاً متوفراً بالمخزون ولم يسجل أي فاتورة بيع منذ ${cutoffStr}.`
+            ? `يوجد ${cnt(stagnant.length, { zero: 'لا أصناف متوفرة', one: 'صنف واحد متوفر', two: 'صنفان متوفران', few: 'أصناف متوفرة', many: 'صنفاً متوفراً' })} بالمخزون ولم يسجل أي فاتورة بيع منذ ${cutoffStr}.`
             : `جميع الأصناف المتوفرة بالمخزون تحركت بالبيع منذ ${cutoffStr}.`,
           table: stagnant.length
             ? {
@@ -2268,8 +2297,8 @@ export function executeParsedClause(
           periodLabel,
           summary: sorted.length
             ? movementWindowTruncated
-              ? `تم العثور على ${totalMatched} حركة في النافذة المحمّلة لصنف ${p.name} (من أصل ${Number(movementsTotal).toLocaleString('en-US')} حركة في القاعدة). الرصيد الحالي بالمخزون: ${qtyFmt(p.currentStock)} ${p.unit || 'وحدة'}.`
-              : `تم العثور على ${totalMatched} حركة مسجلة لصنف ${p.name}. الرصيد الحالي بالمخزون: ${qtyFmt(p.currentStock)} ${p.unit || 'وحدة'}.`
+              ? `تم العثور على ${cnt(totalMatched, CNT.movement)} في النافذة المحمّلة لصنف ${p.name} (من أصل ${cnt(Number(movementsTotal), CNT.movement)} في القاعدة). الرصيد الحالي بالمخزون: ${qtyFmt(p.currentStock)} ${p.unit || 'وحدة'}.`
+              : `تم العثور على ${cnt(totalMatched, CNT.movement)} مسجلة لصنف ${p.name}. الرصيد الحالي بالمخزون: ${qtyFmt(p.currentStock)} ${p.unit || 'وحدة'}.`
             : `لا توجد حركات مخزنية مسجلة لصنف ${p.name} خلال (${periodLabel}).`,
           stats: [
             { label: 'إجمالي الحركات', value: String(totalMatched) },
@@ -2287,7 +2316,7 @@ export function executeParsedClause(
               }
             : undefined,
           warning: movementWindowTruncated
-            ? `ملحوظة: الحركات دي من آخر ${Number((data.stockMovements || []).length).toLocaleString('en-US')} حركة محمّلة من أصل ${Number(movementsTotal).toLocaleString('en-US')} حركة في القاعدة — الحركات الأقدم مش داخلة في الأرقام.`
+            ? `ملحوظة: الحركات دي من آخر ${cnt((data.stockMovements || []).length, CNT.movement)} محمّلة من أصل ${cnt(Number(movementsTotal), CNT.movement)} في القاعدة — الحركات الأقدم مش داخلة في الأرقام.`
             : undefined,
           actionLinks: [{ label: 'فتح صفحة المنتجات', to: '/products' }]
         }
@@ -2405,8 +2434,8 @@ export function executeParsedClause(
           title: 'جرد وتقييم المخزون الحالي',
           periodLabel: 'المخزون الفعلي الآن',
           summary: unknownCostUnits > 0
-            ? `قيمة المخزون المعروفة بالتكلفة هي ${money(totalCostValue)} ${currency}، وفي ${qtyFmt(unknownCostUnits)} وحدة بتكلفة غير معروفة خارج التقييم (${unknownCostNames.join('، ')}) — مش محسوبة صفراً. وبسعر البيع المتوقع ${money(totalSaleValue)} ${currency} (${items.length} صنفاً متوفراً).`
-            : `قيمة المخزون الحالي بالتكلفة هي ${money(totalCostValue)} ${currency}، وبسعر البيع المتوقع ${money(totalSaleValue)} ${currency} (${items.length} صنفاً متوفراً).`,
+            ? `قيمة المخزون المعروفة بالتكلفة هي ${money(totalCostValue)} ${currency}، وفي ${qtyFmt(unknownCostUnits)} وحدة بتكلفة غير معروفة خارج التقييم (${unknownCostNames.join('، ')}) — مش محسوبة صفراً. وبسعر البيع المتوقع ${money(totalSaleValue)} ${currency} (${cnt(items.length, CNT.available)}).`
+            : `قيمة المخزون الحالي بالتكلفة هي ${money(totalCostValue)} ${currency}، وبسعر البيع المتوقع ${money(totalSaleValue)} ${currency} (${cnt(items.length, CNT.available)}).`,
           // AGP-224: النص لازم يوصف الحساب اللي اتعمل فعلاً — التقييم من الطبقات فقط، والمستقبلي
           // مستبعد، والوحدات بلا طبقة مجهولة ومش مقيمة بسعر شراء اليوم (ده كان كلام مش مطابق).
           calculationNote: 'التقييم من طبقات الشراء الفعلية (FIFO) فقط، لحد تاريخ النهارده؛ الطبقات اللي تاريخها مستقبلي مستبعدة، والوحدات اللي مالهاش طبقة تكلفتها غير معروفة وبتتسمّى ومش داخلة في القيمة.',
@@ -2485,8 +2514,8 @@ function mergeCompoundOutcomes(
   const finalResult: AIResult = {
     understood: understoodOnes.length > 0,
     intent: outcomes[0].result.intent,
-    title: `نتائج سؤالك المركب (${outcomes.length} طلبات)`,
-    summary: combinedSummary || `تم تقسيم سؤالك "${rawText}" إلى ${outcomes.length} أجزاء:`,
+    title: `نتائج سؤالك المركب (${cnt(outcomes.length, { zero: 'لا طلبات', one: 'طلب واحد', two: 'طلبان', few: 'طلبات', many: 'طلباً' })})`,
+    summary: combinedSummary || `تم تقسيم سؤالك "${rawText}" إلى ${cnt(outcomes.length, { zero: 'لا أجزاء', one: 'جزء واحد', two: 'جزآن', few: 'أجزاء', many: 'جزءاً' })}:`,
     stats: mergedStats.length > 0 ? mergedStats : undefined,
     subResults,
     actionLinks: mergedLinks,
@@ -2506,7 +2535,9 @@ const GREETING_PATTERNS: Array<{ re: RegExp; reply: string }> = [
   { re: /^(السلام عليكم|سلام عليكم|وعليكم السلام|السلام عليكم ورحمه الله( وبركاته)?|سلام)$/, reply: 'وعليكم السلام ورحمة الله وبركاته 🌿 أهلاً بيك، أقدر أساعدك في إيه النهارده؟' },
   { re: /^(صباح الخير|صباح النور|صباح الفل|صباح الورد|صباحو)$/, reply: 'صباح النور 🌞 يومك سعيد إن شاء الله. تحب تعرف مبيعات أو تحصيلات النهارده؟' },
   { re: /^(مساء الخير|مساء النور|مساء الفل|مساء الورد)$/, reply: 'مساء النور 🌙 أهلاً بيك. تحب ألخص لك شغل النهارده؟' },
-  { re: /^(اهلا|اهلا بيك|اهلا وسهلا|هلا|هاي|hello( there)?|hi( there)?|hey|good (morning|evening|afternoon))$/, reply: 'أهلاً وسهلاً بيك 👋 اسألني عن المبيعات أو الأرباح أو المخزون أو أي عميل.' },
+  { re: /^(اهلا|اهلا بيك|اهلا وسهلا|هلا|يا هلا|مرحبا|مرحب|هاي|hello( there)?|hi( there)?|hey|good (morning|evening|afternoon))$/, reply: 'أهلاً وسهلاً بيك 👋 اسألني عن المبيعات أو الأرباح أو المخزون أو أي عميل.' },
+  { re: /^(نهارك سعيد|يومك سعيد|مساك الله بالخير|صبحك الله بالخير|اسعد الله صباحك|اسعد الله مساءك)$/, reply: 'أهلاً بيك 🌿 يومك سعيد إن شاء الله. أقدر أساعدك في إيه النهارده؟' },
+  { re: /^(السلام عليكم|صباح الخير|مساء الخير|اهلا|مرحبا) (ازيك|عامل ايه|اخبارك ايه|اخبارك)$/, reply: 'وعليكم السلام، الحمد لله تمام 😊 إنت عامل إيه؟ لو محتاج أي رقم من المحل أنا جاهز.' },
   { re: /^(ازيك|ازي حضرتك|عامل ايه|عامله ايه|اخبارك( ايه)?|ايه الاخبار|كيفك|شلونك|عاملين ايه)( يا (صاحبي|غالي|معلم|باشا|حبيبي|صديقي|استاذ|دكتور|هندسه))?$/, reply: 'الحمد لله تمام، شكراً لسؤالك 😊 إنت عامل إيه؟ لو محتاج أي رقم من المحل أنا جاهز.' },
   { re: /^(شكرا|شكرا ليك|متشكر|تسلم|بارك الله فيك|جزاك الله خيرا|الف شكر)$/, reply: 'العفو، تحت أمرك في أي وقت 🌿' },
   { re: /^(تمام|كويس|الحمد لله|بخير|تمام الحمد لله)$/, reply: 'الحمد لله دايماً 🌿 لو محتاج أي حاجة من البرنامج قولي.' },
@@ -2609,7 +2640,7 @@ export function runAssistantQuerySync(
 
   // PC-098 (شبكة أمان على مستوى الطلب): سؤال فيه كلمة سعر ما يتردّش عليه برصيد مخزون — مهما كانت
   // النية اللي المصنّف طلعها. الرقم من نوع تاني أسوأ من «مش عارف».
-  const PRICE_WORD = /(?:^|\s)(سعر|بكام|بكم|سعره|سعرها|تمن|ثمن)(?=\s|$)/;
+  const PRICE_WORD = /(?:^|\s)(سعر|السعر|بكام|بكم|سعره|سعرها|تمن|ثمن|تمنه|ثمنه)(?=\s|$)/;
   const outcomes = parsedClauses.map(pc => {
     const out = executeParsedClause(pc, data, index, options);
     if (out && out.result && out.result.intent === 'product_stock') {

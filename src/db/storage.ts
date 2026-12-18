@@ -1032,7 +1032,9 @@ export function getTrialDaysLeft(): number {
  * من غير السطر ده المحرّك يقول ساري والواجهة تقفل الشاشة على عميل دافع (مقاس).
  */
 function isLegacyFullPermanent(type: string | undefined, state: string | undefined): boolean {
-  return String(type || '').trim().toLowerCase() === 'full' && state === 'valid';
+  // A4: 'lifetime' القديم زي 'full' — دائم بس لما آلة الحالة تقول valid (كود متحقق للجهاز).
+  const t = String(type || '').trim().toLowerCase();
+  return (t === 'full' || t === 'lifetime') && state === 'valid';
 }
 
 export function isLicenseValid(): boolean {

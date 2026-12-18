@@ -1,12 +1,14 @@
 /** إعلانات صاحب الشركة (N4): بيان موقّع Ed25519 من مستودع مستقل.
  * الرابط والمفتاح العام متغيرا بناء؛ غيابهما يعطّل الإعلانات فقط.
- * الصيغة: { announcements: [{id,title,body,date}], signature: hex }
+ * الصيغة: { announcements: [{id,title,body,date,imageUrl?}], signature: hex }
+ * imageUrl اختياري https فقط (نفس قاعدة الهاتف)، وجزء من الحمولة الموقّعة:
+ * تبديل الصورة بيكسر التوقيع، وملف قديم بلا صورة بيتحقق بتوقيعه زي ما هو.
  * التوقيع على JSON قانوني لقائمة الإعلانات (مفاتيح مرتبة). */
 
 declare const __AGRI_ANNOUNCE_URL__: string;
 declare const __AGRI_ANNOUNCE_PUBKEY_HEX__: string;
 
-export type Announcement = { id: string; title: string; body: string; date: string };
+export type Announcement = { id: string; title: string; body: string; date: string; imageUrl?: string };
 
 export function announceConfig(): { url: string; pubkeyHex: string } {
   const url = typeof __AGRI_ANNOUNCE_URL__ !== 'undefined' ? String(__AGRI_ANNOUNCE_URL__ || '') : '';
@@ -19,13 +21,23 @@ export function announcementsEnabled(): boolean {
   return /^https:\/\//.test(url) && /^[0-9a-fA-F]{64}$/.test(pubkeyHex);
 }
 
+export function isValidAnnouncementImageUrl(value: unknown): boolean {
+  return typeof value === 'string' && value.length > 0 && value.length <= 500
+    && /^https:\/\/abdelazeem2024\.github\.io\/[^\s|]+$/i.test(value);
+}
+
 export function canonicalAnnouncements(list: Announcement[]): string {
-  const norm = (list || []).map(a => ({
-    body: String(a.body || ''),
-    date: String(a.date || ''),
-    id: String(a.id || ''),
-    title: String(a.title || '')
-  }));
+  const norm = (list || []).map(a => {
+    const item: Record<string, string> = {
+      body: String(a.body || ''),
+      date: String(a.date || ''),
+      id: String(a.id || ''),
+      title: String(a.title || '')
+    };
+    // بيتدخل بس لو موجود، فتوقيع ملف قديم بلا صورة يفضل صالح.
+    if (a.imageUrl) item.imageUrl = String(a.imageUrl);
+    return item;
+  });
   return JSON.stringify(norm);
 }
 
@@ -61,14 +73,17 @@ export async function fetchAnnouncements(): Promise<Announcement[]> {
     const res = await fetch(url, { cache: 'no-store' });
     if (!res.ok) return [];
     const payload: any = await res.json();
-    const list: Announcement[] = Array.isArray(payload?.announcements)
-      ? payload.announcements
-          .filter((a: any) => a && a.id && a.title)
-          .map((a: any) => ({
-            id: String(a.id), title: String(a.title),
-            body: String(a.body || ''), date: String(a.date || '')
-          }))
-      : [];
+    const rawList: any[] = Array.isArray(payload?.announcements) ? payload.announcements : [];
+    // صورة برابط غير https في ملف موقّع = شكل غير موثوق، الملف كله بيترفض (زي الهاتف).
+    if (rawList.some((a: any) => a && a.imageUrl !== undefined && a.imageUrl !== null && a.imageUrl !== ''
+      && !isValidAnnouncementImageUrl(a.imageUrl))) return [];
+    const list: Announcement[] = rawList
+      .filter((a: any) => a && a.id && a.title)
+      .map((a: any) => ({
+        id: String(a.id), title: String(a.title),
+        body: String(a.body || ''), date: String(a.date || ''),
+        ...(a.imageUrl ? { imageUrl: String(a.imageUrl) } : {})
+      }));
     if (!list.length) return [];
     const ok = await verifyAnnouncements(list, String(payload?.signature || ''), pubkeyHex);
     return ok ? list : [];

@@ -443,7 +443,7 @@ await test('16 & 17. No double-counting and COGS / Net Profit accurate after sel
 });
 
 // Test 18
-await test('18. Zero accidental debt on representatives even when rep is linked as source metadata', () => {
+await test('18. Opening stock under a rep is shop debt to that rep (M4 owner decision), no receipt/payment invented', () => {
   const data = createBaseData();
   const doc = createEmptyOpeningDocument('أدمن', 'grouped');
   doc.openingDate = '2026-01-01';
@@ -456,7 +456,8 @@ await test('18. Zero accidental debt on representatives even when rep is linked 
   assert.strictEqual(approved.nextData.payments.length, 0);
   const repBal = getRepresentativeBalance('rep1', approved.nextData);
   assert.strictEqual(repBal.receivedValue, 0);
-  assert.strictEqual(repBal.balance, 0);
+  assert.strictEqual(repBal.openingStockValue, 5000);
+  assert.strictEqual(repBal.balance, 5000);
 });
 
 // Test 19

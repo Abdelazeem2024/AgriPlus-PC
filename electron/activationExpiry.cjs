@@ -48,22 +48,31 @@ function endOfLocalDay(parts) {
  * المدة اللي الكود بيمثلها بالأيام: (تاريخ الانتهاء الموقَّع − تاريخ الإصدار).
  * لو الحمولة حاملة عدد أيام صريح (صيغة نسبية) بناخده زي ما هو.
  */
-function durationDaysOf(payload) {
-  if (!payload || typeof payload !== 'object') return null;
+/**
+ * A6: مصدر المدة الواحد. عقد المولّد: الكود الموقَّع بيحمل مدته — صريحة بالأيام
+ * (`DAYS7` وحقل انتهاء نسبي) أو فرق (الانتهاء الموقَّع − الإصدار) لـYEAR/DAYS بتاريخ.
+ * المدة الموقَّعة بتتاخد زي ما هي بلا قص صامت (حمولة فرقها ٧٢٩ يوم = ٧٢٩، مش ٣٦٥)،
+ * و`declaredDays` (٣٦٥ للسنة، n لـDAYS<n>) بديل بس لما الحمولة ما تحملهاش.
+ * المدة بتتطبق من لحظة التفعيل على الكمبيوتر، مش من التوليد.
+ */
+function durationDaysOf(payload, declaredDays) {
+  const declared = Number.isFinite(Number(declaredDays)) && Number(declaredDays) > 0
+    ? Math.round(Number(declaredDays)) : null;
+  if (!payload || typeof payload !== 'object') return declared;
   const expRaw = String(payload.expiry == null ? '' : payload.expiry).trim();
   const expParts = parseYmd(expRaw);
   if (!expParts) {
     const asDays = /^(\d{1,4})(?:D|DAYS?)?$/i.exec(expRaw);
     const n = asDays ? Number(asDays[1]) : NaN;
-    return Number.isFinite(n) && n > 0 ? n : null;
+    return Number.isFinite(n) && n > 0 ? n : declared;
   }
   const issuedParts = parseYmd(payload.issuedAt) || parseYmd(payload.firstActivation);
-  if (!issuedParts) return null;
+  if (!issuedParts) return declared;
   const expMs = endOfLocalDay(expParts);
   const issuedMs = endOfLocalDay(issuedParts);
-  if (expMs == null || issuedMs == null) return null;
+  if (expMs == null || issuedMs == null) return declared;
   const days = Math.round((expMs - issuedMs) / DAY_MS);
-  return days > 0 ? days : null;
+  return days > 0 ? days : declared;
 }
 
 /** لحظة الانتهاء = نهاية اليوم المحلي بعد (المدة) يوم من لحظة التفعيل. */
@@ -107,12 +116,9 @@ function expiryForRow(verified, activatedAtMs, opts) {
     baseMs = actMs != null ? actMs : Date.now();
     if (floorMs != null && floorMs > baseMs) baseMs = floorMs; // التجديد بيكمّل من آخر يوم
   }
-  let ms = effectiveExpiryMs(verified.payload, baseMs);
-  // بند 19: لو الحمولة مش حاملة مدة صريحة (زي `PERM` أو تاريخ مطلق بلا إصدار)، بنستخدم المدة
-  // اللي الكود نفسه بيعلنها (7 / 365). من غير كده كان الصف بيورث تاريخ الحمولة القديم.
-  if (ms == null && Number.isFinite(verified.durationDays) && verified.durationDays > 0) {
-    ms = effectiveExpiryMs({ expiry: String(verified.durationDays) }, baseMs);
-  }
+  // A6: مدة واحدة — اللي التحقق رجّعها من durationDaysOf، ولو غابت تتحسب من الحمولة بنفس الدالة.
+  const days = durationDaysOf(verified.payload, verified.durationDays);
+  let ms = days != null ? effectiveExpiryMs({ expiry: String(days) }, baseMs) : null;
   if (ms == null) return verified.expiresAt || null; // PERM: بلا تاريخ، ومش بيورث تاريخ حد
   const out = (floorMs != null && floorMs > ms) ? floorMs : ms; // ما بيتقصّرش
   return new Date(out).toISOString();

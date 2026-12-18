@@ -607,7 +607,16 @@ function trustedAllowanceForFile(userDataDir, filePath, buffer) {
   } catch { return 0; }
 }
 
-function buildSanitizedPreferences(uiPreferences, backupConfig) {
+/**
+ * D3 (اكتمال النسخة الكاملة): التفضيلات اللي برّه القاعدة جزء من «كل شيء» —
+ * إعداد النسخ الاحتياطي كاملًا (بما فيه حالة آخر نسخة)، وكود دعوة المكافآت،
+ * وتفضيلة التحديث التلقائي. الاستثناء الوحيد: كتلة كلمة سر النسخ التلقائي
+ * المشفّرة بنظام التشغيل (`autoBackupPasswordEnc`) سرّ جهاز، فلا تخرج إلا في
+ * النسخة اليدوية الكاملة (مشفرة بكلمة سر المالك) — الداخلية منزوعة الأسرار
+ * تحمل علم التشفير بلا الكتلة، والاستعادة تُبقي كتلة الجهاز الحالي وقتها.
+ */
+function buildSanitizedPreferences(uiPreferences, backupConfig, opts = {}) {
+  const includeSecrets = opts.includeSecrets === true;
   const safeBackupCfg = backupConfig ? {
     enabled: !!backupConfig.enabled,
     frequency: backupConfig.frequency || 'daily',
@@ -615,14 +624,112 @@ function buildSanitizedPreferences(uiPreferences, backupConfig) {
     retentionCount: backupConfig.retentionCount || 15,
     backupBeforeRestore: backupConfig.backupBeforeRestore !== false,
     backupBeforeMigrate: backupConfig.backupBeforeMigrate !== false,
-    backupPath: backupConfig.backupPath || ''
+    backupPath: backupConfig.backupPath || '',
+    encryptAutoBackup: !!backupConfig.encryptAutoBackup,
+    ...(includeSecrets && backupConfig.autoBackupPasswordEnc
+      ? { autoBackupPasswordEnc: String(backupConfig.autoBackupPasswordEnc) }
+      : {}),
+    lastBackupDate: backupConfig.lastBackupDate || '',
+    lastBackupAt: backupConfig.lastBackupAt || '',
+    lastBackupFile: backupConfig.lastBackupFile || '',
+    lastBackupOk: typeof backupConfig.lastBackupOk === 'boolean' ? backupConfig.lastBackupOk : null,
+    lastBackupStatus: backupConfig.lastBackupStatus || '',
+    lastError: backupConfig.lastError || ''
   } : undefined;
+
+  const inviteCode = typeof uiPreferences?.inviteCode === 'string'
+    && /^AGP-[A-Z0-9]{5}-[A-Z0-9]{5}$/.test(uiPreferences.inviteCode)
+    ? uiPreferences.inviteCode : undefined;
 
   return {
     darkMode: uiPreferences?.darkMode !== undefined ? !!uiPreferences.darkMode : true,
     darkDefaultFlag: uiPreferences?.darkDefaultFlag || '1',
+    ...(inviteCode ? { inviteCode } : {}),
+    ...(typeof opts.autoUpdate === 'boolean' ? { autoUpdate: opts.autoUpdate } : {}),
     backupConfig: safeBackupCfg
   };
+}
+
+/** تفضيلة «التحديث التلقائي» وحدها من ملف حالة التحديث — باقي الملف حالة أمان جهاز. */
+function readAutoUpdatePreference(userDataDir) {
+  if (!userDataDir) return undefined;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(userDataDir, 'desktop-update-state.json'), 'utf8'));
+    return typeof parsed?.autoUpdate === 'boolean' ? parsed.autoUpdate : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * D3: تطبيق تفضيلات الأرشيف بعد استعادة ناجحة. كانت تُحمل في الأرشيف وتُرمى:
+ * إعداد النسخ الاحتياطي ما كانش بيرجع أبدًا، وتفضيلة التحديث التلقائي ما كانتش
+ * بتتحمل أصلًا. القواعد:
+ *  - حقل غائب من أرشيف قديم لا يمسح قيمة الجهاز الحالي.
+ *  - كتلة كلمة سر النسخ التلقائي: لو الأرشيف حملها وتفكّ على الجهاز ده تُستعاد؛
+ *    لو ما تفكّش (جهاز/حساب تاني) تُسقط مع تحذير مسمّى بدل نسخ تلقائي يفشل كل يوم.
+ *    ولو الأرشيف بلا كتلة (داخلي/قديم) كتلة الجهاز الحالي تفضل.
+ *  - ملف حالة التحديث: `autoUpdate` وحدها تُدمج؛ sequence/digest منع التراجع
+ *    وباقي حالة الأمان لا ترجع لورا أبدًا، وملف غير مقروء لا يُكتب فوقه.
+ * فشل أي جزء تحذير مسمّى، لا فشل استعادة البيانات نفسها.
+ */
+function applyRestoredPreferences(userDataDir, prefs) {
+  const warnings = [];
+  if (!userDataDir || !prefs || typeof prefs !== 'object') return warnings;
+
+  if (prefs.backupConfig && typeof prefs.backupConfig === 'object') {
+    try {
+      // تحميل كسول: backup.cjs بيستورد الوحدة دي، فالاستيراد العلوي دائرة.
+      const backupMod = require('./backup.cjs');
+      const current = backupMod.loadConfig(userDataDir);
+      if (current.__configUnreadable) {
+        warnings.push('إعداد النسخ الاحتياطي الحالي على الجهاز غير مقروء، فلم يُكتب فوقه إعداد النسخة المستعادة — راجع ملف إعداد النسخ.');
+      } else {
+        const restored = prefs.backupConfig;
+        const merged = { ...current, ...restored };
+        if (typeof restored.autoBackupPasswordEnc === 'string' && restored.autoBackupPasswordEnc) {
+          let usable = false;
+          try {
+            usable = !!backupMod.decryptAutoBackupPassword({
+              encryptAutoBackup: true, autoBackupPasswordEnc: restored.autoBackupPasswordEnc
+            });
+          } catch { usable = false; }
+          if (!usable) {
+            merged.autoBackupPasswordEnc = current.autoBackupPasswordEnc || '';
+            merged.encryptAutoBackup = !!merged.autoBackupPasswordEnc;
+            warnings.push('كلمة سر النسخ التلقائي المحفوظة في النسخة لا تُفتح على هذا الجهاز (مربوطة بجهاز/حساب إنشائها) — '
+              + (merged.encryptAutoBackup
+                ? 'فضلت كلمة سر الجهاز الحالي كما هي.'
+                : 'النسخ التلقائي رجع بلا تشفير؛ أدخل كلمة سر النسخ التلقائي من جديد من الإعدادات لو عايز تشفيره.'));
+          }
+        } else {
+          // أرشيف داخلي/قديم بلا كتلة: كتلة الجهاز الحالي وعلمها يفضلان.
+          merged.autoBackupPasswordEnc = current.autoBackupPasswordEnc || '';
+          if (!merged.autoBackupPasswordEnc) merged.encryptAutoBackup = false;
+        }
+        backupMod.saveConfig(merged, userDataDir);
+      }
+    } catch (e) {
+      warnings.push('تعذّرت استعادة إعداد النسخ الاحتياطي من النسخة (' + String((e && e.message) || e) + ') — بيانات المحل استُعيدت، راجع إعداد النسخ من الإعدادات.');
+    }
+  }
+
+  if (typeof prefs.autoUpdate === 'boolean') {
+    const statePath = path.join(userDataDir, 'desktop-update-state.json');
+    try {
+      let existing = {};
+      if (fs.existsSync(statePath)) {
+        existing = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+        if (!existing || typeof existing !== 'object' || Array.isArray(existing)) throw new Error('شكل غير صالح');
+      }
+      const next = { ...existing, autoUpdate: prefs.autoUpdate };
+      const tmp = `${statePath}.tmp-${process.pid}-${Date.now()}`;
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, statePath);
+    } catch {
+      warnings.push('تعذّرت استعادة تفضيلة التحديث التلقائي (ملف حالة التحديث غير مقروء ولم يُكتب فوقه) — راجعها من الإعدادات.');
+    }
+  }
+
+  return warnings;
 }
 
 /**
@@ -1119,8 +1226,24 @@ async function createBackupArchive(ctx, options = {}) {
     let sourceStats;
     let logoDataUrl = '';
     let repLinkReport = null;
+    // D3 (قرار مالك): وضعان مسمّيان — اليدوي «نسخة كاملة مشفرة تشمل كل شيء» بلا أي
+    // نزع، والداخلي (تلقائي/أمان قبل استعادة أو مسح أو إقرار ختم) كامل البيانات
+    // والتكاليف لكن **منزوع الأسرار**: لا كود تفعيل ولا هاش كلمة سر أرباح ولا
+    // توكنات ربط موبايل. النزع في اللقطة وحدها؛ القاعدة الحية لا تُمسّ.
+    const internalArchive = !!isAuto || /^(auto|pre_)/.test(String(reason || ''));
+    const exportMode = internalArchive ? 'internal-secret-stripped' : 'full';
     try {
       repLinkReport = dbMod.clearOrphanRepresentativeLinks(snapDb);
+      if (internalArchive) {
+        const strip = (sql) => { try { snapDb.exec(sql); } catch { /* جدول/عمود قديم غائب */ } };
+        strip("UPDATE settings SET profit_password = '' WHERE id = 1");
+        strip("UPDATE license SET license_code = '', hw_fingerprint = NULL WHERE id = 1");
+        strip("UPDATE sync_devices SET token_hash = 'stripped-' || id, revoked_at = COALESCE(revoked_at, datetime('now'))");
+        strip('DELETE FROM sync_pair_codes');
+        // VACUUM: الأسرار المنزوعة ما تفضلش في صفحات حرة جوه ملف اللقطة.
+        try { snapDb.exec('VACUUM'); } catch { /* اللقطة صالحة حتى لو تعذّر */ }
+        try { snapDb.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+      }
       sourceStats = dbMod.inspectDatabaseIntegrityAndStats(snapDb);
       logoDataUrl = snapDb.prepare('SELECT logo FROM settings WHERE id = 1').get()?.logo || '';
     } finally {
@@ -1139,7 +1262,10 @@ async function createBackupArchive(ctx, options = {}) {
     // ملفها على القرص. هذا ما يخفض قمة التصدير من «نسخة كاملة + مضغوطة + مشفّرة» إلى قطعة واحدة.
     const dbSize = fs.statSync(dbSnapshotPath).size;
     const dbSha = sha256FileStream(dbSnapshotPath);
-    const prefsBuffer = Buffer.from(JSON.stringify(buildSanitizedPreferences(uiPreferences, backupConfig), null, 2), 'utf8');
+    const prefsBuffer = Buffer.from(JSON.stringify(buildSanitizedPreferences(uiPreferences, backupConfig, {
+      includeSecrets: !internalArchive,
+      autoUpdate: readAutoUpdatePreference(userDataDir)
+    }), null, 2), 'utf8');
 
     const innerEntries = [
       { name: 'database/agri-plus.db', filePath: dbSnapshotPath, compress: true },
@@ -1190,6 +1316,11 @@ async function createBackupArchive(ctx, options = {}) {
       schemaVersion: sourceStats.schemaVersion,
       companyName: sourceStats.companyName || '',
       encrypted: !!password,
+      // D3: الوضع مسمّى في البيان نفسه، لا يُستنتج من اسم الملف.
+      exportMode,
+      exportModeLabel: internalArchive ? 'نسخة داخلية كاملة منزوعة الأسرار' : (password ? 'نسخة كاملة مشفرة تشمل كل شيء' : 'نسخة كاملة تشمل كل شيء (غير مشفرة)'),
+      includesSecrets: !internalArchive,
+      includesCosts: true,
       sourceMachineIdHash,
       licenseDecision: LICENSE_DECISION,
       integrityVerified: true,
@@ -1226,6 +1357,10 @@ async function createBackupArchive(ctx, options = {}) {
         appVersion,
         schemaVersion: sourceStats.schemaVersion,
         encrypted: true,
+        exportMode,
+        exportModeLabel: internalArchive ? 'نسخة داخلية كاملة منزوعة الأسرار' : (password ? 'نسخة كاملة مشفرة تشمل كل شيء' : 'نسخة كاملة تشمل كل شيء (غير مشفرة)'),
+        includesSecrets: !internalArchive,
+        includesCosts: true,
         encryption: meta,
         sourceMachineIdHash,
         licenseDecision: LICENSE_DECISION,
@@ -2637,6 +2772,9 @@ async function restoreBackupArchive(ctx, options = {}) {
       }
 
       const restoredData = dbMod.loadAllData();
+      // D3: تفضيلات برّه القاعدة (إعداد النسخ الاحتياطي + التحديث التلقائي) تُطبَّق
+      // بعد نجاح الاستعادة والتحقق — كانت تُحمل في الأرشيف ولا ترجع أبدًا.
+      const prefsWarnings = applyRestoredPreferences(userDataDir, restoredUiPreferences);
       recordImportedBackup(userDataDir, {
         backupId,
         restoredAt: new Date().toISOString(),
@@ -2669,6 +2807,7 @@ async function restoreBackupArchive(ctx, options = {}) {
         // الرقم اللي بيدخل جيب المحل ما يفضلش في JSON بس، والأرشيف يفضل يقول اللي كان جواه.
         warnings: [
           ...jsonWarnings,
+          ...prefsWarnings,
           ...(dbMod.moneyBackfillWarning && dbMod.moneyBackfillWarning(stagedBackfillSummary)
             ? [dbMod.moneyBackfillWarning(stagedBackfillSummary)]
             : []),

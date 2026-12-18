@@ -7,6 +7,7 @@ import TopBar from './TopBar';
 import { MessageCircle, Facebook, X, Copy, Check, ExternalLink, ArrowRight, AlertTriangle, ReceiptText, UserRound } from 'lucide-react';
 import facebookPageImg from '../assets/brand/facebook-page.png';
 import { useApp } from '../store/AppContext';
+import { setCurrentShopCurrency } from '../lib/utils';
 
 const WHATSAPP_NUMBER_DISPLAY = '01037235921';
 const FACEBOOK_PAGE_NAME = 'برنامج Barnamgak';
@@ -17,8 +18,36 @@ export default function Layout() {
   const [customerRelinkDismissed, setCustomerRelinkDismissed] = useState(false);
   const [openCapacityDismissed, setOpenCapacityDismissed] = useState(false);
   const { data, saveError, saveErrorRetryable, saveNotice, invoiceSeqNotice, acknowledgeInvoiceSeqNotice, retrySaveStorage, dismissSaveError, dismissSaveNotice, dismissMigrationNotice, restoreBackupNotice, dismissRestoreBackupNotice } = useApp();
+  setCurrentShopCurrency(data.settings?.currency);
   const navigate = useNavigate();
   const [showAbout, setShowAbout] = useState(false);
+  // D2: إقرار الختم المعلّق بكلمة سر الأرباح من التنبيه نفسه.
+  const [sealPassword, setSealPassword] = useState('');
+  const [sealBusy, setSealBusy] = useState(false);
+  const [sealMessage, setSealMessage] = useState('');
+  const [sealDone, setSealDone] = useState(false);
+  const acknowledgeSeal = async () => {
+    if (sealBusy) return;
+    setSealBusy(true);
+    setSealMessage('');
+    try {
+      const res = await (window as any).electronAPI?.dbAcknowledgePendingSeal?.(sealPassword);
+      if (res?.success) {
+        setSealDone(true);
+        setSealPassword('');
+        setSealMessage('تم تأكيد الختم — الحفظ اشتغل.');
+        window.setTimeout(() => window.location.reload(), 600);
+      } else if (res?.needsSetup) {
+        setSealMessage('عيّن كلمة مرور الأرباح أولاً من صفحة الأرباح.');
+      } else {
+        setSealMessage(String(res?.error || 'تعذّر تأكيد الختم.'));
+      }
+    } catch {
+      setSealMessage('تعذّر تأكيد الختم.');
+    } finally {
+      setSealBusy(false);
+    }
+  };
   const [aboutView, setAboutView] = useState<'main' | 'facebook'>('main');
   const [copied, setCopied] = useState(false);
 
@@ -235,14 +264,44 @@ export default function Layout() {
         )}
         {/* PC-031/PC-027 (قرار ١٤ ديسمبر): القاعدة اتعدّلت من برّه البرنامج — تحذير ظاهر،
             والحفظ متوقف لحد ما المحل يراجع. */}
-        {(data as any).externalModification && (
-          <div className="tint-red bg-red-50 dark:bg-red-950/70 border-b border-red-200 dark:border-red-800 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-red-800 dark:text-red-200" data-external-modification="1">
+        {(data as any).externalModification && !sealDone && (
+          <div className="tint-red bg-red-50 dark:bg-red-950/70 border-b border-red-200 dark:border-red-800 px-4 py-2.5 flex flex-wrap items-center gap-3 text-xs text-red-800 dark:text-red-200" data-external-modification="1">
             <div className="flex items-center gap-2 min-w-0">
               <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 dark:text-red-400" />
-              <span className="truncate font-medium">
-                البيانات اتعدّلت من برّه البرنامج{((data as any).externalModification.at ? ` (آخر ختم: ${String((data as any).externalModification.at).slice(0, 19)})` : '')} — الحفظ متوقف لحماية بياناتك. راجع التعديل أو استرجع نسخة احتياطية.
+              <span className="font-medium">
+                {(data as any).externalModification.pendingSeal
+                  ? 'ختم القاعدة معلّق — الحفظ متوقف. أكّد بكلمة سر الأرباح لو البيانات دي بتاعتك.'
+                  : 'البيانات اتعدّلت من برّه البرنامج — الحفظ متوقف. استرجع نسخة احتياطية.'}
               </span>
             </div>
+            {(data as any).externalModification.pendingSeal && (
+              <span className="flex items-center gap-2">
+                <input
+                  type="password"
+                  value={sealPassword}
+                  onChange={e => setSealPassword(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter') void acknowledgeSeal(); }}
+                  placeholder="كلمة سر الأرباح"
+                  aria-label="كلمة سر الأرباح"
+                  className="px-2.5 py-1 rounded-lg border border-red-300 dark:border-red-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  data-acknowledge-seal="1"
+                  disabled={sealBusy || !sealPassword}
+                  onClick={() => void acknowledgeSeal()}
+                  className="px-3 py-1 rounded-lg bg-red-600 text-white hover:bg-red-700 font-medium disabled:opacity-50"
+                >
+                  تأكيد الختم
+                </button>
+              </span>
+            )}
+            {sealMessage && <span role="alert" className="font-medium">{sealMessage}</span>}
+          </div>
+        )}
+        {sealDone && sealMessage && (
+          <div className="bg-emerald-50 dark:bg-emerald-950/70 border-b border-emerald-200 dark:border-emerald-800 px-4 py-2.5 text-xs text-emerald-800 dark:text-emerald-200 font-medium">
+            {sealMessage}
           </div>
         )}
         {/* ١٥ ديسمبر: مستند بمعرّف عميل مش موجود كان بيسقط من الرصيد بلا تحذير. اللي معرّفه مش

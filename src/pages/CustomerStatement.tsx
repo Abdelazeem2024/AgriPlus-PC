@@ -3,7 +3,7 @@ import { liveReturns, cashKeptOf, cashKeptRowDate, isCancelledReturn } from '../
 import { useParams, Link } from 'react-router-dom';
 import { ArrowRight, Printer, FileDown } from 'lucide-react';
 import { useApp } from '../store/AppContext';
-import { formatCurrency, formatDate } from '../lib/utils';
+import { formatCurrency, formatDate, shopCurrency, todayLocalDate } from '../lib/utils';
 import { printRtlReport, exportReportPdf } from '../lib/pdf';
 import { appAlert } from '../lib/dialogs';
 import { moneyMarkNodes } from '../components/MoneyMarkList';
@@ -78,14 +78,14 @@ export default function CustomerStatement() {
         // ما يوصلش ٣٠٠ − ٥٠. السطر بقى يقول المعادلة كاملة لما فيه خصم.
         desc: (mode === 'detailed' ? `فاتورة ${inv.number}` : `فاتورة بيع ${inv.number}`)
           + (Number(inv.discount) > 0 && !unreadable
-            ? ` — ${Number(inv.subtotal || 0)} − خصم ${Number(inv.discount)} = ${Number(inv.total || 0)}`
+            ? ` — ${formatCurrency(Number(inv.subtotal || 0))} − خصم ${formatCurrency(Number(inv.discount))} = ${formatCurrency(Number(inv.total || 0))}`
             : '')
           + (unreadable ? ' — مبلغها غير مقروء' : ''),
         debit: unreadable ? 0 : inv.total,
         credit: 0,
         detail: unreadable
           ? 'المبلغ المخزَّن غير مقروء — الصف مطبوع بنصه ولم يُحسب صفراً'
-          : (mode === 'detailed' ? `الأصناف: ${itemsDetail} | إجمالي: ${inv.total}` : undefined),
+          : (mode === 'detailed' ? `الأصناف: ${itemsDetail} | إجمالي: ${formatCurrency(Number(inv.total || 0))}` : undefined),
         sort: inv.date + inv.createdAt,
         ...(unreadable ? { rawDebit: String(inv.total), excluded: true } : {})
       });
@@ -292,6 +292,7 @@ export default function CustomerStatement() {
           r.excluded ? `بعد مستند غير معروف (${formatCurrency(r.balance)})` : balanceCell(r.balance)
         ]),
         balanceSummary,
+        currency: shopCurrency(data.settings),
         notes: exclusionNotes
       };
     }
@@ -312,6 +313,7 @@ export default function CustomerStatement() {
         r.excluded ? `بعد مستند غير معروف (${formatCurrency(r.balance)})` : balanceCell(r.balance)
       ]),
       balanceSummary,
+      currency: shopCurrency(data.settings),
       notes: exclusionNotes
     };
   };
@@ -321,7 +323,7 @@ export default function CustomerStatement() {
   };
 
   const handleExportPdf = async () => {
-    const res = await exportReportPdf(buildReportOptions(), `كشف-حساب-${customer.name}.pdf`);
+    const res = await exportReportPdf(buildReportOptions(), `كشف-حساب-${customer.name}-${todayLocalDate()}.pdf`);
     if (!res.success && !res.canceled) {
       appAlert('تعذّر تصدير الملف: ' + (res.message || 'خطأ غير معروف'));
     }

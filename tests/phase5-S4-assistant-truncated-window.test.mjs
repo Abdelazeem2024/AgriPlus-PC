@@ -82,7 +82,7 @@ await test('نافذة مقطوعة ⇒ الملخص ما بيدّعيش إن ا
 await test('ضابط: نافذة كاملة (٣ من ٣) ⇒ مفيش تحذير', async () => {
   const r = await ask({ stockMovementsTotal: 3, stockMovementsTruncated: false });
   assert.equal(r.warning, undefined, 'بيحذّر والنافذة كاملة: ' + r.warning);
-  assert.match(String(r.summary || ''), /تم العثور على 3 حركة/, 'الملخص الطبيعي اتغير: ' + r.summary);
+  assert.match(String(r.summary || ''), /تم العثور على 3 حركات/, 'الملخص الطبيعي اتغير: ' + r.summary);
 });
 
 await test('ضابط: حمولة قديمة بلا حقول المجموع ⇒ مفيش تحذير مخترع', async () => {

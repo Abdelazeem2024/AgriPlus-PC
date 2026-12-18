@@ -15,6 +15,7 @@ import { appAlert, appConfirm } from '../lib/dialogs';
 import { invoiceSaveGate } from '../lib/invoiceSaveGate';
 import { stockShortages, stockShortageWarning, futureStockShortages, futureStockWarning } from '../lib/stockShortage';
 import SearchSelect from '../components/SearchSelect';
+import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
 
 export default function NewInvoice() {
   const submitWrite = useWriteForm();
@@ -109,11 +110,11 @@ export default function NewInvoice() {
       return;
     }
     if (qty <= 0) {
-      appAlert('أدخل عدد العبوات المباعة');
+      appAlert(quantityProblemMessage('عدد العبوات المباعة', qty));
       return;
     }
     if (unitPrice < 0) {
-      appAlert('أدخل سعر البيع');
+      appAlert(priceProblemMessage('سعر البيع', unitPrice));
       return;
     }
     // تدقيق مستقل (١.٧.٣٤): كان هنا رفض بلا سؤال (`المخزون غير كافٍ`) — يعني المحل ما يقدرش
@@ -198,7 +199,7 @@ export default function NewInvoice() {
     // ما فيش فاتورة — مفيش مستند لعميل موقوف.
     const pickedCustomer = data.customers.find(c => c.id === customerId);
     if (discount < 0 || paidNow < 0) {
-      appAlert('لا يمكن إدخال قيم سالبة للخصم أو المبلغ المسدد');
+      appAlert(discount < 0 ? `الخصم سالب (${discount}) — الخصم ما يكونش بالسالب` : `المبلغ المسدد سالب (${paidNow}) — المبلغ ما يكونش بالسالب`);
       return;
     }
 

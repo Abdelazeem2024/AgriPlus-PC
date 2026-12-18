@@ -667,7 +667,8 @@ export default function OpeningInventoryModal(props: Props) {
 
     const opts = {
       title: `كشف بضاعة أول المدة — ${docToPrint.docNumber}`,
-      subtitle: `تاريخ الجرد: ${docToPrint.openingDate} | الحالة: ${docToPrint.status === 'approved' ? 'معتمد' : 'مسودة'}`,
+      subtitle: `تاريخ الجرد: ${formatDate(docToPrint.openingDate)} | الحالة: ${docToPrint.status === 'approved' ? 'معتمد' : 'مسودة'}`,
+      currency: data.settings.currency,
       companyName: data.settings.name,
       companyPhone: data.settings.phone,
       companyAddress: data.settings.address,
@@ -675,11 +676,12 @@ export default function OpeningInventoryModal(props: Props) {
       headers: ['#', 'الصنف', 'الوحدة', 'الكمية', 'سعر التكلفة', 'الإجمالي', 'الشركة', 'المندوب'],
       rows,
       totalsRowIndex: rows.length - 1,
+      totalsStartIndex: rows.length - 1,
       footerNote: `أُعد بواسطة: ${docToPrint.createdBy || 'مدير النظام'}${docToPrint.approvedBy ? ` | اعتمد بواسطة: ${docToPrint.approvedBy}` : ''}`
     };
 
     if (asPdf) {
-      await exportReportPdf(opts, `opening-inventory-${docToPrint.docNumber}.pdf`);
+      await exportReportPdf(opts, `بضاعة-أول-المدة-${docToPrint.docNumber}-${todayLocalDate()}.pdf`);
     } else {
       await printRtlReport(opts);
     }
@@ -979,7 +981,7 @@ export default function OpeningInventoryModal(props: Props) {
             <div className="min-w-0">
               <h3 className="text-lg font-bold truncate">بضاعة أول المدة — تأسيس المخزون الافتتاحي</h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                نظام مستقل محاسبياً لتسجيل بضاعة بداية النشاط دون إنشاء مديونية على المندوبين
+                بضاعة بداية النشاط — المسجّلة باسم مندوب دَين على المحل له
               </p>
             </div>
           </div>
@@ -1092,9 +1094,7 @@ export default function OpeningInventoryModal(props: Props) {
                   <Sparkles className="w-6 h-6 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                   <div>
                     <h4 className="text-xl font-bold">مرحباً بك في تأسيس بضاعة أول المدة</h4>
-                    <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
-                      تتيح لك هذه الشاشة إدخال جميع الأصناف والكميات الموجودة في مخزنك قبل بدء العمل على البرنامج، بأسلوب سهل يناسب الجميع دون تعقيد:
-                    </p>
+                    <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">أصناف وكميات المخزن قبل بدء العمل:</p>
                   </div>
                 </div>
 
@@ -1103,7 +1103,7 @@ export default function OpeningInventoryModal(props: Props) {
                     { num: '1', title: 'اختر طريقة الإدخال', desc: 'يدوي سريع، استيراد Excel/CSV، أو حسب الشركة والمندوب' },
                     { num: '2', title: 'سجّل الكمية والتكلفة', desc: 'مع دعم تعدد الدفعات بتكاليف مختلفة لكل صنف' },
                     { num: '3', title: 'راجع الأخطاء والتكرار', desc: 'تنبيه تلقائي للتكرارات والكميات الخاطئة قبل الترحيل' },
-                    { num: '4', title: 'اعتمد الرصيد نهائياً', desc: 'يُضاف للمخزون وتُحفظ طبقات الربح دون أي مديونية' }
+                    { num: '4', title: 'اعتمد الرصيد نهائياً', desc: 'يُضاف للمخزون وطبقات التكلفة، وباسم مندوب يُحسب دَينًا على المحل له' }
                   ].map(s => (
                     <div
                       key={s.num}
@@ -1183,7 +1183,7 @@ export default function OpeningInventoryModal(props: Props) {
                   <Building2 className="w-6 h-6 text-emerald-600" />
                   <p className="font-bold">التسجيل حسب الشركة والمندوب</p>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    رتّب الجرد بمجموعات الشركات والمندوبين دون تسجيل أي مديونية عليهم.
+                    رتّب الجرد بمجموعات الشركات والمندوبين — بضاعة المندوب دَين على المحل له.
                   </p>
                 </button>
               </div>
@@ -1473,7 +1473,7 @@ export default function OpeningInventoryModal(props: Props) {
                     <div className="flex items-center justify-between flex-wrap gap-2">
                       <p className="text-xs font-bold flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
                         <Building2 className="w-4 h-4 text-emerald-600" />
-                        <span>مصدر البضاعة (تنظيم فقط — لا يُسجّل كمديونية مالية)</span>
+                        <span>مصدر البضاعة (باسم مندوب = دَين على المحل له)</span>
                       </p>
                       <button
                         type="button"
@@ -2150,7 +2150,7 @@ export default function OpeningInventoryModal(props: Props) {
                       <p>• إضافة الكميات المعتمدة إلى رصيد كل صنف في المخزون.</p>
                       <p>• إنشاء طبقات تكلفة FIFO منفصلة لكل دفعة لحساب أرباح المبيعات بدقة.</p>
                       <p>• تسجيل حركة مخزنية مرجعية بعنوان &quot;رصيد افتتاحي – بضاعة أول المدة&quot;.</p>
-                      <p>• لن يتم إنشاء أي فاتورة شراء أو مديونية مالية على أي شركة أو مندوب.</p>
+                      <p>• لن يتم إنشاء فاتورة شراء؛ والبضاعة المسجّلة باسم مندوب تُحسب دَينًا على المحل له في رصيده وكشفه.</p>
                     </div>
 
                     {hasPassword && (

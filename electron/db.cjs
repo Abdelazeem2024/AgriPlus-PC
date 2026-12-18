@@ -29,6 +29,8 @@ let beforeSchemaMigrateHook = null;
 const CURRENT_SCHEMA_VERSION = '4';
 /** PC-031/PC-027: نتيجة آخر تحقق من ختم القاعدة (يتحسب عند الفتح وعند كل حفظ). */
 let dbSealStatus = { known: false, match: true };
+/** D1: نافذة تحميل حركات المخزون. الحفظ لا يجوز أن يفسّر غياب ما خارجها حذفاً. */
+const STOCK_MOVEMENT_LOAD_LIMIT = 10000;
 const PROFIT_SCRYPT_PARAMS = { N: 16384, r: 8, p: 1, keyLen: 32 };
 
 function setBeforeSchemaMigrateHook(fn) {
@@ -1115,6 +1117,9 @@ function normalizeLoadedAmounts(d) {
     s.items = normalizeItems(s.items);
   }
   for (const p of d.payments || []) p.amount = numKeepAmbiguous(p.amount);
+  // D5/D6: المصروفات كانت الجدول الوحيد بلا تطبيع مبلغ — «١٥٠٠» تفضل نصاً وnull يصل
+  // لعمود NOT NULL فيُبتلع في catch ويمسح الجدول. نفس قراءة باقي المبالغ بالحرف.
+  for (const e of d.expenses || []) e.amount = numKeepAmbiguous(e.amount);
   for (const l of d.inventoryLayers || []) {
     l.quantity = numKeepAmbiguous(l.quantity);
     // معاني الغياب في حقول الفلوس: غياب تكلفة الطبقة (null/غير رقم) معناها «تكلفة غير معروفة»
@@ -1309,9 +1314,21 @@ function otherProfileNoticeMessage(found) {
 let trialHighWaterMemory = null;
 
 /** آخر وقت شاف فيه الجهاز صف الترخيص — الوقت المرجعي لكشف رجوع الساعة (M-43/LIC-05). */
+function sharedLicenseDir() {
+  try {
+    return require('./sharedStateDir.cjs').sharedStateDir({
+      platform: process.platform, env: process.env, packaged: app.isPackaged === true
+    });
+  } catch { return null; }
+}
 function readLicenseLastSeen(database) {
   const db = database || initDatabase();
-  try { return db.prepare('SELECT last_seen_at FROM license WHERE id = 1').get()?.last_seen_at || null; } catch { return null; }
+  let fromDb = null;
+  try { fromDb = db.prepare('SELECT last_seen_at FROM license WHERE id = 1').get()?.last_seen_at || null; } catch { fromDb = null; }
+  // A7: الأحدث من صف القاعدة والسجل المشترك المختوم — استعادة قاعدة قديمة ما تنزّلش المرجع.
+  let fromRecord = null;
+  try { fromRecord = licenseRecord.read(app.getPath('userData'), sharedLicenseDir()).lastSeenAt || null; } catch { fromRecord = null; }
+  return licenseStateMod.maxLastSeenAt(fromDb, fromRecord);
 }
 
 /**
@@ -1321,12 +1338,21 @@ function touchLicenseLastSeen(nowMs, database) {
   const db = database || initDatabase();
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   try {
-    const prevRaw = db.prepare('SELECT last_seen_at FROM license WHERE id = 1').get()?.last_seen_at || null;
+    const prevRaw = readLicenseLastSeen(db);
     const prev = prevRaw ? Date.parse(prevRaw) : NaN;
     const best = Number.isFinite(prev) && prev > now ? prev : now;
-    if (prevRaw && Number.isFinite(prev) && prev === best) return prevRaw;
-    withSeal(db, () => db.prepare('UPDATE license SET last_seen_at = ? WHERE id = 1').run(new Date(best).toISOString()));
-    return new Date(best).toISOString();
+    const bestIso = new Date(best).toISOString();
+    const dbRaw = (() => { try { return db.prepare('SELECT last_seen_at FROM license WHERE id = 1').get()?.last_seen_at || null; } catch { return null; } })();
+    if (dbRaw !== bestIso) {
+      withSeal(db, () => db.prepare('UPDATE license SET last_seen_at = ? WHERE id = 1').run(bestIso));
+    }
+    // A7: نفس القيمة في السجل المشترك المختوم (برّه القاعدة) — ما بتنزلش هناك أبداً.
+    try {
+      const userData = app.getPath('userData');
+      const record = licenseRecord.read(userData, sharedLicenseDir());
+      licenseRecord.write(userData, { ...record, lastSeenAt: bestIso }, sharedLicenseDir());
+    } catch { /* صف القاعدة اتكتب؛ السجل هيتزامن في الإقلاع الجاي */ }
+    return bestIso;
   } catch { return null; }
 }
 
@@ -1362,18 +1388,21 @@ function persistTrialHighWater(database) {
 }
 
 /**
- * بوابة القفل لقرارات التصدير/الطباعة/النسخة الاحتياطية (حكم المالك 18:16):
- * «لا يستطيع أن يأخذ أي شيء، ولكن تظل صفحة الإعدادات تعمل حتى يستطيع التفعيل».
- * مقفول = التجربة/المدة خلصت، أو الجهاز محتاج تفعيل تاني بعد المهلة. `tampered` مش مقفول
- * (حكم 21:00: محل مدفوع بتعديل ملف ما يخسرش فواتيره)، و`unknown` المسموح مش مقفول.
+ * بوابة قفل الاستخدام (A2/A11، سياسة المالك المعتمدة ١٨ ديسمبر): انتهاء الترخيص يقفل
+ * الاستخدام والكتابة، وبيانات العميل مش مقفولة — التصدير والنسخة الاحتياطية مفتوحان
+ * دائماً (`canBackupExport`) في كل المسارات بلا استثناء.
  */
 function licenseGate() {
   let snap;
   try { snap = computeLicenseSnapshot(initDatabase()); } catch (e) {
-    return { state: 'unknown', canWrite: true, locked: false, message: (e && e.message) || '' };
+    return { state: 'unknown', canWrite: true, canBackupExport: licenseStateMod.canBackupExportFor('unknown'), locked: false, message: (e && e.message) || '' };
   }
+  // locked = قفل الاستخدام بس. التصدير حكمه canBackupExport (A11: مفتوح دائماً بسياسة المالك).
   const locked = snap.state === 'expired' || (snap.state === 'needs_reactivation' && snap.canWrite === false);
-  return { state: snap.state, canWrite: snap.canWrite !== false, locked, message: snap.stateMessage || '' };
+  return {
+    state: snap.state, canWrite: snap.canWrite !== false,
+    canBackupExport: snap.canBackupExport !== false, locked, message: snap.stateMessage || ''
+  };
 }
 
 function computeLicenseSnapshot(database) {
@@ -1471,9 +1500,14 @@ function computeLicenseSnapshot(database) {
     license.stateReasons = state.reasons || [];
     license.canRead = state.canRead;
     license.canWrite = state.canWrite;
+    license.canBackupExport = state.canBackupExport;
     license.codeStatus = built.codeStatus;
+    // A9: مصدر بصمة الجهاز للواجهة — تحذير تبديل القرص بيظهر بس لما المصدر disk-serial.
+    try { license.machineIdSource = (licenseMod.machineIdCandidates()[0] || {}).source || null; }
+    catch { license.machineIdSource = null; }
   } catch (e) {
     license.state = 'unknown';
+    license.canBackupExport = licenseStateMod.canBackupExportFor('unknown');
     license.stateMessage = 'تعذّر تحديد حالة الترخيص: ' + ((e && e.message) || 'خطأ غير معروف');
   }
   return license;
@@ -1496,13 +1530,25 @@ function writeLicenseRowFromPayload(database, lic) {
     ? licenseMod.isStoredLicenseValid(lic.licenseCode, currentMachineId)
     : { valid: false };
   if (!verified.valid) return false;
+  // A6: نفس مصدر المدة ونفس حساب الصف زي باقي المسارات (من التفعيل، بلا قص، وما بيقصّرش صفاً قائماً).
+  const activatedMs = lic.activatedAt ? Date.parse(String(lic.activatedAt)) : Date.now();
+  let prevMs = null, sameCode = false, storedActivatedMs = null;
+  try {
+    const prev = database.prepare('SELECT expires_at, activated_at, license_code FROM license WHERE id = 1').get();
+    prevMs = prev && prev.expires_at ? Date.parse(String(prev.expires_at)) : null;
+    storedActivatedMs = prev && prev.activated_at ? Date.parse(String(prev.activated_at)) : null;
+    sameCode = !!(prev && prev.license_code && lic.licenseCode && String(prev.license_code) === String(lic.licenseCode));
+  } catch { prevMs = null; storedActivatedMs = null; sameCode = false; }
+  const expiresAt = activationExpiry.expiryForRow(
+    verified, Number.isFinite(activatedMs) ? activatedMs : Date.now(),
+    { floorMs: prevMs, sameCode, storedActivatedMs });
   database.prepare(`UPDATE license SET activated=@activated, type=@type, machine_id=@machineId, expires_at=@expiresAt, activated_at=COALESCE(activated_at, @activatedAt), license_code=@licenseCode, hw_fingerprint=COALESCE(@hwFingerprint, hw_fingerprint) WHERE id=1`)
     .run({
       activated: 1,
       type: verified.type,
       machineId: currentMachineId,
       hwFingerprint: licenseMod.getHardwareFingerprint(),
-      expiresAt: verified.expiresAt || null,
+      expiresAt,
       // ١٢ ديسمبر (مراجعة عدائية): مسار حفظ الواجهة كان بيسيب `activated_at` = NULL لو الحمولة
       // مش حاملة تاريخ (و`COALESCE` بتحفظ الموجود). الصف السنوي كان بيطلع بانتهاء صح وتاريخ تفعيل
       // فاضي — وده بيدخل تعادل دمج النسخ كصف «بلا تاريخ» فيخسر قدام صف بنفس التاريخ. أول تفعيل
@@ -1856,6 +1902,28 @@ function resignDbSeal(database, opts) {
 function sealMismatchKnown() {
   return !!(dbSealStatus && dbSealStatus.known && dbSealStatus.match === false);
 }
+
+/**
+ * D2: «ختم معلّق» — بصمة القاعدة لا تطابق الختم، لكن توقيع الختم نفسه سليم.
+ * ده شكل قطع الكهرباء في نافذة الختم (القاعدة اتكتبت واتزامنت، والختم لسه قديماً)
+ * وشكل تعديل خارجي كمان — فالحفظ يقف، لكن فيه مسار إقرار: كلمة سر الأرباح + لقطة
+ * احتياطية + سطر تدقيق، وبعدها بس يُعاد الختم. توقيع ختم مزوّر (reason:'signature')
+ * مش ختم معلّق ولا يقبل إقراراً أبداً — ده عبث في الختم نفسه.
+ */
+function sealPendingInfo(status) {
+  const st = status || dbSealStatus;
+  if (!st || !st.known || st.match !== false) return null;
+  const forged = st.reason === 'signature';
+  return {
+    pendingSeal: !forged,
+    canAcknowledgeSeal: !forged,
+    sealForged: forged,
+    reason: String(st.reason || ''),
+    at: String(st.at || ''),
+    expected: String(st.expected || ''),
+    actual: String(st.actual || '')
+  };
+}
 function writeDbSeal(database) {
   // R-138: ختم مزوّر/تعديل خارجي معروف لا يُغسَل بختم جديد عند أي كتابة أو خروج.
   if (sealMismatchKnown()) return null;
@@ -2178,7 +2246,7 @@ function loadAllData() {
     try { return Number(database.prepare('SELECT COUNT(*) AS n FROM stock_movements').get()?.n || 0); }
     catch (e) { throw new Error('تعذّر عدّ حركات المخزون — لم تُفتح البيانات ناقصة بصمت: ' + String(e && e.message || e)); }
   })();
-  const stockMovements = database.prepare('SELECT * FROM stock_movements ORDER BY date DESC, rowid DESC LIMIT 10000').all().map(r => ({
+  const stockMovements = database.prepare(`SELECT * FROM stock_movements ORDER BY date DESC, rowid DESC LIMIT ${STOCK_MOVEMENT_LOAD_LIMIT}`).all().map(r => ({
     id: r.id, productId: r.product_id, productName: r.product_name, type: r.type,
     quantity: r.quantity, reference: r.reference || '', date: r.date, notes: r.notes || ''
   }));
@@ -2361,7 +2429,7 @@ function loadAllData() {
   return restoreRawTextOfMarks(normalizeLoadedAmounts({
     // PC-031/PC-027: تعديل من برّه البرنامج — الشاشة بتحذّر منه. `match:true` = سليم.
     externalModification: (dbSealStatus && dbSealStatus.known && dbSealStatus.match === false)
-      ? { detected: true, at: String(dbSealStatus.at || ''), expected: String(dbSealStatus.expected || ''), actual: String(dbSealStatus.actual || '') }
+      ? { detected: true, at: String(dbSealStatus.at || ''), expected: String(dbSealStatus.expected || ''), actual: String(dbSealStatus.actual || ''), ...sealPendingInfo(dbSealStatus) }
       : null,
     customers, representatives, products, invoices, collections, returns,
     stockReceipts, representativeReturns, payments, expenses, stockMovements,
@@ -2454,6 +2522,9 @@ function rowDescriptor(table, row) {
   if (table === 'invoices') {
     return 'الفاتورة رقم «' + String((row && row.number) || '') + '»' + (row && row.customerName ? ' للعميل ' + row.customerName : '');
   }
+  if (table === 'expenses') {
+    return 'المصروف' + (row && row.category ? ' «' + row.category + '»' : '');
+  }
   const kind = {
     customers: 'العميل', products: 'الصنف', representatives: 'المندوب', collections: 'التحصيل',
     returns: 'المرتجع', stockReceipts: 'استلام البضاعة', representativeReturns: 'مرتجع المندوب',
@@ -2542,16 +2613,18 @@ function damagedItemsRowLabel(t, row) {
 }
 
 const STORED_TABLE_COLUMNS = {
-  customers: ['id', 'created_at', 'updated_at'],
+  // D4/D6: sync_op_id وamount لازمين في لقطة المخزَّن — بهما نفرّق بين تعارض/تلف
+  // جديد يُرفض بالاسم، وصف قديم لم يتغيّر لا يقفل حفظ المحل كله (قاعدة AG-P1-12ح).
+  customers: ['id', 'created_at', 'updated_at', 'sync_op_id'],
   representatives: ['id', 'created_at', 'updated_at'],
-  products: ['id', 'created_at', 'updated_at'],
-  invoices: ['id', 'created_at', 'updated_at', 'number', 'items_json', 'date', 'customer_name'],
-  collections: ['id', 'created_at'],
-  returns: ['id', 'created_at'],
+  products: ['id', 'created_at', 'updated_at', 'sync_op_id'],
+  invoices: ['id', 'created_at', 'updated_at', 'number', 'items_json', 'date', 'customer_name', 'sync_op_id'],
+  collections: ['id', 'created_at', 'amount', 'sync_op_id'],
+  returns: ['id', 'created_at', 'sync_op_id'],
   stockReceipts: ['id', 'created_at'],
   representativeReturns: ['id', 'created_at'],
-  payments: ['id', 'created_at'],
-  expenses: ['id', 'created_at'],
+  payments: ['id', 'created_at', 'amount'],
+  expenses: ['id', 'created_at', 'amount'],
   inventoryLayers: ['id', 'created_at'],
   openingInventoryDocs: ['id', 'created_at'],
   openingInventoryAdjustments: ['id', 'created_at'],
@@ -2811,7 +2884,9 @@ function validateSavePayload(data, options = {}) {
   const storedRows = options.storedRows || {};
   const warnings = [];
   const fieldToColumn = { createdAt: 'created_at', updatedAt: 'updated_at', timestamp: 'timestamp' };
-  for (const table of SAVE_PAYLOAD_TABLES) {
+  // D5: المصروفات ليست في SAVE_PAYLOAD_TABLES (غيابها لا يرفض الحفظ)، لكن صفوفها
+  // الحاضرة تخضع لنفس فحص الصفوف — كانت تمرّ بلا أي فحص حتى تصطدم بعمود NOT NULL.
+  for (const table of [...SAVE_PAYLOAD_TABLES, 'expenses']) {
     if (!Array.isArray(data[table])) continue;
     const required = ROW_REQUIRED_FIELDS[table] || ['id'];
     const seen = new Set();
@@ -2949,6 +3024,92 @@ function validateSavePayload(data, options = {}) {
       }
     }
   }
+  // ── D5/D6: مبلغ إلزامي (تحصيل/دفعة مندوب/مصروف) — قراءة صارمة قبل أي حذف أو كتابة.
+  // المقروء («١٥٠٠»، «1,500») يُقبل ويُطبَّع رقماً، والغامض («1.500») يمشي على قاعدة
+  // الوسم القائمة. المرفوض: null/فارغ/غير مقروء/غير منتهٍ — بالعربية وبالاسم، والحفظ
+  // كله يقف فلا يُمسح جدول ولا يُكتب نصف الحمولة. صف قديم مخزَّن بنفس القيمة التالفة
+  // ولم يتغيّر لا يقفل المحل (AG-P1-12ح): يُبلَّغ تحذيراً ويبقى كما هو حتى يُصلَح.
+  // حقول «المجهول» المقصودة (تكلفة طبقة، totalValue، سعر شراء، رصيد افتتاحي، إجمالي
+  // فاتورة نصي محفوظ) ليست هنا: غيابها/نصها معنى مسمّى في باقي البرنامج، لا صفر صامت.
+  for (const table of ['collections', 'payments', 'expenses']) {
+    const rowsIn = (Array.isArray(data[table]) ? data[table] : []).filter((r) => r && typeof r === 'object');
+    for (const row of rowsIn) {
+      const raw = row.amount;
+      let problem = null;
+      if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+        problem = 'المبلغ ناقص (فارغ)';
+      } else if (typeof raw === 'number' && !Number.isFinite(raw)) {
+        problem = 'المبلغ ليس رقماً صالحاً';
+      } else if (typeof raw === 'string' && isUnreadableMoneyText(raw)) {
+        problem = 'المبلغ «' + raw.trim() + '» غير مقروء كرقم واحد';
+      } else if (typeof raw !== 'number' && typeof raw !== 'string') {
+        problem = 'المبلغ ليس رقماً';
+      }
+      if (!problem) continue;
+      const storedRow = storedRows[table] && row.id !== undefined ? storedRows[table].get(String(row.id)) : null;
+      const unchangedBad = !!storedRow && String(storedRow.amount ?? '') === String(raw ?? '');
+      const who = rowDescriptor(table, row) + (row.date ? ' بتاريخ ' + String(row.date).slice(0, 10) : '');
+      if (unchangedBad) {
+        warnings.push(who + ': ' + problem + ' كما هو مخزَّن من قبل — لم يتغيّر في هذا الحفظ، أصلحه من شاشة التعديل.');
+      } else {
+        refusals.push({
+          table, id: row.id || null, field: 'amount',
+          reason: who + ': ' + problem + ' — اكتب المبلغ رقماً واحداً ثم أعد المحاولة. لم يُحفظ شيء ولم يُمسح أي صف.'
+        });
+      }
+    }
+  }
+  // ── D4: وسم مزامنة واحد = صف واحد. `INSERT OR REPLACE` مع الفهرس الفريد كان يمسح
+  // الصف الأول صامتاً ويقول نجاح. الفحص هنا قبل الكتابة والرفض بالاسم، والكتابة نفسها
+  // صارت ON CONFLICT(id) فلا حذف خفي حتى لو فات الفحص شيء.
+  for (const table of ['customers', 'products', 'invoices', 'collections', 'returns']) {
+    const rowsIn = (Array.isArray(data[table]) ? data[table] : []).filter((r) => r && typeof r === 'object');
+    const byOp = new Map();
+    for (const row of rowsIn) {
+      const op = row.syncOpId === null || row.syncOpId === undefined ? '' : String(row.syncOpId).trim();
+      if (!op) continue;
+      if (!byOp.has(op)) byOp.set(op, []);
+      byOp.get(op).push(row);
+    }
+    const storedMap = storedRows[table] || new Map();
+    const storedByOp = new Map();
+    for (const st of storedMap.values()) {
+      const op = st && st.sync_op_id ? String(st.sync_op_id).trim() : '';
+      if (op && !storedByOp.has(op)) storedByOp.set(op, st);
+    }
+    for (const [op, group] of byOp) {
+      const ids = [...new Set(group.map((r) => String(r.id)))];
+      if (ids.length > 1) {
+        // زوج قديم مخزَّن كما هو (فهرس فريد تعذّر إنشاؤه أصلاً لوجوده): تحذير لا قفل.
+        const allStoredAsIs = ids.every((id) => {
+          const st = storedMap.get(id);
+          return st && String(st.sync_op_id || '').trim() === op;
+        });
+        const names = group.slice(0, 2).map((r) => rowDescriptor(table, r)).join(' و');
+        if (allStoredAsIs) {
+          warnings.push(names + ' يحملان وسم مزامنة واحداً من قبل — لم يتغيّر في هذا الحفظ، ويحتاج تصحيحاً من الدعم.');
+        } else {
+          for (const row of group) {
+            refusals.push({
+              table, id: row.id || null, field: 'syncOpId',
+              reason: names + ' يحملان وسم مزامنة واحداً — كل عملية مزامنة لها صف واحد، وحفظهما معاً كان سيمسح أحدهما. لم يُحفظ شيء؛ اتصل بالدعم وأعطهم الوسم ' + op + '.'
+            });
+          }
+        }
+        continue;
+      }
+      // تعارض مع صف مخزَّن خارج الحمولة: لو الجدول يُستبدل فالمخزَّن يُحذف قبل الكتابة
+      // ولا تعارض. غير كده الكتابة كانت ستصطدم بالفهرس الفريد أو تمسح الصف المخزَّن.
+      if (replaceTables.includes(table)) continue;
+      const clash = storedByOp.get(op);
+      if (clash && String(clash.id) !== ids[0]) {
+        refusals.push({
+          table, id: group[0].id || null, field: 'syncOpId',
+          reason: rowDescriptor(table, group[0]) + ' يحمل وسم مزامنة مستخدماً في صف محفوظ آخر — حفظه كان سيمسح الصف المحفوظ. لم يُحفظ شيء؛ اتصل بالدعم وأعطهم الوسم ' + op + '.'
+        });
+      }
+    }
+  }
   return { refusals, warnings };
 }
 
@@ -3054,8 +3215,11 @@ function saveAllData(data, options = {}) {
     const live = verifyDbSeal(initDatabase());
     dbSealStatus = live;
     if (live && live.known && live.match === false) {
-      const msg = 'البيانات اتغيّرت من برّه البرنامج (تعديل على ملف القاعدة بأداة تانية) — الحفظ اتوقف، ومفيش أي صف اتكتب. راجع التعديل أو استرجع نسخة احتياطية.';
-      return { success: false, externalModification: true, error: msg, message: msg };
+      const pending = sealPendingInfo(live);
+      const msg = pending && pending.pendingSeal
+        ? 'ختم القاعدة معلّق: البيانات على القرص أحدث من آخر ختم (قطع كهرباء أثناء الحفظ غالباً، أو تعديل من برّه البرنامج) — الحفظ متوقف ومفيش أي صف اتكتب. لو البيانات دي بتاعتك، أكّد بكلمة سر الأرباح من التنبيه؛ البرنامج هياخد لقطة احتياطية ويسجّل الإقرار قبل ما يفتح الحفظ.'
+        : 'البيانات اتغيّرت من برّه البرنامج (تعديل على ملف القاعدة بأداة تانية) — الحفظ اتوقف، ومفيش أي صف اتكتب. راجع التعديل أو استرجع نسخة احتياطية.';
+      return { success: false, externalModification: true, ...(pending || {}), error: msg, message: msg };
     }
   } catch { /* التحقق نفسه مش مانع للحفظ لو فشل لأي سبب تقني */ }
   // ١١ ديسمبر: علم محلي — الاستيراد بيبلّغ إن `trialStart` الجاي من الملف اتجاهل (مش بيتكتب).
@@ -3269,6 +3433,7 @@ function saveAllData(data, options = {}) {
   // AG-P1-2: ما خزّنه الحفظ فعلاً لكل فاتورة تغيّرت — يُجمع داخل المعاملة ويُرجَع مع النتيجة.
   const changedInvoices = [];
   let stockLedgerWrite = { written: 0 };
+  let stockMovementsPreservedBeyondWindow = 0;
   // AG-P2-20 (ب): كل رقم فاتورة تعذّر تخزينه كما وصل (فارغ، أو مأخوذ بصف آخر) يُسمّى هنا:
   // الرقم الذي كان، والرقم الذي أُعطي، والصف الذي أبقى الرقم. لا صف بلا رقم، ولا تغيير صامت.
   const invoiceNumberCorrections = [];
@@ -3280,8 +3445,7 @@ function saveAllData(data, options = {}) {
     if (replaceTables.includes('stockMovements') && hasTable('stockMovements')) database.exec('DELETE FROM stock_movements;');
     if (replaceTables.includes('auditLogs') && hasTable('auditLogs')) database.exec('DELETE FROM audit_logs;');
 
-    const insCustomer = database.prepare(`INSERT OR REPLACE INTO customers (id,sync_op_id,name,phone,address,region,notes,status,representative_id,opening_balance,opening_balance_date,created_at,updated_at)
-      VALUES (@id,@syncOpId,@name,@phone,@address,@region,@notes,@status,@representativeId,@openingBalance,@openingBalanceDate,@createdAt,@updatedAt)`);
+    const insCustomer = database.prepare(`INSERT INTO customers (id,sync_op_id,name,phone,address,region,notes,status,representative_id,opening_balance,opening_balance_date,created_at,updated_at) VALUES (@id,@syncOpId,@name,@phone,@address,@region,@notes,@status,@representativeId,@openingBalance,@openingBalanceDate,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET sync_op_id=excluded.sync_op_id, name=excluded.name, phone=excluded.phone, address=excluded.address, region=excluded.region, notes=excluded.notes, status=excluded.status, representative_id=excluded.representative_id, opening_balance=excluded.opening_balance, opening_balance_date=excluded.opening_balance_date, created_at=excluded.created_at, updated_at=excluded.updated_at`);
     for (const c of rows.customers) {
       insCustomer.run({
         id: c.id, syncOpId: (c && c.syncOpId) ? String(c.syncOpId) : '', name: c.name, phone: c.phone || '', address: c.address || '',
@@ -3302,8 +3466,7 @@ function saveAllData(data, options = {}) {
       });
     }
 
-    const insProduct = database.prepare(`INSERT OR REPLACE INTO products (id,sync_op_id,name,trade_name,active_ingredient,concentration,company,unit,purchase_price,sale_price,min_stock,current_stock,category,notes,created_at,updated_at)
-      VALUES (@id,@syncOpId,@name,@tradeName,@activeIngredient,@concentration,@company,@unit,@purchasePrice,@salePrice,@minStock,@currentStock,@category,@notes,@createdAt,@updatedAt)`);
+    const insProduct = database.prepare(`INSERT INTO products (id,sync_op_id,name,trade_name,active_ingredient,concentration,company,unit,purchase_price,sale_price,min_stock,current_stock,category,notes,created_at,updated_at) VALUES (@id,@syncOpId,@name,@tradeName,@activeIngredient,@concentration,@company,@unit,@purchasePrice,@salePrice,@minStock,@currentStock,@category,@notes,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET sync_op_id=excluded.sync_op_id, name=excluded.name, trade_name=excluded.trade_name, active_ingredient=excluded.active_ingredient, concentration=excluded.concentration, company=excluded.company, unit=excluded.unit, purchase_price=excluded.purchase_price, sale_price=excluded.sale_price, min_stock=excluded.min_stock, current_stock=excluded.current_stock, category=excluded.category, notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at`);
     for (const p of rows.products) {
       insProduct.run({
         id: p.id, syncOpId: (p && p.syncOpId) ? String(p.syncOpId) : '', name: p.name, tradeName: p.tradeName || '', activeIngredient: p.activeIngredient || '',
@@ -3316,7 +3479,7 @@ function saveAllData(data, options = {}) {
 
     // سجل المخزون: كل فرق بين المخزَّن قبل الحفظ وبعده بيتسجّل حركة. الرقم المخزَّن نفسه ما بيتغيّرش
     // هنا؛ إحنا بنسجّل اللي الحفظ عمله، فمجموع الحركات يفضل مساوي للمخزَّن.
-    // الصفوف بتتكتب دايماً (INSERT OR REPLACE)؛ الحذف بس هو اللي بيتوقف على استبدال الجدول.
+    // الصفوف بتتكتب دايماً (ON CONFLICT(id) — D4)؛ الحذف بس هو اللي بيتوقف على استبدال الجدول.
     if (hasTable('products')) {
       stockLedgerWrite = syncStore.recordStockDeltas(database, previousStockRows, rows.products, saveNow, {
         refId: String(options.action || ''),
@@ -3326,8 +3489,7 @@ function saveAllData(data, options = {}) {
 
     // AG-P1-2: كل فاتورة تغيّرت فعلاً، وبماذا خُزّنت. الشاشة تبني سطر التدقيق من هذا لا من حسابها.
     // (المصفوفة معرَّفة قبل المعاملة لتُرجَع مع النتيجة)
-    const insInvoice = database.prepare(`INSERT OR REPLACE INTO invoices (id,number,customer_id,customer_name,items_json,subtotal,discount,total,notes,date,created_at,updated_at,printed_at,sync_op_id)
-      VALUES (@id,@number,@customerId,@customerName,@itemsJson,@subtotal,@discount,@total,@notes,@date,@createdAt,@updatedAt,@printedAt,@syncOpId)`);
+    const insInvoice = database.prepare(`INSERT INTO invoices (id,number,customer_id,customer_name,items_json,subtotal,discount,total,notes,date,created_at,updated_at,printed_at,sync_op_id) VALUES (@id,@number,@customerId,@customerName,@itemsJson,@subtotal,@discount,@total,@notes,@date,@createdAt,@updatedAt,@printedAt,@syncOpId) ON CONFLICT(id) DO UPDATE SET number=excluded.number, customer_id=excluded.customer_id, customer_name=excluded.customer_name, items_json=excluded.items_json, subtotal=excluded.subtotal, discount=excluded.discount, total=excluded.total, notes=excluded.notes, date=excluded.date, created_at=excluded.created_at, updated_at=excluded.updated_at, printed_at=excluded.printed_at, sync_op_id=excluded.sync_op_id`);
     activeStoredInvoiceItems = storedInvoiceRows;
     try {
     for (const inv of invoiceRows) {
@@ -3498,8 +3660,7 @@ function saveAllData(data, options = {}) {
       activeStoredInvoiceItems = null;
     }
 
-    const insCol = database.prepare(`INSERT OR REPLACE INTO collections (id,customer_id,customer_name,amount,invoice_id,date,notes,created_at,sync_op_id)
-      VALUES (@id,@customerId,@customerName,@amount,@invoiceId,@date,@notes,@createdAt,@syncOpId)`);
+    const insCol = database.prepare(`INSERT INTO collections (id,customer_id,customer_name,amount,invoice_id,date,notes,created_at,sync_op_id) VALUES (@id,@customerId,@customerName,@amount,@invoiceId,@date,@notes,@createdAt,@syncOpId) ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id, customer_name=excluded.customer_name, amount=excluded.amount, invoice_id=excluded.invoice_id, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, sync_op_id=excluded.sync_op_id`);
     for (const c of rows.collections) {
       insCol.run({
         id: c.id, customerId: c.customerId || '', customerName: c.customerName || '', amount: c.amount,
@@ -3508,8 +3669,7 @@ function saveAllData(data, options = {}) {
       });
     }
 
-    const insRet = database.prepare(`INSERT OR REPLACE INTO returns (id,invoice_id,customer_id,customer_name,items_json,total,total_cost,cost_unknown,refund_amount,date,notes,created_at,sync_op_id)
-      VALUES (@id,@invoiceId,@customerId,@customerName,@itemsJson,@total,@totalCost,@costUnknown,@refundAmount,@date,@notes,@createdAt,@syncOpId)`);
+    const insRet = database.prepare(`INSERT INTO returns (id,invoice_id,customer_id,customer_name,items_json,total,total_cost,cost_unknown,refund_amount,date,notes,created_at,sync_op_id) VALUES (@id,@invoiceId,@customerId,@customerName,@itemsJson,@total,@totalCost,@costUnknown,@refundAmount,@date,@notes,@createdAt,@syncOpId) ON CONFLICT(id) DO UPDATE SET invoice_id=excluded.invoice_id, customer_id=excluded.customer_id, customer_name=excluded.customer_name, items_json=excluded.items_json, total=excluded.total, total_cost=excluded.total_cost, cost_unknown=excluded.cost_unknown, refund_amount=excluded.refund_amount, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, sync_op_id=excluded.sync_op_id`);
     for (const r of rows.returns) {
       insRet.run({
         id: r.id, invoiceId: r.invoiceId || '', customerId: r.customerId || '', customerName: r.customerName || '',
@@ -3528,13 +3688,13 @@ function saveAllData(data, options = {}) {
         const cancelInfo = (r.cancelled === true) ? migrateReturnMarkers(r.notes) : null;
         database.prepare('UPDATE returns SET cancelled = ?, cash_not_returned = ?, cancel_reason = ?, cancelled_at = ? WHERE id = ?')
           .run(r.cancelled === true ? 1 : 0,
-            // R-012 + مراجعة مستقلة: السقف بقيمة المستند (ملغي: total، حيّ: total−refund)
-            // لا بالمسترد الحالي وحده — تخفيض المسترد لصفر لا يمحو الكاش المحتجز عند الحفظ.
-            (() => { const c = moneyOrNull(r.cashNotReturned); const f = moneyOrNull(r.refundAmount); const t = moneyOrNull(r.total);
-              if (c == null) return null;
-              const cap = (t != null && t > 0) ? (r.cancelled === true ? t : Math.max(0, t - Math.max(0, f || 0)))
-                : (f == null ? c : Math.max(0, f));
-              return Math.min(Math.max(0, c), cap); })(),
+            // M3 (باند B2 — تغيير منفصل ومحدود): سقف الحفظ اتشال. الكاش المحتجز سقفه
+            // المسترد **الأصلي** قبل تعديل المرتجع، فمرتجع اتعدّل من ٤٠٠ لـ٢٠٠ ومسترده
+            // ٢٠٠ والعميل محتجز ٢٠٠ كان بيتمسح لصفر عند أي حفظ (total−refund = ٠).
+            // الحماية من التزوير مكانها القارئ (`cashKeptOf`): قيمة بلا وسم مطابق
+            // مسقوفة هناك، والوسم المطابق اللي الستور بيكتبه هو الدليل الصريح.
+            (() => { const c = moneyOrNull(r.cashNotReturned);
+              return c == null ? null : Math.max(0, c); })(),
             String((r.cancelReason || (cancelInfo && cancelInfo.reason) || '')), String((r.cancelledAt || (cancelInfo && cancelInfo.at) || '')),
             String(r.id));
       } catch { /* عمود قديم مش موجود؟ الترحيل بيضيفه */ }
@@ -3572,8 +3732,7 @@ function saveAllData(data, options = {}) {
     }
 
     try {
-      const insExp = database.prepare(`INSERT OR REPLACE INTO expenses (id,category,amount,date,notes,representative_id,representative_name,created_at,updated_at)
-        VALUES (@id,@category,@amount,@date,@notes,@representativeId,@representativeName,@createdAt,@updatedAt)`);
+      const insExp = database.prepare(`INSERT INTO expenses (id,category,amount,date,notes,representative_id,representative_name,created_at,updated_at) VALUES (@id,@category,@amount,@date,@notes,@representativeId,@representativeName,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET category=excluded.category, amount=excluded.amount, date=excluded.date, notes=excluded.notes, representative_id=excluded.representative_id, representative_name=excluded.representative_name, created_at=excluded.created_at, updated_at=excluded.updated_at`);
       for (const e of rows.expenses) {
         insExp.run({
           id: e.id, category: e.category || 'أخرى', amount: e.amount, date: e.date || saveDate,
@@ -3581,12 +3740,23 @@ function saveAllData(data, options = {}) {
           createdAt: e.createdAt || saveNow, updatedAt: e.updatedAt || ''
         });
       }
-    } catch { /* جدول مصروفات قديم غير موجود في نسخة مستعادة */ }
+    } catch (e) {
+      // D5: تضييق الـcatch — كان بيبتلع NOT NULL فيمسح الجدول (الـDELETE قبله) ويقول نجاح.
+      // الغياب الحقيقي للجدول وحده يُبتلع؛ أي خطأ تاني يرمي فيرتدّ الحفظ كله والجدول سليم.
+      if (!/no such table:\s*expenses/i.test(String(e && e.message || e))) {
+        throw new Error('تعذّرت كتابة المصروفات — لم يُحفظ شيء ولم يُمسح أي مصروف: ' + String(e && e.message || e));
+      }
+    }
 
     // قرار ١٤ ديسمبر (تعديل المرتجع / PC-104): حركات المخزون بتتكتب `INSERT OR IGNORE`، فحركة
     // المستند القديم كانت بتفضل على الرف بعد تعديله — مخزون بيساوي حركتين لمستند واحد.
     // القاعدة: أي حركة بتشاور على مستند **موجود في الحفظ ده** ومالهاش صف في الحركات الجديدة بتتشال.
     // (المستند المحذوف ليه مسار حذف خاص بيه؛ هنا بنلمّ أثر التعديل.)
+    // D1: التحميل بيجيب أحدث 10,000 حركة بس، فغياب حركة أقدم من الحمولة **مش حذف** —
+    // كان أول حفظ بعد تجاوز السقف بيمسح آلاف الحركات القديمة صامتاً (مقاس: 12,001 ⇒
+    // اتمسح 2,001). المنع في القاعدة نفسها: التنظيف يلمس بس حركات نافذة التحميل
+    // (نفس ترتيب loadAllData)، وكل ما خارجها محفوظ مهما غاب عن الحمولة. الحل الجذري
+    // changedDocIds لسه مطلوب عشان تعديل مستند قديم ينضّف حركته، لكن فقد البيانات وقف.
     try {
       const incomingMoveIds = new Set((rows.stockMovements || []).map(m => String(m.id)));
       const liveRefs = new Set([
@@ -3597,14 +3767,22 @@ function saveAllData(data, options = {}) {
         ...(rows.openingInventoryDocs || []).map(d => String(d.id))
       ]);
       if (liveRefs.size > 0) {
+        const loadedWindowIds = new Set(
+          database.prepare(`SELECT id FROM stock_movements ORDER BY date DESC, rowid DESC LIMIT ${STOCK_MOVEMENT_LOAD_LIMIT}`)
+            .all().map((r) => String(r.id))
+        );
         const delMove = database.prepare('DELETE FROM stock_movements WHERE id = ?');
         for (const row of database.prepare('SELECT id, reference FROM stock_movements').all()) {
           const ref = String(row.reference || '');
           if (!ref || incomingMoveIds.has(String(row.id))) continue;
-          if (liveRefs.has(ref)) delMove.run(row.id);
+          if (!liveRefs.has(ref)) continue;
+          if (loadedWindowIds.has(String(row.id))) delMove.run(row.id);
+          else stockMovementsPreservedBeyondWindow++;
         }
       }
-    } catch { /* لمس الحركات مش سبب لفشل الحفظ كله */ }
+    } catch (e) {
+      throw new Error('تعذّر تنظيف حركات المخزون — لم يُحفظ شيء: ' + String(e && e.message || e));
+    }
     const insMov = database.prepare(`INSERT OR IGNORE INTO stock_movements (id,product_id,product_name,type,quantity,reference,date,notes)
       VALUES (@id,@productId,@productName,@type,@quantity,@reference,@date,@notes)`);
     for (const m of rows.stockMovements) {
@@ -3882,6 +4060,9 @@ function saveAllData(data, options = {}) {
   foldWalIntoMainFile(db, 1);
 
   const warnings = [...validationWarnings];
+  if (stockMovementsPreservedBeyondWindow > 0) {
+    warnings.push(stockMovementsPreservedBeyondWindow + ' حركة مخزون أقدم من نافذة التحميل محفوظة في القاعدة كما هي — لم تُحذف لغيابها عن الحمولة.');
+  }
   if (ambiguousAtSave.length > 0) {
     const n = ambiguousAtSave.length;
     warnings.push(`${n === 1 ? 'صف واحد فيه مبلغ يحتمل قراءتين' : n + ' صفوف فيها مبالغ تحتمل قراءتين'} — حُفظت بالقراءة العشرية وعُلّمت للمراجعة`);
@@ -4010,7 +4191,7 @@ function saveAllData(data, options = {}) {
     writeDbSeal(initDatabase());
     dbSealStatus = { known: true, match: true };
   } catch { /* الختم مش سبب فشل حفظ */ }
-  return { success: true, keptTables, warnings, changedInvoices, writeRevision, ...(trialStartIgnored ? { trialStartIgnored: true } : {}), stockLedgerMovements: stockLedgerWrite.written, ...(invoiceNumberCorrections.length ? { invoiceNumberCorrections } : {}), ...(ambiguousRecords.length ? { moneyReview: ambiguousRecords } : {}), ...(moneyMarks.length ? { moneyMarks } : {}), ...(auditRowForResult ? { auditRow: auditRowForResult } : {}) };
+  return { success: true, keptTables, warnings, changedInvoices, writeRevision, ...(stockMovementsPreservedBeyondWindow > 0 ? { stockMovementsPreservedBeyondWindow } : {}), ...(trialStartIgnored ? { trialStartIgnored: true } : {}), stockLedgerMovements: stockLedgerWrite.written, ...(invoiceNumberCorrections.length ? { invoiceNumberCorrections } : {}), ...(ambiguousRecords.length ? { moneyReview: ambiguousRecords } : {}), ...(moneyMarks.length ? { moneyMarks } : {}), ...(auditRowForResult ? { auditRow: auditRowForResult } : {}) };
 }
 
 // قرار المالك (١٤ ديسمبر): **مفيش كلمة سر افتراضية**. أول فتح لصفحة الأرباح = تعيين إجباري.
@@ -4129,6 +4310,121 @@ function setProfitPassword(oldPassword, newPassword) {
   const hashed = hashProfitPassword(newPassword);
   withSeal(database, () => database.prepare('UPDATE settings SET profit_password = ? WHERE id = 1').run(hashed));
   return { success: true, hasProfitPassword: true };
+}
+
+/**
+ * D2: إقرار الختم المعلّق. الترتيب ملزم: (١) الختم معلّق فعلاً وتوقيعه سليم،
+ * (٢) كلمة سر الأرباح صحيحة (بنفس قفل المحاولات)، (٣) لقطة احتياطية مشفرة من
+ * الحالة كما هي قبل أي ختم جديد — لو فشلت اللقطة مفيش إقرار، (٤) سطر تدقيق في
+ * القاعدة نفسها، (٥) إعادة الختم والتحقق منه. أي فشل قبل الخطوة الأخيرة يسيب
+ * الحفظ مقفولاً كما كان، واللقطة (لو اتعملت) محفوظة واسمها في الرد.
+ */
+async function acknowledgePendingSeal(password) {
+  const database = initDatabase();
+  const live = verifyDbSeal(database);
+  dbSealStatus = live;
+  const pending = sealPendingInfo(live);
+  if (!pending) {
+    return { success: false, error: 'مفيش ختم معلّق — القاعدة مختومة وسليمة، ومفيش حاجة تتأكد.' };
+  }
+  if (!pending.canAcknowledgeSeal) {
+    return {
+      success: false, sealForged: true, pendingSeal: false, canAcknowledgeSeal: false,
+      error: 'توقيع ختم القاعدة نفسه غير سليم — ده مش قطع كهرباء ولا يقبل إقراراً. الحفظ يفضل متوقفاً؛ استرجع نسخة احتياطية أو اتصل بالدعم.'
+    };
+  }
+  if (writeLocked) {
+    return { success: false, pendingSeal: true, canAcknowledgeSeal: true, error: 'استعادة نسخة احتياطية جارية الآن. استنى لما تخلص وبعدها أكّد الختم.' };
+  }
+  const check = verifyProfitPassword(password);
+  if (!check.hasPassword) {
+    return {
+      success: false, pendingSeal: true, canAcknowledgeSeal: true, needsSetup: true,
+      error: 'عيّن كلمة مرور الأرباح أولاً، وبعدها أكّد الختم المعلّق بها — الإقرار من غير كلمة سر الأرباح ممنوع.'
+    };
+  }
+  if (!check.valid) {
+    return {
+      success: false, pendingSeal: true, canAcknowledgeSeal: true,
+      locked: !!check.locked, attemptsLeft: check.attemptsLeft, retryAfterMs: check.retryAfterMs || 0,
+      error: check.error || 'كلمة مرور الأرباح غير صحيحة — الختم لسه معلّق والحفظ لسه متوقف.'
+    };
+  }
+  // لقطة قبل الإقرار: أرشيف مشفر بمفتاح الجهاز في مجلد نسخ الأمان، زي نسخة ما قبل المسح.
+  let snapshotPath = '';
+  try {
+    const userDataDir = app.getPath('userData');
+    const safetyDir = path.join(userDataDir, 'safety-backups');
+    fs.mkdirSync(safetyDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    snapshotPath = path.join(safetyDir, `pre-seal-ack-${stamp}.agpbackup`);
+    const archiveMod = require('./backupArchive.cjs');
+    const keyInfo = require('./safetyKey.cjs').ensureSafetyKey(userDataDir);
+    const safetyRes = await archiveMod.createBackupArchive({
+      dbMod: module.exports,
+      licenseMod,
+      userDataDir,
+      appVersion: (() => { try { return app.getVersion(); } catch { return ''; } })(),
+      appInstallDir: (() => { try { return app.isPackaged ? path.dirname(app.getPath('exe')) : path.resolve(__dirname, '..'); } catch { return ''; } })()
+    }, {
+      destFilePath: snapshotPath,
+      password: (keyInfo && keyInfo.key) || '',
+      uiPreferences: {},
+      backupConfig: null,
+      isAuto: false,
+      reason: 'pre_seal_ack_safety'
+    });
+    if (!safetyRes || safetyRes.success !== true) {
+      throw new Error(String((safetyRes && safetyRes.error) || 'فشل إنشاء اللقطة'));
+    }
+    if (!fs.existsSync(snapshotPath) || fs.statSync(snapshotPath).size <= 0) throw new Error('اللقطة فارغة');
+    try { archiveMod.pruneSafetyBackups(safetyDir, { keep: archiveMod.SAFETY_KEEP, protect: [snapshotPath] }); } catch { /* التقليم لا يفشل الإقرار */ }
+  } catch (copyErr) {
+    console.error('[seal-ack] تعذّرت اللقطة الاحتياطية:', copyErr && copyErr.message ? copyErr.message : copyErr);
+    return {
+      success: false, pendingSeal: true, canAcknowledgeSeal: true,
+      error: 'تعذّر أخذ لقطة احتياطية قبل الإقرار، فالختم لسه معلّق والحفظ لسه متوقف ولم يتغيّر شيء. تأكد من مساحة القرص وإن مفيش نسخ احتياطي شغال، ثم أعد المحاولة.'
+    };
+  }
+  const auditId = (globalThis.crypto && globalThis.crypto.randomUUID
+    ? globalThis.crypto.randomUUID()
+    : 'aud-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+  const details = 'إقرار ختم معلّق بكلمة سر الأرباح — آخر ختم: ' + (pending.at || 'غير معروف')
+    + ' | بصمة الختم: ' + pending.expected.slice(0, 12)
+    + ' | بصمة القاعدة عند الإقرار: ' + pending.actual.slice(0, 12)
+    + ' | لقطة قبل الإقرار: ' + path.basename(snapshotPath);
+  try {
+    const tx = database.transaction(() => {
+      database.prepare('INSERT INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES (?,?,?,?,?,?)')
+        .run(auditId, 'seal-acknowledge', 'database', '', details, new Date().toISOString());
+      bumpWriteRevision(database, 'seal-acknowledge');
+    });
+    tx();
+    foldWalIntoMainFile(database, 1);
+    // الإقرار هو اللحظة الوحيدة اللي الختم المعلق بيُغسل فيها — وبعد اللقطة والتدقيق بس.
+    dbSealStatus = { known: false, match: true };
+    const seal = writeDbSeal(database);
+    const after = verifyDbSeal(database);
+    dbSealStatus = after;
+    if (!seal || !(after && after.known && after.match === true)) {
+      dbSealStatus = live;
+      return {
+        success: false, pendingSeal: true, canAcknowledgeSeal: true, snapshotPath, auditId,
+        error: 'اتاخدت اللقطة واتسجّل الإقرار، لكن إعادة ختم القاعدة فشلت — الحفظ لسه متوقف. أعد المحاولة أو اتصل بالدعم، واللقطة محفوظة.'
+      };
+    }
+  } catch (err) {
+    dbSealStatus = live;
+    console.error('[seal-ack] فشل الإقرار:', err && err.message ? err.message : err);
+    return {
+      success: false, pendingSeal: true, canAcknowledgeSeal: true, snapshotPath,
+      error: 'فشل إقرار الختم المعلّق — الحفظ لسه متوقف واللقطة الاحتياطية محفوظة. أعد المحاولة أو اتصل بالدعم.'
+    };
+  }
+  return {
+    success: true, pendingSeal: false, snapshotPath, auditId,
+    message: 'تم إقرار الختم المعلّق: اتاخدت لقطة احتياطية واتسجّل الإقرار في سجل التدقيق، والحفظ اشتغل من جديد.'
+  };
 }
 
 async function clearAllDataVerified(password) {
@@ -4411,23 +4707,42 @@ function exportJson() {
       return rest;
     })
   }));
+  const stripCostFields = (obj) => {
+    const { costAtSale, unitCost, cost, purchasePrice, ...rest } = obj || {};
+    return rest;
+  };
   const stripItemCosts = (rows) => (rows || []).map((row) => ({
     ...row,
     ...(row && row.totalCost !== undefined ? { totalCost: undefined } : {}),
     ...(row && row.totalValue !== undefined ? { totalValue: undefined } : {}),
-    items: Array.isArray(row && row.items) ? row.items.map((it) => {
-      const { costAtSale, unitCost, cost, purchasePrice, ...rest } = it || {};
-      return rest;
-    }) : row && row.items
+    // D3: إجمالي قيمة أول المدة تكلفة مجمّعة، وسطور المجموعات تحمل unitCost —
+    // الاتنين كانوا بيخرجوا في ملف النقل رغم إن بنود المستند نفسها منزوعة التكلفة.
+    ...(row && row.totalValuedAmount !== undefined ? { totalValuedAmount: undefined } : {}),
+    ...(row && Array.isArray(row.groups) ? {
+      groups: row.groups.map((g) => ({
+        ...(g || {}),
+        lines: Array.isArray(g && g.lines) ? g.lines.map(stripCostFields) : g && g.lines,
+        items: Array.isArray(g && g.items) ? g.items.map(stripCostFields) : g && g.items
+      }))
+    } : {}),
+    items: Array.isArray(row && row.items) ? row.items.map(stripCostFields) : row && row.items
   }));
   return JSON.stringify({
     ...full,
-    exportMeta: { kind: 'transfer-json', costsStripped: true, sensitive: false, safeMode: !!full.safeMode, exportedAt: new Date().toISOString() },
+    // D3 (قرار مالك): وضعان مسمّيان بس — «نسخة كاملة مشفرة تشمل كل شيء» (.agpbackup
+    // اليدوي) و«ملف نقل منزوع التكلفة» (JSON ده). الملف نفسه بيقول هو أي وضع.
+    exportMeta: {
+      kind: 'transfer-json', mode: 'transfer', label: 'ملف نقل منزوع التكلفة',
+      costsStripped: true, includesCosts: false, includesLicenseCode: false,
+      includesProfitPassword: false, sensitive: false,
+      safeMode: !!full.safeMode, exportedAt: new Date().toISOString()
+    },
     products: (full.products || []).map((pr) => ({ ...pr, purchasePrice: undefined })),
     returns: stripItemCosts(full.returns),
     stockReceipts: stripItemCosts(full.stockReceipts),
     representativeReturns: stripItemCosts(full.representativeReturns),
     openingInventoryDocs: stripItemCosts(full.openingInventoryDocs),
+    openingInventoryAdjustments: stripItemCosts(full.openingInventoryAdjustments),
     inventoryLayers: (full.inventoryLayers || []).map((l) => ({ ...l, unitCost: undefined })),
     invoices: invoicesForExport,
     license: licenseForExport,
@@ -6761,6 +7076,8 @@ module.exports = {
   writeMetaValueSealed,
   resignDbSeal,
   verifyDbSeal,
+  acknowledgePendingSeal,
+  sealPendingInfo: () => sealPendingInfo(dbSealStatus),
   allocateNextInvoiceNumber,
   loadAllData,
   saveAllData,

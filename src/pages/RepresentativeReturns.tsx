@@ -11,6 +11,7 @@ import { appAlert } from '../lib/dialogs';
 import SearchSelect from '../components/SearchSelect';
 import NumberInput, { readFieldMoney, fieldTextHint } from '../components/NumberInput';
 import { visibleNotes } from '../lib/returnCancel';
+import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
 
 /**
  * مرتجعات المندوبين:
@@ -74,7 +75,7 @@ export default function RepresentativeReturns() {
       return;
     }
     if (qty <= 0 || unitPrice < 0) {
-      appAlert('أدخل كمية وسعراً صالحين');
+      appAlert(qty <= 0 ? quantityProblemMessage('الكمية', qty) : priceProblemMessage('السعر', unitPrice));
       return;
     }
     // AGP-067 (مقاس المشرف ١١:٣١): النموذج كان بيعرض سعر وحدة يكتبه المحل، والستور بيسعّر السطر

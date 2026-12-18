@@ -54,7 +54,7 @@ test('الداشبورد بيقرا الحالة وبيعرض بانر — مش 
 test('«مفيش نسخة ولا مرة» ليها حالة على الشاشة — مش سكوت', () => {
   const src = fs.readFileSync(path.join(ROOT, 'src', 'pages', 'Dashboard.tsx'), 'utf8');
   assert.match(src, /data-backup-never="1"/, 'مفيش حالة لـ«ما اتعملتش نسخة ولا مرة»');
-  assert.match(src, /مفيش نسخة أمان لسه/, 'نص الحالة الأولى مش موجود');
+  assert.match(src, /مفيش نسخة أمان — الإعدادات/, 'نص الحالة الأولى مش موجود'); // B5: بلا شرح، عنوان قصير
   assert.match(src, /cfg\.lastBackupOk !== true && !cfg\.lastBackupAt/, 'الشرط مش مربوط بحالة «ما اتعملتش»');
 });
 

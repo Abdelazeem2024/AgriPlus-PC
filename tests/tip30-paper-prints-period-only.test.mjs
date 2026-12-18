@@ -66,7 +66,7 @@ test('الربط: صفحة التقارير بتبني الورقة من ملخ�
   assert.match(src, /costOfSales: Number\(periodProfitSummary\.cost \|\| 0\)/);
   // نفس الفلتر = نفس الرقم: سطر الشاشة بيقرأ من نفس مصدر الورقة، مش من ملخص كل الفترة
   assert.doesNotMatch(src, /Number\(profitSummary\.cost \|\| 0\)/, 'سطر الشاشة لسه بيقرأ ملخص كل الفترة');
-  assert.match(src, /تكلفة المبيعات: <span className="font-mono" dir="ltr">\{Number\(periodProfitSummary\.cost/);
+  assert.match(src, /تكلفة المبيعات: <span className="font-mono" dir="ltr">\{formatCurrency\(Number\(periodProfitSummary\.cost/);
 });
 
 console.log(`\n  النتيجة: ${passed} ناجحة، ${failed} فاشلة\n`);

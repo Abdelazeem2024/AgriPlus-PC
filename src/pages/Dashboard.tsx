@@ -3,7 +3,7 @@ import { liveReturns } from '../lib/returnCancel';
 import { useApp } from '../store/AppContext';
 import { formatCurrency, formatDate, todayLocalDate } from '../lib/utils';
 import { sumAmounts } from '../lib/amounts';
-import { getNetCollections, netCollectionsWarning, getCustomerBalance, getProfitSummary, collectCustomerUnreadableAmounts, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines } from '../lib/accounting';
+import { getNetCollections, netCollectionsWarning, getCustomerBalance, getProfitSummary, collectCustomerUnreadableAmounts, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines, getRepresentativeBalance } from '../lib/accounting';
 import { totalExpenses } from '../lib/expenses';
 import { cashKeptOf } from '../lib/returnCancel';
 import { whyCustomerBalance } from '../lib/whyBalance';
@@ -14,7 +14,7 @@ import { useEffect, useState } from 'react';
 import { allMoneyMarks } from '../lib/moneyMarks';
 
 export default function Dashboard() {
-  const { data, resolveMoneyMark } = useApp();
+  const { data, resolveMoneyMark, trialDaysLeft } = useApp();
 
   // ص8: فشل النسخ التلقائي كان بيتكتب في اللوج وبس — المحل يمشي شهور بلا نسخة وهو مش دايري.
   // الحالة بتتخزَّن في إعداد النسخ (backup.cjs) والداشبورد بيقراها من نفس القناة اللي الإعدادات بتقراها.
@@ -97,6 +97,13 @@ export default function Dashboard() {
     .filter(r => r.balance > 0)
     .sort((a, b) => b.balance - a.balance);
   const totalDebt = Math.round(debtorRows.reduce((s, r) => s + r.balance, 0) * 100) / 100;
+  // M4: المستحق للمندوبين على المحل (يشمل بضاعة أول المدة باسمهم) من نفس دالة الرصيد.
+  const repPayableRows = data.representatives
+    .map(r => ({ rep: r, ...getRepresentativeBalance(r.id, data) }))
+    .filter(r => r.balance > 0)
+    .sort((a, b) => b.balance - a.balance);
+  const totalRepPayables = Math.round(repPayableRows.reduce((s, r) => s + r.balance, 0) * 100) / 100;
+  const repUnknownOpeningLines = repPayableRows.reduce((s, r) => s + r.unknownOpeningLines, 0);
   // AG-P2: الرصيد استبعد صفوفاً مبالغها غير مقروءة، فالبطاقة تقول كم استبعدت ونطاقها
   const debtUnreadable = data.customers.reduce((acc, c) => {
     const u = collectCustomerUnreadableAmounts(c, data);
@@ -110,6 +117,12 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-6">
+      {/* عدّاد التجربة أعلى الشاشة الرئيسية بالنص المطلوب حرفياً، بينقص يومياً من trialDaysLeft. */}
+      {!data.license?.activated && trialDaysLeft > 0 && (
+        <div data-trial-countdown="1" className="text-center text-sm font-bold bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200 rounded-2xl px-4 py-2">
+          {`متبقي ${trialDaysLeft} يوم تجريبي`}
+        </div>
+      )}
       {(() => {
         const marks = allMoneyMarks(data);
         if (marks.length === 0) return null;
@@ -167,9 +180,33 @@ export default function Dashboard() {
           </div>
         )}
       </div>
+      <div className="bg-surface rounded-2xl shadow-soft border border-slate-100 dark:border-slate-700 p-4" data-rep-payables="1">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <h3 className="font-bold flex items-center gap-2"><UserCheck className="w-4 h-4 text-orange-500" /> المستحق للمندوبين على المحل</h3>
+          <div className="text-sm text-slate-500">
+            {repPayableRows.length} مندوب لهم رصيد — الإجمالي <span className="font-bold text-orange-600 dark:text-orange-400 tabular-nums">{formatCurrency(totalRepPayables)}</span>
+          </div>
+        </div>
+        {repUnknownOpeningLines > 0 && (
+          <p className="text-xs text-amber-700 dark:text-amber-400 mt-2">
+            الرقم مش شامل {repUnknownOpeningLines} سطر بضاعة أول مدة بتكلفة غير معروفة.
+          </p>
+        )}
+        {repPayableRows.length === 0 ? (
+          <p className="text-sm text-slate-400 mt-2">لا مستحق لمندوب على المحل</p>
+        ) : (
+          <div className="mt-2 divide-y divide-slate-100 dark:divide-slate-700">
+            {repPayableRows.slice(0, 8).map(r => (
+              <div key={r.rep.id} className="py-1.5 flex items-center justify-between gap-2 text-sm">
+                <Link to={`/representatives/${r.rep.id}/statement`} className="font-medium text-secondary">{r.rep.name}</Link>
+                <span className="font-bold tabular-nums text-orange-600 dark:text-orange-400">{formatCurrency(r.balance)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
       <div>
         <h2 className="text-2xl font-bold text-slate-800 dark:text-white">لوحة التحكم</h2>
-        <p className="text-slate-500 dark:text-slate-400 text-sm mt-1">نظرة عامة على كل الفترة المسجّلة — والأرقام تحت البطاقات تخص اليوم</p>
         {/* تدقيق مستقل (١.٧.٣٦): كان العنوان بيقول «نشاطك اليوم» والبطاقات بتحسب كل الفترة
             (مقيس: ١٧٠٠ بدل ١٥٧٠ لما فيه فاتورة قديمة). العنوان بقى صادقاً، وأرقام اليوم بقت
             سطراً مستقلاً محسوباً بتاريخ اليوم المحلي. */}
@@ -199,7 +236,7 @@ export default function Dashboard() {
       {neverBackedUp && !backupFailure && (
         <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-600 rounded-2xl p-3" data-backup-never="1">
           <p className="text-slate-700 dark:text-slate-200 text-sm">
-            مفيش نسخة أمان لسه — ظبّطها من الإعدادات ← النسخ الاحتياطي، عشان لو حصل حاجة للجهاز الشغل ما يضيعش.
+            مفيش نسخة أمان — الإعدادات ← النسخ الاحتياطي.
           </p>
         </div>
       )}
@@ -210,7 +247,7 @@ export default function Dashboard() {
             آخر نسخة أمان فشلت — {formatDate(String(backupFailure.at).slice(0, 10))}{backupFailure.reason ? ` — ${backupFailure.reason}` : ''}
           </p>
           <p className="text-amber-700 dark:text-amber-400 text-xs mt-1">
-            النسخ التلقائي بيشتغل في الخلفية؛ آخر محاولة ما كملتش. افتح الإعدادات ← النسخ الاحتياطي واعمل نسخة بيدك لحد ما السبب يتصلح.
+            آخر نسخة تلقائية لم تكتمل — اعمل نسخة يدوية من الإعدادات.
           </p>
         </div>
       )}

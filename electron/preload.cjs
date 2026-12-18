@@ -55,6 +55,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   authVerifyProfitPassword: (password) => ipcRenderer.invoke('auth-verify-profit-password', password),
   authSetProfitPassword: (oldPassword, newPassword) => ipcRenderer.invoke('auth-set-profit-password', oldPassword, newPassword),
   authClearAllData: (password) => ipcRenderer.invoke('auth-clear-all-data', password),
+  // D2: إقرار الختم المعلّق (قطع كهرباء) بكلمة سر الأرباح — لقطة وتدقيق في القاعدة.
+  dbAcknowledgePendingSeal: (password) => ipcRenderer.invoke('db-acknowledge-pending-seal', password),
 
   // ١٢ ديسمبر (قارئ L): إشعار تغيّر البيانات من نافذة تانية — الشاشة بتعيد التحميل بدل ما تفضل
   // على رقم قديم للأبد (خطر إدخال مزدوج).

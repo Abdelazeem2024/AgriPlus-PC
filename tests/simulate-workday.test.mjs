@@ -196,7 +196,11 @@ console.log('   تاريخ مستقبلي: saved=' + okFuture + ' · ' + (alerts
 
 console.log('\n٩) فاتورة بخصم فاتورة ٥٠ وخصم سطر ٢٠ · ودفعة جزئية ٤٠٠ على ٦٠٠');
 let okDisc = null, okPartial = null;
-await act(async () => { okDisc = await api.addInvoice({ customerId: 'c2', customerName: 'عميل آجل', items: [{ productId: 'p1', productName: 'صنف أ', quantity: 2, unitPrice: 300, discount: 20, total: 580 }], subtotal: 600, discount: 50, total: 550, notes: 'خصم فاتورة وسطر', date: '2026-12-06' }, 0); });
+let okLineDisc = null;
+await act(async () => { okLineDisc = await api.addInvoice({ customerId: 'c2', customerName: 'عميل آجل', items: [{ productId: 'p1', productName: 'صنف أ', quantity: 2, unitPrice: 300, discount: 20, total: 580 }], subtotal: 600, discount: 50, total: 550, notes: 'خصم سطر ضمني', date: '2026-12-06' }, 0); });
+await wait();
+must('M5: خصم سطر ضمني اترفض صراحة وما اتبدلش صامتًا', okLineDisc === false);
+await act(async () => { okDisc = await api.addInvoice({ customerId: 'c2', customerName: 'عميل آجل', items: [{ productId: 'p1', productName: 'صنف أ', quantity: 2, unitPrice: 300, total: 600 }], subtotal: 600, discount: 50, total: 550, notes: 'خصم فاتورة', date: '2026-12-06' }, 0); });
 await wait();
 await act(async () => { okPartial = await api.addInvoice({ customerId: 'c2', customerName: 'عميل آجل', items: [{ productId: 'p2', productName: 'صنف ب', quantity: 2, unitPrice: 300, total: 600 }], subtotal: 600, discount: 0, total: 600, notes: '', date: '2026-12-07' }, 400); });
 await wait();

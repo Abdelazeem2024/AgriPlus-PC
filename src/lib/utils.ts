@@ -20,7 +20,17 @@ const MONEY_FMT = new Intl.NumberFormat('en-US', {
   maximumFractionDigits: 2
 });
 
-export function formatMoney(amount: number | null | undefined, currency = 'ج.م'): string {
+// عملة المحل الحالية — بتتظبط من إعدادات المحل (Layout) مرة، وكل مبلغ بلا عملة صريحة
+// بيقراها من هنا بدل الافتراضي، فمحل عملته «ر.س» ما يشوفش «ج.م» في أي سطح.
+let currentShopCurrency = 'ج.م';
+export function setCurrentShopCurrency(currency?: string | null): void {
+  const c = typeof currency === 'string' ? currency.trim() : '';
+  currentShopCurrency = c || 'ج.م';
+}
+export function getCurrentShopCurrency(): string { return currentShopCurrency; }
+
+export function formatMoney(amount: number | null | undefined, currency?: string): string {
+  if (currency === undefined) currency = currentShopCurrency;
   // `Number(null) === 0` — فـ`null` كان بيطبع «0.00 ج.م» ويقول للمحاسب إن المجهول صفر معروف.
   // الغياب (null/undefined) مجهول زي NaN بالظبط، والصفر الحقيقي (0) يفضل صفر.
   if (amount === null || amount === undefined) {

@@ -7,6 +7,7 @@ import { includesArabic, formatRemainingDaysAr } from '../lib/utils';
 import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
 import { fetchAnnouncements, type Announcement } from '../lib/announcements';
 import { getDesktopUpdates, type UpdateState } from '../lib/desktopUpdates';
+import { notifyNewArrivals } from '../lib/notificationSound';
 
 interface SearchResult {
   id: string;
@@ -34,12 +35,25 @@ export default function TopBar() {
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   useEffect(() => {
     let alive = true;
-    fetchAnnouncements().then(list => { if (alive) setAnnouncements(list); }).catch(() => {});
+    fetchAnnouncements().then(list => {
+      if (!alive) return;
+      setAnnouncements(list);
+      // F-sound: إعلان جديد بس بيصوّت، مرة واحدة، ولا تكرار عند كل فتح.
+      notifyNewArrivals(list.map(a => 'ann:' + a.id));
+    }).catch(() => {});
     const updates = getDesktopUpdates();
     let off: (() => void) | undefined;
     if (updates) {
-      updates.state().then(st => { if (alive) setUpdateState(st); }).catch(() => {});
-      off = updates.onState(st => { if (alive) setUpdateState(st); });
+      const onUpdate = (st: UpdateState) => {
+        if (!alive) return;
+        setUpdateState(st);
+        // F-sound: تحديث جديد بس بيصوّت (معرّفه النسخة)، ولا تكرار لنفس النسخة.
+        if ((st.phase === 'available' || st.phase === 'ready') && st.version) {
+          notifyNewArrivals(['update:' + st.version]);
+        }
+      };
+      updates.state().then(onUpdate).catch(() => {});
+      off = updates.onState(onUpdate);
     }
     return () => { alive = false; if (off) off(); };
   }, []);
@@ -263,6 +277,10 @@ export default function TopBar() {
               )}
               {announcements.map(a => (
                 <div key={a.id} className="px-4 py-2.5 text-xs border-b border-slate-50 dark:border-slate-800">
+                  {a.imageUrl && (
+                    <img src={a.imageUrl} alt="" loading="lazy" referrerPolicy="no-referrer"
+                      className="w-full rounded-xl mb-2 object-cover max-h-40" />
+                  )}
                   <span className="font-bold block">{a.title}</span>
                   {a.body && <span className="text-slate-500 block mt-0.5">{a.body}</span>}
                   {a.date && <span className="text-[10px] text-slate-400">{a.date}</span>}

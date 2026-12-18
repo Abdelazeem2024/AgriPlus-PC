@@ -9,7 +9,7 @@ import type {
   Payment,
   Collection
 } from '../types';
-import { generateId, roundMoney, todayLocalDate } from './utils';
+import { generateId, roundMoney, todayLocalDate, formatMoney } from './utils';
 import { readOpeningLineCost } from './lineCost';
 import { toAmount, sumAmounts, isAmountUnreadable, isAmountMissing } from './amounts';
 import { liveReturns, cashKeptByCustomer, cashKeptOf } from './returnCancel';
@@ -24,6 +24,7 @@ export interface AccountingDataSlice {
   representativeReturns?: RepresentativeReturn[];
   payments: Payment[];
   representatives?: any[];
+  openingInventoryDocs?: any[];
 }
 
 /**
@@ -309,8 +310,57 @@ export function getStockReceiptValue(rec: StockReceipt, products: Product[] = []
 }
 
 /**
+ * M4 (قرار المالك ١٨ ديسمبر): بضاعة أول المدة المسجّلة باسم مندوب شركة = بضاعة اشتراها
+ * المحل منه ولم يدفعها بعد ⇒ قيمتها **دَين على المحل للمندوب/الشركة**، لا مجرد اسم تنظيمي.
+ * الرقم مشتق من مستندات أول المدة المعتمدة نفسها (مصدر واحد): تعديل السطر أو حذفه أو
+ * إلغاء اعتماد المستند أو نقله لمندوب آخر يحرّك كل الأسطح معاً، والتصدير/الاستيراد يحمله
+ * مع المستند، ولا ازدواج مع فواتير الاستلام (مستندات منفصلة). المسودة لا تُنشئ دَيناً،
+ * والسطر بلا مندوب لا يُحمَّل على أحد، والسطر مجهول التكلفة يُعدّ ويُسمّى ولا يدخل بقيمة مخترعة.
+ */
+export function getRepresentativeOpeningStock(repId: string, data: { openingInventoryDocs?: any[]; products?: any[] }) {
+  const docs: Array<{
+    docId: string; docNumber: string; openingDate: string;
+    value: number; units: number; lines: number;
+    unknownLines: number; unknownNames: string[]; items: any[];
+  }> = [];
+  let value = 0, units = 0, lines = 0, unknownLines = 0;
+  const unknownNames: string[] = [];
+  for (const d of data.openingInventoryDocs || []) {
+    if (d?.status && d.status !== 'approved') continue;
+    const items = (d?.items || []).filter((it: any) => String(it?.representativeId || '').trim() === String(repId));
+    if (!items.length) continue;
+    let docValue = 0, docUnits = 0, docUnknown = 0;
+    const docUnknownNames: string[] = [];
+    for (const it of items) {
+      const qty = toAmount(it?.quantity);
+      docUnits += qty;
+      const cost = readOpeningLineCost(it);
+      if (cost.kind === 'number') {
+        docValue += qty * cost.value;
+      } else {
+        docUnknown += 1;
+        const name = String(it?.productName || '').trim()
+          || String((data.products || []).find((x: any) => x && String(x.id) === String(it?.productId || ''))?.name || '').trim()
+          || String(it?.productId || '') || 'بند بلا صنف';
+        if (!docUnknownNames.includes(name)) docUnknownNames.push(name);
+        if (!unknownNames.includes(name)) unknownNames.push(name);
+      }
+    }
+    docs.push({
+      docId: String(d?.id || ''), docNumber: String(d?.docNumber || ''),
+      openingDate: String(d?.openingDate || d?.date || '').slice(0, 10),
+      value: roundMoney(docValue), units: docUnits, lines: items.length,
+      unknownLines: docUnknown, unknownNames: docUnknownNames, items
+    });
+    value += docValue; units += docUnits; lines += items.length; unknownLines += docUnknown;
+  }
+  return { value: roundMoney(value), units, lines, unknownLines, unknownNames, docs };
+}
+
+/**
  * رصيد المندوب (موجب = مستحق للمندوب على المحل)
- * المعادلة الموحدة: البضاعة المستلمة - مرتجعات المندوب - المدفوعات
+ * المعادلة الموحدة: الرصيد الافتتاحي + بضاعة أول المدة باسمه (دَين على المحل، M4)
+ * + البضاعة المستلمة - مرتجعات المندوب - المدفوعات
  */
 export function getRepresentativeBalance(repId: string, data: AccountingDataSlice) {
   const receipts = (data.stockReceipts || []).filter(s => s.representativeId === repId);
@@ -328,16 +378,22 @@ export function getRepresentativeBalance(repId: string, data: AccountingDataSlic
   // N2-17: رصيد افتتاحي للمندوب/المورد (موجب = مستحق له على المحل).
   const repRow = ((data as any).representatives || []).find((r: any) => String(r?.id || '') === String(repId));
   const openingBalance = roundMoney(toAmount(repRow?.openingBalance));
+  // M4: بضاعة أول المدة باسم المندوب دَين على المحل له — من المستندات المعتمدة مباشرة.
+  const openingStock = getRepresentativeOpeningStock(repId, data);
 
   return {
     receivedValue: roundMoney(receivedValue),
+    openingStockValue: openingStock.value,
+    openingStockUnits: openingStock.units,
+    unknownOpeningLines: openingStock.unknownLines,
+    unknownOpeningNames: openingStock.unknownNames,
     unknownReceipts: receivedValues.filter((v) => typeof v !== 'number').length,
     unknownReturns: returnedValues.filter((v) => typeof v !== 'number').length,
     unknownPayments,
     openingBalance,
     returnedValue: roundMoney(returnedValue),
     paid: roundMoney(paid),
-    balance: roundMoney(openingBalance + receivedValue - returnedValue - paid)
+    balance: roundMoney(openingBalance + openingStock.value + receivedValue - returnedValue - paid)
   };
 }
 
@@ -945,7 +1001,7 @@ export function creditBalanceCause(input: {
   const collections = input.collections || [];
   const orphans = collections.filter((c: any) => c && c.invoiceId && !invoiceIds.has(String(c.invoiceId)));
   const orphanValue = roundMoney(orphans.reduce((sum: number, c: any) => sum + toAmount(c.amount), 0));
-  const money = (n: number) => n.toFixed(2);
+  const money = (n: number) => formatMoney(n);
   if (orphans.length > 0) {
     return {
       text: `سبب الرصيد الدائن: ${orphans.length === 1 ? 'تحصيل واحد' : orphans.length === 2 ? 'تحصيلان' : orphans.length + ' تحصيلات'} مربوط بفاتورة اتحذفت (بقيمة ${money(orphanValue)}) — التحصيل فضل والفاتورة اتشالت، فالمحل بقى مدين للعميل. راجع سجل الحذف.`,
@@ -1731,6 +1787,279 @@ export function restoreConsumedLayers(
   return { layers: out, restored: Math.round(restored * 10000) / 10000 };
 }
 
+/**
+ * M1/M2 (مراجعة خارجية ١٨ ديسمبر، وقرار المالك على الهاتف): اتفاقية توزيع المرتجع مسمّاة —
+ * **العجز (بيع فوق المخزون) أولًا، ثم أجزاء التكلفة المجهولة، ثم أجزاء `consumedLayers`
+ * المعروفة بترتيب استهلاكها الأصلي (الأقدم أولًا)**. التوزيع تراكمي: دفتر المرتجعات السابقة
+ * على سطر الفاتورة (`ledger` بفهرس السطر) هو الإزاحة، فمرتجعان جزئيان بيكملوا بعض ولا
+ * يعيدان تخصيص نفس الوحدة. كل جزء بيحمل هويته (طبقة/استلام/تاريخ/تكلفة) عشان الوحدة
+ * ترجع لطبقتها الأصلية، وجزء العجز مالوش طبقة أصلًا فما بيخلقش قيمة على الرف.
+ */
+export interface ReturnCostPart {
+  quantity: number;
+  unitCost: number | null;
+  unknown?: boolean;
+  estimated?: boolean;
+  shortfall?: boolean;
+  layerCostUnknown?: boolean;
+  layerId?: string;
+  receiptId?: string;
+  date?: string;
+  seq?: number;
+  invoiceLineIndex?: number;
+}
+
+const roundQty4 = (n: number) => Math.round((Number(n) || 0) * 10000) / 10000;
+
+/** شرائح سطر فاتورة واحدة بترتيب اتفاقية المرتجع (عجز ← مجهول ← معروف بترتيب الاستهلاك). */
+export function returnSegmentsForLine(line: any, invoiceLineIndex: number, invoiceDate = ''): ReturnCostPart[] {
+  const qty = Math.max(0, toAmount(line?.quantity));
+  if (!(qty > 0)) return [];
+  const shortfall = Math.min(qty, Math.max(0, toAmount(line?.stockShortfall)));
+  const unknownQtyField = Math.min(qty, Math.max(0, toAmount(line?.unknownQty)));
+  const consumed = (Array.isArray(line?.consumedLayers) ? line.consumedLayers : [])
+    .filter((p: any) => p && toAmount(p.quantity) > 0);
+  const consumedQty = consumed.reduce((s: number, p: any) => s + toAmount(p.quantity), 0);
+  const knownConsumedValue = consumed
+    .filter((p: any) => p.costUnknown !== true && toAmount(p.unitCost) > 0)
+    .reduce((s: number, p: any) => s + toAmount(p.quantity) * toAmount(p.unitCost), 0);
+  const lineCost = toAmount(line?.costAtSale);
+  // تكلفة وحدة العجز التقديرية = الباقي من قيمة السطر بعد أجزائه المعروفة (سعر وقت البيع
+  // اللي اتقيّم بيه العجز أصلًا)، لا متوسط السطر كله.
+  let shortfallUnitCost: number | null = null;
+  if (shortfall > 0 && lineCost > 0) {
+    const residual = (qty * lineCost - knownConsumedValue) / shortfall;
+    if (residual > 0.000001) shortfallUnitCost = Math.round(residual * 10000) / 10000;
+  }
+  const unknownSegments: ReturnCostPart[] = [];
+  const knownSegments: ReturnCostPart[] = [];
+  if (shortfall > 0) {
+    unknownSegments.push({
+      quantity: shortfall, unitCost: shortfallUnitCost, shortfall: true,
+      estimated: shortfallUnitCost !== null, unknown: shortfallUnitCost === null,
+      invoiceLineIndex
+    });
+  }
+  for (const part of consumed) {
+    const unitCost = toAmount(part.unitCost);
+    const layerUnknown = part.costUnknown === true || !(unitCost > 0);
+    const future = (part as any).futureStock === true;
+    const seg: ReturnCostPart = {
+      quantity: toAmount(part.quantity),
+      unitCost: unitCost > 0 ? unitCost : null,
+      unknown: layerUnknown || future,
+      layerCostUnknown: layerUnknown,
+      ...(String(part.layerId || '') ? { layerId: String(part.layerId) } : {}),
+      ...(String(part.receiptId || '') ? { receiptId: String(part.receiptId) } : {}),
+      date: String(part.date || invoiceDate || ''),
+      ...(typeof part.seq === 'number' ? { seq: part.seq } : {}),
+      invoiceLineIndex
+    };
+    (seg.unknown ? unknownSegments : knownSegments).push(seg);
+  }
+  const accounted = consumedQty + shortfall;
+  if (accounted < qty - 0.000001) {
+    const remainder = roundQty4(qty - accounted);
+    if (consumed.length === 0) {
+      // سطر قديم بلا أجزاء: الجزء المجهول الموسوم أولًا، والباقي بمتوسط تكلفة السطر
+      // إن كانت معروفة — بلا هوية طبقة مخترعة (تاريخه تاريخ الفاتورة).
+      const unkRem = Math.min(remainder, Math.max(0, unknownQtyField - shortfall));
+      if (unkRem > 0.000001) unknownSegments.push({ quantity: unkRem, unitCost: null, unknown: true, invoiceLineIndex });
+      const knownRem = roundQty4(remainder - unkRem);
+      if (knownRem > 0.000001) {
+        if (lineCost > 0 && line?.costUnknown !== true) {
+          knownSegments.push({ quantity: knownRem, unitCost: lineCost, date: String(invoiceDate || ''), invoiceLineIndex });
+        } else {
+          unknownSegments.push({ quantity: knownRem, unitCost: null, unknown: true, invoiceLineIndex });
+        }
+      }
+    } else {
+      // أجزاء ناقصة عن كمية السطر بلا عجز يفسرها: الباقي مجهول الهوية، لا قيمة مخترعة.
+      unknownSegments.push({ quantity: remainder, unitCost: null, unknown: true, invoiceLineIndex });
+    }
+  }
+  // وسم «مجهول» على السطر بلا جزء مجهول يفسره: الوسم غلّاب، فالمعروف ظاهريًا يبقى مجهولًا.
+  if (line?.costUnknown === true && unknownSegments.length === 0) {
+    for (const seg of knownSegments) { seg.unknown = true; seg.layerCostUnknown = true; }
+    return [...knownSegments];
+  }
+  const ordered = [...unknownSegments, ...knownSegments];
+  const out: ReturnCostPart[] = [];
+  let left = qty;
+  for (const seg of ordered) {
+    if (!(left > 0.000001)) break;
+    const take = Math.min(seg.quantity, left);
+    out.push({ ...seg, quantity: roundQty4(take) });
+    left = roundQty4(left - take);
+  }
+  return out;
+}
+
+/**
+ * تخصيص مرتجع على سطور فاتورته بالاتفاقية المسمّاة فوق. `ledger` (فهرس السطر ← كمية
+ * سبق إرجاعها) بيتحرك مع التخصيص، فبنود نفس المرتجع والمرتجعات الجزئية اللي بعده
+ * بيكملوا من حيث وقف اللي قبلهم. سطور السعر المطابق أولًا (ترتيب فقط)، ثم باقي سطور الصنف.
+ */
+export function allocateReturnCostParts(
+  invoiceItems: any[],
+  ledger: Record<string, number>,
+  productId: string,
+  unitPrice: number,
+  quantity: number,
+  invoiceDate = ''
+): { parts: ReturnCostPart[]; allocated: number } {
+  let left = Math.max(0, toAmount(quantity));
+  const parts: ReturnCostPart[] = [];
+  const candidates = (invoiceItems || [])
+    .map((line: any, idx: number) => ({ line, idx }))
+    .filter(({ line, idx }) => line && String(line.productId || '') === String(productId || '')
+      && Math.max(0, toAmount(line.quantity) - Math.max(0, toAmount(ledger[String(idx)]))) > 0.000001);
+  const priceMatches = candidates.filter(({ line }) =>
+    Math.round(toAmount(line.unitPrice) * 100) === Math.round(toAmount(unitPrice) * 100));
+  const ordered = [...priceMatches, ...candidates.filter((c) => !priceMatches.includes(c))];
+  for (const { line, idx } of ordered) {
+    if (!(left > 0.000001)) break;
+    const before = Math.max(0, toAmount(ledger[String(idx)]));
+    const free = Math.max(0, toAmount(line.quantity) - before);
+    const takeLine = Math.min(free, left);
+    if (!(takeLine > 0.000001)) continue;
+    let skip = before;
+    let takeLeft = takeLine;
+    for (const seg of returnSegmentsForLine(line, idx, invoiceDate)) {
+      if (!(takeLeft > 0.000001)) break;
+      if (skip >= seg.quantity - 0.000001) { skip = roundQty4(skip - seg.quantity); continue; }
+      const segFree = roundQty4(seg.quantity - skip);
+      skip = 0;
+      const take = Math.min(segFree, takeLeft);
+      if (take > 0.000001) parts.push({ ...seg, quantity: roundQty4(take) });
+      takeLeft = roundQty4(takeLeft - take);
+    }
+    ledger[String(idx)] = roundQty4(before + takeLine);
+    left = roundQty4(left - takeLine);
+  }
+  return { parts, allocated: roundQty4(toAmount(quantity) - left) };
+}
+
+/** صافي العجز القائم (بيع فوق المخزون ناقص ما رجع منه) بالكمية والقيمة التقديرية والاسم. */
+export function stockShortfallSummary(invoices: any[] = [], returns: any[] = []): {
+  quantity: number; value: number; names: string[];
+  byProduct: Map<string, { quantity: number; value: number; name: string }>;
+} {
+  const byProduct = new Map<string, { quantity: number; value: number; name: string }>();
+  const add = (pid: string, name: string, qty: number, value: number) => {
+    if (!pid) return;
+    const cur = byProduct.get(pid) || { quantity: 0, value: 0, name: name || pid };
+    cur.quantity = roundQty4(cur.quantity + qty);
+    cur.value = roundMoney(cur.value + value);
+    if (name) cur.name = name;
+    byProduct.set(pid, cur);
+  };
+  for (const inv of invoices || []) {
+    if (!inv || inv.dataDamaged === true) continue;
+    (inv.items || []).forEach((it: any, idx: number) => {
+      const short = Math.max(0, toAmount(it?.stockShortfall));
+      if (!(short > 0)) return;
+      const seg = returnSegmentsForLine(it, idx, String(inv.date || '')).find((s) => s.shortfall);
+      add(String(it.productId || ''), String(it.productName || ''), short, short * (seg?.unitCost || 0));
+    });
+  }
+  for (const ret of liveReturns(returns || [])) {
+    for (const it of ((ret as any)?.items || [])) {
+      const parts = Array.isArray(it?.returnCostParts) ? it.returnCostParts : null;
+      if (parts) {
+        for (const part of parts) {
+          if (!part?.shortfall) continue;
+          add(String(it.productId || ''), String(it.productName || ''),
+            -toAmount(part.quantity), -toAmount(part.quantity) * (toAmount(part.unitCost) || 0));
+        }
+      } else {
+        const short = Math.max(0, toAmount(it?.shortfallQty));
+        if (short > 0) add(String(it.productId || ''), String(it.productName || ''), -short, -short * toAmount(it.costAtSale));
+      }
+    }
+  }
+  let quantity = 0; let value = 0; const names: string[] = [];
+  for (const [, row] of byProduct) {
+    if (row.quantity > 0.000001) { quantity += row.quantity; value += row.value; names.push(row.name); }
+  }
+  return { quantity: roundQty4(quantity), value: roundMoney(value), names, byProduct };
+}
+
+/** العجز المفسِّر لفرق الرصيد عن الطبقات، صافيًا بعد مرتجعات العجز السارية. */
+export function explainedShortfallByProduct(invoices: any[] = [], returns: any[] = []): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const [pid, row] of stockShortfallSummary(invoices, returns).byProduct) {
+    if (row.quantity > 0.000001) out.set(pid, row.quantity);
+  }
+  return out;
+}
+
+/**
+ * M6: الفواتير اللي تكلفتها اتحركت فعلًا بين قبل/بعد (إعادة تسعير استلام رجعي أو تسوية
+ * عجز) — بالرقم والمبلغ قبل/بعد، لا قائمة كل فواتير الصنف.
+ */
+export function repricedInvoiceMoves(before: any[] = [], after: any[] = []): Array<{
+  id: string; number: string; beforeCost: number; afterCost: number; delta: number;
+  unknownBefore: number; unknownAfter: number;
+}> {
+  const measure = (inv: any) => {
+    let cost = 0; let unknown = 0;
+    for (const it of (inv?.items || [])) {
+      if (isLineCostUnknown(it)) unknown += 1;
+      else cost += toAmount(it.costAtSale) * toAmount(it.quantity);
+    }
+    return { cost: roundMoney(cost), unknown };
+  };
+  const beforeById = new Map((before || []).map((inv: any) => [String(inv?.id || ''), inv]));
+  const out: Array<{ id: string; number: string; beforeCost: number; afterCost: number; delta: number; unknownBefore: number; unknownAfter: number }> = [];
+  for (const inv of after || []) {
+    const prev = beforeById.get(String(inv?.id || ''));
+    if (!prev) continue;
+    const b = measure(prev); const a = measure(inv);
+    const delta = roundMoney(a.cost - b.cost);
+    if (Math.abs(delta) < 0.005 && a.unknown === b.unknown) continue;
+    out.push({
+      id: String(inv.id || ''), number: String(inv.number || inv.id || ''),
+      beforeCost: b.cost, afterCost: a.cost, delta,
+      unknownBefore: b.unknown, unknownAfter: a.unknown
+    });
+  }
+  return out.sort((x, y) => x.number.localeCompare(y.number));
+}
+
+/**
+ * M5: إجمالي سطر فاتورة لا يساوي الكمية×السعر — رفض صريح بالاسم والرقمين بدل الاستبدال
+ * الصامت. سطر مخزَّن قديم لم يتغيّر في التعديل لا يقفل تعديل ملاحظة؛ أي سطر جديد أو متغيّر يُفحص.
+ */
+export function invoiceLineTotalMismatch(items: any[] = [], storedItems?: any[]): string | null {
+  for (let i = 0; i < (items || []).length; i++) {
+    const it = items[i];
+    if (!it || it.total === null || it.total === undefined || String(it.total).trim() === '') continue;
+    if (isAmountUnreadable(it.total) || isAmountUnreadable(it.unitPrice)) continue;
+    const qty = toAmount(it.quantity);
+    const price = toAmount(it.unitPrice);
+    if (!(qty > 0)) continue;
+    const expected = roundMoney(qty * price);
+    const sent = roundMoney(toAmount(it.total));
+    if (Math.abs(sent - expected) < 0.005) continue;
+    // إجمالي صفر مع سعر موجب = إجمالي مشتق لم يُرسل (المسار بيحسبه كمية×سعر)،
+    // مش خصم سطر مدّعى — الرفض هنا كان بيكسر المعدلات الدقيقة (D3c).
+    if (sent === 0 && price > 0) continue;
+    const stored = storedItems ? storedItems[i] : undefined;
+    if (stored && String(stored.productId || '') === String(it.productId || '')
+      && Math.abs(toAmount(stored.quantity) - qty) < 0.000001
+      && Math.abs(toAmount(stored.unitPrice) - price) < 0.000001
+      && Math.abs(roundMoney(toAmount(stored.total)) - sent) < 0.005) continue;
+    // تعديل سعر وإجمالي قديم لم يُحدَّث (يساوي المخزَّن حرفيًا): مشتق يُعاد حسابه
+    // من السعر الجديد (إصلاح سعر غير مقروء)، مش خصم سطر جديد مدّعى.
+    if (stored && String(stored.productId || '') === String(it.productId || '')
+      && Math.abs(roundMoney(toAmount(stored.total)) - sent) < 0.005
+      && Math.abs(toAmount(stored.unitPrice) - price) >= 0.000001) continue;
+    return `إجمالي بند «${it.productName || i + 1}» (${sent}) لا يساوي الكمية × السعر (${qty} × ${price} = ${expected}) — لم تُحفظ الفاتورة. صحّح إجمالي البند أو سعره، والخصم يتسجّل في خانة خصم الفاتورة لا داخل إجمالي البند.`;
+  }
+  return null;
+}
+
 /** وحدات رجعت للرف بتكلفة غير معروفة — تُعدّ وتُسمّى على شاشة المخزون، ولا تدخل قيمة المخزون */
 export function collectUnknownCostLayers(layers: InventoryLayer[] = []) {
   const rows = layers
@@ -1778,7 +2107,11 @@ export function pushInventoryLayer(
 }
 
 /**
- * AG-P2-بند5: بضاعة أول المدة — رأس مال في المخزون، ومنها ما هو في عهدة مندوب (مستحق له).
+ * AG-P2-بند5: بضاعة أول المدة — قيمة في المخزون، ومنها ما هو مسجَّل باسم مندوب.
+ * M4 (قرار المالك ١٨ ديسمبر): المسجَّلة باسم مندوب شركة **دَين على المحل للمندوب/الشركة**
+ * (`heldByRepsValue` = إجمالي هذا الدَين قبل المدفوعات والمرتجعات، وهو نفسه مجموع
+ * `openingStockValue` لكل المندوبين في `getRepresentativeBalance`)، والباقي بلا مندوب
+ * رأس مال المحل في المخزون. القيمة في المخزون والالتزام منفصلان: لا ربح ولا خسارة من التسجيل.
  * مصدر واحد للرقم: كل صفحة تعرضه تقرأ من هنا، مفيش حساب تاني في الشاشة. السطر اللي تكلفته مجهولة
  * بيتعدّ ويُسمّى، وما بيدخلش في القيمة كأنه صفر (قاعدة م4).
  */
@@ -1793,8 +2126,9 @@ export function getOpeningStockSummary(data: { openingInventoryDocs?: any[] }): 
     for (const it of (d?.items || [])) {
       lines += 1;
       const qty = toAmount(it?.quantity);
-      const costKnown = isKnownUnitCost(it?.unitCost, it?.costUnknown);
-      const lineValue = costKnown ? qty * toAmount(it.unitCost) : 0;
+      const lineCost = readOpeningLineCost(it);
+      const costKnown = lineCost.kind === 'number';
+      const lineValue = costKnown ? qty * (lineCost as { value: number }).value : 0;
       if (!costKnown) unknownLines += 1;
       units += qty;
       value += lineValue;
@@ -1840,6 +2174,26 @@ export interface ReallocLineCost {
   futureStockQty: number;
   consumedLayers: ConsumedLayerPart[];
 }
+/**
+ * تكلفة جزء مرتجع مخصص بهوية استلامه: تكلفة الاستلام **الحالية** لا لقطة وقت
+ * البيع — تصحيح تكلفة الاستلام لازم يوصل للطبقة الراجعة (PC-064ب) وإلا
+ * التقييم يفضل بالتكلفة القديمة وربح مخترع من الفرق. مطابقة بسطور الاستلام
+ * لنفس الصنف؛ لو التكاليف متعددة ومختلفة في نفس الاستلام تبقى اللقطة.
+ */
+export function currentReceiptPartCost(receipts: any[] | undefined, part: any, productId: string): number | null {
+  const rid = String(part?.receiptId || '');
+  if (!rid) return null;
+  const receipt = (receipts || []).find((r: any) => String(r?.id || '') === rid);
+  if (!receipt) return null;
+  const costs = new Set<number>();
+  for (const it of ((receipt as any).items || [])) {
+    if (String(it?.productId || '') !== String(productId || '')) continue;
+    const c = toAmount(it?.unitCost);
+    if (c > 0 && (it as any)?.costUnknown !== true) costs.add(Math.round(c * 10000) / 10000);
+  }
+  return costs.size === 1 ? [...costs][0] : null;
+}
+
 export function reallocateProductFifo(params: {
   productId: string;
   invoices?: any[];
@@ -1899,6 +2253,25 @@ export function reallocateProductFifo(params: {
     for (let li = 0; li < items.length; li++) {
       const it = items[li];
       if (String(it?.productId || '') !== pid) continue;
+      // M1/M2: مرتجع بأجزاء مخصصة — الوارد هو الأجزاء اللي رجعت طبقة فعلًا بهويتها
+      // وتاريخها الأصلي، وجزء العجز مالوش وارد (هو بيقلل الرصيد السالب بس). بلا ده
+      // إعادة التخصيص كانت بتخلق طبقة للعجز وبتعيد تسعير البيع نفسه منها.
+      const allocParts = Array.isArray((it as any)?.returnCostParts) ? (it as any).returnCostParts : null;
+      if (allocParts) {
+        allocParts.forEach((part: any, pi: number) => {
+          if (!part || part.shortfall === true || !(toAmount(part.quantity) > 0)) return;
+          const origDate = String(part.date || '').slice(0, 10);
+          addIn((ret as any).date, 0,
+            String(part.receiptId || '') || `ret-${String((ret as any).id || '')}`,
+            toAmount(part.quantity),
+            currentReceiptPartCost(params.receipts, part, pid) ?? toAmount(part.unitCost),
+            part.layerCostUnknown === true || !((currentReceiptPartCost(params.receipts, part, pid) ?? toAmount(part.unitCost)) > 0),
+            `r${li}-${pi}`, String((ret as any).createdAt || ''),
+            origDate || undefined,
+            origDate ? String((ret as any).date || '').slice(0, 10) : undefined);
+        });
+        continue;
+      }
       const rc = restoreCostOf(it);
       // R-058: ترتيب FIFO بتاريخ الطبقة الأصلية، والإتاحة من تاريخ المرتجع.
       const parts = Array.isArray((it as any)?.consumedLayers) ? (it as any).consumedLayers : [];
@@ -2008,6 +2381,12 @@ export function reallocateProductFifo(params: {
     for (let i = 0; i < ins.length && left > 0.000001; i++) {
       if (!(qty0[i] > 0.000001)) continue;
       if (!notYet(ins[i])) continue;
+      // M2: شريحة مرتجع متاحة من تاريخ الرجوع بس — بيع قبلها ما يستهلكهاش حتى
+      // كـ«مستقبل»، وإلا وحدات العجز بتاكل الطبقة الراجعة وبيختفي الرف (رف ٢×٦٠،
+      // بيع ٥، مرتجع ٥ ⇒ طبقات صفر بدل ٢×٦٠). طبقة استلام مستقبلية بس هي اللي
+      // بتتخصم كميةً وتتوسم futureStock.
+      const availFrom = ins[i]?.availableFrom;
+      if (availFrom && out.date && availFrom > out.date) continue;
       takeFrom(i, true);
     }
     if (out.invId) {
@@ -2230,6 +2609,22 @@ export function getInventoryValuationAsOf(params: {
       if (!pid || !(qty > 0)) continue;
       // (١٤ ديسمبر) نفس قاعدة الاستلام: المرتجع أصل مرة واحدة من مستنده، والطبقة `ret-<id>`
       // متبقيه — ما تمنعش المستند ولا تتضاف جنبه.
+      // M1/M2: بأجزاء مخصصة، الوارد أجزاء الطبقات الراجعة فقط (العجز بلا وارد)،
+      // كل جزء بتكلفته وتاريخه الأصلي في ترتيب FIFO وإتاحته من تاريخ المرتجع.
+      const allocParts = Array.isArray((it as any)?.returnCostParts) ? (it as any).returnCostParts : null;
+      if (allocParts) {
+        for (const part of allocParts) {
+          if (!part || part.shortfall === true || !(toAmount(part.quantity) > 0)) continue;
+          events.push({
+            date: String((ret as any).date || '').slice(0, 10), order: 0, kind: 'in', productId: pid,
+            qty: toAmount(part.quantity),
+            cost: currentReceiptPartCost(params.receipts, part, pid) ?? toAmount(part.unitCost),
+            unknown: part.layerCostUnknown === true || !((currentReceiptPartCost(params.receipts, part, pid) ?? toAmount(part.unitCost)) > 0),
+            sortDate: String(part.date || '').slice(0, 10) || String((ret as any).date || '').slice(0, 10)
+          });
+        }
+        continue;
+      }
       const { cost, unknown } = restoreCostOf(it);
       const parts = Array.isArray((it as any)?.consumedLayers) ? (it as any).consumedLayers : [];
       const origDate = parts.map((x: any) => String(x?.date || '')).filter(Boolean).sort()[0] || '';

@@ -34,7 +34,7 @@ export function toAmount(value: unknown): number {
  * AG-P2: نص الخانة لمبلغ مخزَّن. النص غير المقروء يُعرض كما هو بين علامتي تنصيص بدل «ليس رقمًا»،
  * لأن نص المتجر هو الشيء الوحيد الذي يدل صاحبه على الحقل الذي يحتاج تصحيحاً.
  */
-export function moneyCellText(value: unknown, currency = 'ج.م'): string {
+export function moneyCellText(value: unknown, currency?: string): string {
   // رقم مش صالح (NaN/Infinity) مش «نص مخزَّن غير مقروء» — ده حساب ما تمّش، واسمه «غير معروف»
   if (typeof value === 'number' && !Number.isFinite(value)) return formatMoney(value, currency);
   if (isAmountUnreadable(value)) return '«' + String(value) + '»';

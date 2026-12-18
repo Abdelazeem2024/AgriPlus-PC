@@ -12,6 +12,8 @@ import { EXPENSE_CATEGORIES, expensesInPeriod, totalExpenses } from '../lib/expe
 import { liveReturns } from '../lib/returnCancel';
 import { cashKeptOf } from '../lib/returnCancel';
 import type { Expense } from '../types';
+import { amountProblemMessage } from '../lib/fieldTexts';
+import { countPhrase } from '../lib/arabicCount';
 
 export default function Expenses() {
   const submitWrite = useWriteForm();
@@ -72,6 +74,7 @@ export default function Expenses() {
       const amountRead = readMoney(amountRaw ?? String(amount));
       if (amountRead.ambiguous) { appAlert(ambiguousMoneyMessage(amountRead.raw, amountRead.ambiguous)); return; }
       if (!amountRead.ok) { appAlert(unreadableMoneyMessage('مبلغ المصروف', amountRead.raw)); return; }
+      if (!(Number(amountRead.value) > 0)) { appAlert(amountProblemMessage('مبلغ المصروف', Number(amountRead.value))); return; }
       const rep = data.representatives.find(r => r.id === representativeId);
       const payload = {
         category, amount: amountRead.value as any, date, notes,
@@ -89,7 +92,7 @@ export default function Expenses() {
         <div>
           <h2 className="text-2xl font-bold">المصروفات</h2>
           <p className="text-sm text-slate-500">
-            {list.length} مصروف — الإجمالي {formatCurrency(period.total)}
+            {countPhrase(list.length, { zero: 'لا مصروفات', one: 'مصروف واحد', two: 'مصروفان', few: 'مصروفات', many: 'مصروفاً' })} — الإجمالي {formatCurrency(period.total)}
             {period.unreadable > 0 ? ` (${period.unreadable} مبلغ غير مقروء مستبعد)` : ''}
           </p>
         </div>

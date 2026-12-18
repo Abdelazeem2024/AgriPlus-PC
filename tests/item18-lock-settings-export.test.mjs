@@ -9,9 +9,9 @@
  *
  * الحارس بيقيس التلاتة في نفس التشغيل، على الهاندلرز الحقيقية في main.cjs (ببديل Electron)
  * وعلى مصدر الشاشة الحقيقي:
- *   أ) ترخيص منتهي ⇒ كل مسار تصدير بيرفض فعلاً، وما بيتكتبش أي ملف على القرص.
- *   ب) نفس الحالة ⇒ مسار /settings مستثنى من شاشة القفل، وقسم النسخ الاحتياطي وبيانات الشركة
- *      وحذف البيانات مش موجودين في الصفحة أصلاً (مش معطّلين)، وكارت الترخيص موجود.
+ *   أ) ترخيص منتهي ⇒ مسارات التصدير مفتوحة فعلاً، والمساعد مرفوض بقفل الاستخدام.
+ *   ب) نفس الحالة ⇒ /settings و/reports مستثنيان من شاشة القفل، وبيانات الشركة وحذف
+ *      البيانات مش موجودين، والتصدير فقط ظاهر، وكارت الترخيص موجود.
  *   ج) كود صالح بيتدخل من جوه الصفحة ⇒ نفس العملية بدون إعادة تشغيل: الحالة valid والتصدير شغال.
  *
  * التشغيل: node tests/item18-lock-settings-export.test.mjs
@@ -135,7 +135,7 @@ function refusalOf(r) {
   return r && r.success === false && r.licenseReadOnly === true;
 }
 
-console.log('\n=== حكم 18:16: البرنامج مقفول = مفيش تصدير · صفحة الإعدادات شغالة · التفعيل من جوّه ===\n');
+console.log('\n=== A2/A11: الاستخدام مقفول والتصدير مفتوح · صفحة الإعدادات شغالة · التفعيل من جوّه ===\n');
 
 // ── الحالة: تجربة منتهية (٤٠ يوم على trial_start)
 const h = db.initDatabase();
@@ -154,7 +154,7 @@ test('أ-قايمة: قايمة مسارات التصدير في الحارس = 
   // فالمطلوب فيهم إنهم **كمان** يمرّوا من الحارس — وده اللي بيتأكد هنا.
   const bodies = handlerBodies(MAIN_SRC);
   const extra = EXPORT_HANDLERS.filter((h2) => !DERIVED_EXPORT_HANDLERS.includes(h2));
-  const extraUnguarded = extra.filter((h2) => !/licenseExportRefusal\(\)/.test(bodies.get(h2) || ''));
+  const extraUnguarded = extra.filter((h2) => !/license(Export|Use)Refusal\(\)/.test(bodies.get(h2) || ''));
   assert.deepEqual(extraUnguarded, [], 'مسارات في الحارس مش تصدير ومش محمية: ' + extraUnguarded.join(' · '));
   assert.ok(DERIVED_EXPORT_HANDLERS.length >= 5,
     'الاشتقاق بقى شايف مسارات قليلة أوي — يمكن التوقيع اتغيّر: ' + DERIVED_EXPORT_HANDLERS.join(' · '));
@@ -178,26 +178,22 @@ test('أ-٠: الترخيص المنتهي = مقفول (وهو نفس شرط ش
   assert.equal(gateLocked.state, 'expired');
 });
 
-// ── أ) مفيش تصدير وهو مقفول
+// ── أ) التصدير مفتوح وهو مقفول، والمساعد (استخدام) مرفوض
 for (const name of EXPORT_HANDLERS) {
-  await testAsync(`أ-${name}: بيرفض التصدير وهو مقفول`, async () => {
+  const isAi = name.startsWith('ai-query-');
+  await testAsync(`أ-${name}: ${isAi ? 'بيرفض بقفل الاستخدام' : 'التصدير مفتوح'} وهو مقفول`, async () => {
     assert.equal(typeof handlers[name], 'function', 'الهاندلر ' + name + ' مش مسجّل');
     const r = await handlers[name]({}, {});
-    assert.ok(refusalOf(r), 'رجع: ' + JSON.stringify(r).slice(0, 300));
+    if (isAi) assert.ok(refusalOf(r), 'رجع: ' + JSON.stringify(r).slice(0, 300));
+    else assert.equal(refusalOf(r), false, 'اترفض بقفل الترخيص: ' + JSON.stringify(r).slice(0, 300));
   });
 }
 
-await testAsync('أ-ملفات: مفيش أي ملف اتصدّر أو اتحفظ على القرص', async () => {
-  const files = fs.readdirSync(OUT_DIR);
-  assert.deepEqual(files, [], 'اتكتب ملفات: ' + files.join(', '));
-  const exported = path.join(USER_DATA, 'agri-plus-export.json');
-  assert.equal(fs.existsSync(exported), false, 'تصدير JSON اتكتب على القرص');
-});
-
-await testAsync('أ-بيانات: رفض التصدير مش بيرجّع بيانات المحل معاه', async () => {
+await testAsync('أ-بيانات: تصدير JSON وهو مقفول بيرجّع بيانات العميل فعلاً', async () => {
   const r = await handlers['db-export-json']({});
-  const body = JSON.stringify(r);
-  assert.equal(/customers|invoices|products/.test(body), false, 'الرد بيحتوي مفاتيح بيانات: ' + body.slice(0, 200));
+  assert.equal(r && r.success, true, JSON.stringify(r).slice(0, 300));
+  assert.ok(/customers|invoices|products/.test(JSON.stringify(r)), 'التصدير فاضي');
+  assert.equal(gateLocked.canBackupExport, true);
 });
 
 // ── ب) صفحة الإعدادات فاتحة وشغالة، وقسم التصدير مش موجود
@@ -215,7 +211,7 @@ test('ب-١: شاشة القفل ما بتمنعش /settings (الحكم: الص
   assert.ok(/#\/settings/.test(appSrc), 'شاشة القفل مش بتوصل لصفحة الإعدادات');
 });
 
-test('ب-٢: الصفحة بتعرض الترخيص بس لما تقفل — والأقسام اللي بتطلّع أو بتغيّر بيانات مش موجودة', () => {
+test('ب-٢: الصفحة بتعرض الترخيص والتصدير فقط لما تقفل — وأقسام التغيير مش موجودة', () => {
   // ١٣ ديسمبر (قرار القائد): كارت الترخيص انتقل **فوق** بلوك «حذف جميع البيانات» عشان العميل
   // المقفول يلاقي التفعيل من غير ما ينزل تحت الأحمر. القياس بقى: كل قسم بيطلّع/بيغيّر بيانات
   // لازم يكون جوه منطقة مقفولة بـ`!licenseLocked` (سواء البلوك الكبير أو البلوك المنفصل اللي
@@ -239,6 +235,7 @@ test('ب-٢: الصفحة بتعرض الترخيص بس لما تقفل — و�
     const start = settingsSrc.indexOf(r);
     assert.equal(cardIdx >= start && cardIdx < start + r.length, false, 'كارت الترخيص جوه بلوك مقفول');
   }
+  assert.ok(settingsSrc.includes('<BackupRestoreSection exportOnly />'), 'التصدير فقط مش ظاهر وهو مقفول');
   assert.ok(cardIdx < settingsSrc.indexOf('حذف جميع البيانات'), 'كارت الترخيص لسه تحت بلوك «حذف جميع البيانات»');
   assert.ok(settingsSrc.slice(cardIdx).includes('<Key className'), 'كارت الترخيص مش ظاهر في الحالة المقفولة');
   assert.ok(/معرّف الجهاز/.test(settingsSrc.slice(cardIdx)), 'معرّف الجهاز مش في الكارت');

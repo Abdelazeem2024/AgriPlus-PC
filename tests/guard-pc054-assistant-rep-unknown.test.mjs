@@ -26,8 +26,8 @@ eq('١) فيه مستند غير مقروء على المندوب', bal.unknownR
 const one = qe.runAssistantQuerySync('رصيد المندوب مندوب أ', data, { now: new Date('2026-12-14T10:00:00Z') });
 const all = qe.runAssistantQuerySync('أرصدة المندوبين', data, { now: new Date('2026-12-14T10:00:00Z') });
 const txt = (r) => JSON.stringify(r && r.result ? r.result : r);
-eq('٢) رد المندوب بيسمّي المستند غير المقروء', /مستند قيمته غير مقروءة/.test(txt(one)), true);
-eq('٣) وقائمة الأرصدة كمان', /مستند قيمته غير مقروءة/.test(txt(all)), true);
+eq('٢) رد المندوب بيسمّي المستند غير المقروء', /مستند واحد قيمته غير مقروءة/.test(txt(one)), true);
+eq('٣) وقائمة الأرصدة كمان', /مستند واحد قيمته غير مقروءة/.test(txt(all)), true);
 eq('٤) والرقم نفسه ما اتغيّرش (١٢٠)', bal.balance, 120);
 const oneStats = (one.result && one.result.stats) || [];
 const statRow = oneStats.find(s => /غير مقروءة/.test(String(s.label || '')));

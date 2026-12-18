@@ -9,6 +9,7 @@ import { getStockReceiptValueBreakdown } from '../lib/accounting';
 import { appAlert, appConfirm } from '../lib/dialogs';
 import SearchSelect from '../components/SearchSelect';
 import NumberInput from '../components/NumberInput';
+import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
 import {
   readRate,
   readUnitRate,
@@ -79,11 +80,11 @@ export default function StockReceipts() {
       return;
     }
     if (qty <= 0) {
-      appAlert('أدخل عدد العبوات');
+      appAlert(quantityProblemMessage('عدد العبوات', qty));
       return;
     }
     if (unitCost < 0) {
-      appAlert('أدخل سعر الشراء');
+      appAlert(priceProblemMessage('سعر الشراء', unitCost));
       return;
     }
     // AG-P2-M73 (تقرير ١٢ ديسمبر): خانة التكلفة بتبدأ فاضية (الخانة بتعرض الصفر فراغاً)،

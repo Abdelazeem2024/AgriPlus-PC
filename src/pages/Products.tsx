@@ -3,7 +3,7 @@ import { useUnsavedWork } from '../lib/useUnsavedWork';
 import { useState } from 'react';
 import { Plus, Search, Pencil, Trash2, AlertTriangle } from 'lucide-react';
 import { useApp } from '../store/AppContext';
-import { collectUnknownCostLayers, getStockLayerDrift, getOpeningDocUnitsWithoutLayers } from '../lib/accounting';
+import { collectUnknownCostLayers, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, explainedShortfallByProduct as netExplainedShortfall } from '../lib/accounting';
 import type { Product } from '../types';
 import { includesArabic } from '../lib/utils';
 import { appAlert } from '../lib/dialogs';
@@ -43,20 +43,8 @@ export default function Products() {
   // مش رقم إجمالي في تقرير تاني ما بيقراهوش اللي بيبيع.
   // قرار المالك (١١/١٢): النقص المسجَّل على سطور الفواتير (بيع أكتر من المخزون) **يفسّر** فرق
   // الطبقات — الرصيد السالب مقصود، وما ينفعش يطلع انحرافاً.
-  const explainedShortfallByProduct = (() => {
-    const map = new Map<string, number>();
-    const add = (items: any[]) => {
-      for (const it of items || []) {
-        const id = String((it && it.productId) || '');
-        const short = Number(it && (it as any).stockShortfall) || 0;
-        if (!id || short <= 0) continue;
-        map.set(id, (map.get(id) || 0) + short);
-      }
-    };
-    for (const inv of data.invoices || []) add(((inv as any)?.items || []) as any[]);
-    for (const ret of data.returns || []) add(((ret as any)?.items || []) as any[]);
-    return map;
-  })();
+  // M2: العجز المفسَّر = عجز الفواتير ناقص ما رجع منه بمرتجعات سارية — لا جمعهما.
+  const explainedShortfallByProduct = netExplainedShortfall(data.invoices || [], data.returns || []);
   const stockDrift = getStockLayerDrift(data.products || [], data.inventoryLayers || [], {
     docUnitsByProduct: getOpeningDocUnitsWithoutLayers(data.openingInventoryDocs || [], data.inventoryLayers || [], data.products || []),
     explainedShortfallByProduct

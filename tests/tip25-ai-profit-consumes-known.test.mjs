@@ -83,8 +83,8 @@ test('الجواب يسمّي ما ورثه من استبعادات: عدد ال
   const r = ask([s1, s2, damaged]);
   assert.ok(r.warning, 'مفيش تحذير بالاستبعادات');
   assert.match(r.warning, /مستبعد من الربح المعروف/, 'التحذير مش بيقول إنه استبعاد: ' + r.warning);
-  assert.match(r.warning, /1 بند تكلفته غير معروفة/, 'عدد البنود المجهولة مش مذكور: ' + r.warning);
-  assert.match(r.warning, /1 مستند بنوده لا تُقرأ \(6\)/, 'المستند التالف مش مسمّى برقمه: ' + r.warning);
+  assert.match(r.warning, /بند واحد تكلفته غير معروفة/, 'عدد البنود المجهولة مش مذكور: ' + r.warning);
+  assert.match(r.warning, /مستند واحد بنوده لا تُقرأ \(6\)/, 'المستند التالف مش مسمّى برقمه: ' + r.warning);
 });
 
 test('بنود مجهولة + مستند تالف: العدّ تراكمي والرقم مطابق للمعروف', () => {
@@ -94,8 +94,8 @@ test('بنود مجهولة + مستند تالف: العدّ تراكمي وا�
   assert.equal(fn.knownNetProfit, 300, 'ضابط: الربح المعروف في هذه التركيبة لازم 300: ' + fn.knownNetProfit);
   const profitStat = r.stats.find(s => s.label.includes('الربح'));
   assert.equal(num(profitStat.value), 300, 'الجواب طبع ' + profitStat.value + ' بدل 300');
-  assert.match(r.warning, /2 بند تكلفته غير معروفة/, 'العدّ مش تراكمي (المفروض 2): ' + r.warning);
-  assert.match(r.warning, /1 مستند بنوده لا تُقرأ/, 'المستند التالف مش معدود: ' + r.warning);
+  assert.match(r.warning, /بندان تكلفته غير معروفة/, 'العدّ مش تراكمي (المفروض 2): ' + r.warning);
+  assert.match(r.warning, /مستند واحد بنوده لا تُقرأ/, 'المستند التالف مش معدود: ' + r.warning);
 });
 
 test('ضابط: تركيبة سليمة تُطبع بلا تحذير استبعاد والأرقام كما كانت', () => {

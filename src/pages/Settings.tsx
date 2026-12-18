@@ -156,14 +156,19 @@ export default function Settings(props: { testSeam?: SettingsTestSeam } = {}) {
           بيتخفى تمامًا (مش بس يتعطّل): بيانات الشركة، النسخ الاحتياطي والاستعادة، المساعد الصوتي،
           حذف البيانات. اللي بيفضل هو كارت الترخيص: كود التفعيل + الحالة + معرّف الجهاز. */}
       {licenseLocked && (
+        <>
         <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-300 dark:border-amber-700 rounded-2xl p-6 space-y-2">
-          <h3 className="font-bold text-amber-800 dark:text-amber-300">البرنامج مقفول — التفعيل من الصفحة دي</h3>
+          <h3 className="font-bold text-amber-800 dark:text-amber-300">الاستخدام مقفول — التفعيل من الصفحة دي</h3>
           <p className="text-sm text-amber-800 dark:text-amber-200">
-            التصدير والطباعة والنسخة الاحتياطية وتعديل البيانات كلهم متوقفين لحد ما البرنامج يتفعّل.
-            انسخ «معرّف الجهاز» من كارت الترخيص تحت وابعته للبائع، وحط كود التفعيل في نفس الكارت.
-            بعد ما الكود يتقبل البرنامج بيفتح لوحده من غير ما تقفله وتفتحه تاني.
+            التصدير والنسخة الاحتياطية شغالين. انسخ «معرّف الجهاز» من كارت الترخيص وابعته للبائع.
           </p>
         </div>
+        {/* A2/A11: بيانات العميل مش مقفولة — تصدير النسخة الكاملة وJSON شغالان وقت القفل،
+            والاستعادة/الاستيراد (كتابة) مخفيان لحد التفعيل. */}
+        <div id="backup-settings">
+          <BackupRestoreSection exportOnly />
+        </div>
+        </>
       )}
 
       {!licenseLocked && (<>
@@ -366,6 +371,14 @@ export default function Settings(props: { testSeam?: SettingsTestSeam } = {}) {
                   </div>
                 )}
                 <p className="text-xs text-slate-400">انسخ معرّف الجهاز أعلاه وأرسله للبائع، وسيرسل لك كود تفعيل تلصقه هنا.</p>
+                {(data.license as any)?.machineIdSource === 'disk-serial' && (
+                  <p className="text-xs text-amber-700 dark:text-amber-300" data-disk-serial-warning="1">
+                    تنبيه: بصمة الجهاز من القرص — تبديل القرص يحتاج كودًا جديدًا من البائع (إعادة إصدار).
+                  </p>
+                )}
+                <p className="text-xs text-slate-400" data-db-encryption-limit="1">
+                  قاعدة البيانات غير مشفّرة على القرص — احمِ حساب ويندوز والنسخ الاحتياطية.
+                </p>
             </>
           </div>
         );

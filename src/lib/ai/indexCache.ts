@@ -119,6 +119,7 @@ function itemsFingerprint(items: unknown): string {
     h = hashChunk(h, item.costUnknown === true ? '1' : '0');
     h = hashChunk(h, item.costEstimated === true ? '1' : '0');
     h = hashChunk(h, rawText(item.unitCost));
+    h = hashChunk(h, rawText((item as any).representativeId));
     h = hashChunk(h, rawText(item.discountSharePi));
     h = hashChunk(h, rawText(item.stockShortfall));
     h = hashChunk(h, item.priceUnreadable === true ? '1' : '0');
@@ -139,7 +140,7 @@ function computeFingerprint(data: AppData): string {
   const invoices = data.invoices || [];
   for (const c of customers) push([c.id, c.name, c.phone, c.region, c.address, c.status, c.openingBalance]);
   // TX-11: المندوبين كانوا غايبين عن البصمة خالص — تعديل اسم مندوب ما كانش بيجدّد الفهرس.
-  for (const r of data.representatives || []) push([r.id, r.name, r.phone, r.company, (r as any).region, (r as any).status, (r as any).balance]);
+  for (const r of data.representatives || []) push([r.id, r.name, r.phone, r.company, (r as any).region, (r as any).status, (r as any).balance, (r as any).openingBalance, (r as any).openingBalanceDate]);
   for (const p of products) push([p.id, p.name, p.tradeName, p.activeIngredient, p.concentration, p.company, p.unit, p.category, p.currentStock, p.minStock, p.salePrice, p.purchasePrice]);
   // `paidAmount` مش على نوع `Invoice` (المدفوع عايش في التحصيلات) لكن ممكن يوصل في بيانات محفوظة
   // من نسخة قديمة — بنقراه زي ما هو عشان تغيّره يجدّد الفهرس (زي باقي الحقول غير المُعرَّفة هنا).
@@ -151,6 +152,8 @@ function computeFingerprint(data: AppData): string {
   // قيمة مرتجع المندوب بتتدخل البصمة **من التعريف الواحد** اللي المساعد بيقرا منه (tip25)،
   // مش من `totalValue` خام — فمافيش سطح جديد بيقرا الحقل الخام.
   for (const r of data.representativeReturns || []) push([r.id, r.representativeId, r.date, getRepresentativeReturnValue(r as any, products), (r as any).paidAmount, itemsFingerprint((r as any).items)]);
+  // M4: بضاعة أول المدة باسم مندوب داخلة في رصيده — تغييرها لازم يجدّد الفهرس.
+  for (const d of (data as any).openingInventoryDocs || []) push([d.id, d.docNumber, d.openingDate, d.status, itemsFingerprint(d.items)]);
   for (const m of data.stockMovements || []) push([m.id, m.productId, m.date, m.type, m.quantity]);
   for (const a of data.auditLogs || []) push([a.id, a.action, a.timestamp]);
 

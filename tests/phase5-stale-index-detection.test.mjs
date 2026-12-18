@@ -101,10 +101,10 @@ await test('حركة مخزون جديدة بتظهر (الحركات كانت �
     products: [prod('p1', 'صنف ألف', 20)],
     stockMovements: [{ id: 'm1', productId: 'p1', productName: 'صنف ألف', type: 'in', quantity: 5, reference: 'R1', date: '2026-12-10', notes: '' }]
   });
-  assert.match(txt(ask('حركة صنف صنف ألف', d)), /تم العثور على 1 حركة/, 'قبل: ' + txt(ask('حركة صنف صنف ألف', d)));
+  assert.match(txt(ask('حركة صنف صنف ألف', d)), /تم العثور على حركة واحدة/, 'قبل: ' + txt(ask('حركة صنف صنف ألف', d)));
   d.stockMovements.push({ id: 'm2', productId: 'p1', productName: 'صنف ألف', type: 'out', quantity: 2, reference: 'R2', date: '2026-12-11', notes: '' });
   const after = txt(ask('حركة صنف صنف ألف', d));
-  assert.match(after, /تم العثور على 2 حركة/, 'الحركة الجديدة ما ظهرتش: ' + after);
+  assert.match(after, /تم العثور على حركتان/, 'الحركة الجديدة ما ظهرتش: ' + after);
 });
 
 console.log(`\n${failed === 0 ? 'ناجح' : 'فاشل'}: ${passed} نجح · ${failed} فشل`);

@@ -13,6 +13,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 let memory = null;
 
@@ -46,17 +47,84 @@ function isPresent(value) {
   return true;
 }
 
+/**
+ * A7: `lastSeenAt` في السجل المشترك — مرجع كشف إرجاع الساعة برّه قاعدة البيانات،
+ * فاستعادة قاعدة قديمة وإرجاع الساعة ما بيرجّعش ترخيصاً منتهياً سارياً.
+ * القاعدة: ما بينزلش أبداً (الأحدث من الشخصي/المشترك/الذاكرة بيكسب)، ومختوم
+ * HMAC بمفتاح سلامة الجهاز لما يكون مقروءاً: تعديل القيمة في نسخة واحدة بيبطل
+ * ختمها فتتسقط النسخة دي ويفضل الأحدث من النسخة التانية. بصمة المفتاح بتتسجل
+ * مع الختم عشان حساب ويندوز تاني (مفتاح مختلف) ما يرفضش قيمة ما يقدرش يتحقق منها.
+ */
+function lastSeenMs(value) {
+  const t = value == null ? NaN : Date.parse(String(value));
+  return Number.isFinite(t) ? t : null;
+}
+function maxLastSeenAt(...values) {
+  let best = null;
+  for (const v of values) {
+    const t = lastSeenMs(v);
+    if (t != null && (best == null || t > best)) best = t;
+  }
+  return best == null ? null : new Date(best).toISOString();
+}
+function safetyKeyOf(userDataDir) {
+  try {
+    if (!userDataDir) return '';
+    return String(require('./safetyKey.cjs').readSafetyKey(userDataDir) || '');
+  } catch { return ''; }
+}
+function sealLastSeen(record, userDataDir) {
+  const out = { ...(record || {}) };
+  const iso = maxLastSeenAt(out.lastSeenAt);
+  if (!iso) { delete out.lastSeenAt; delete out.lastSeenSeal; delete out.lastSeenSealKey; return out; }
+  out.lastSeenAt = iso;
+  const key = safetyKeyOf(userDataDir);
+  if (key) {
+    out.lastSeenSealKey = crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+    out.lastSeenSeal = crypto.createHmac('sha256', key)
+      .update('agri-last-seen|' + iso + '|' + String(out.machineIdHash || '')).digest('hex');
+  } else {
+    delete out.lastSeenSeal; delete out.lastSeenSealKey;
+  }
+  return out;
+}
+/** نسخة ختمها باطل بنفس المفتاح = قيمة معدّلة يدوياً: تتسقط، والنسخة التانية تحكم. */
+function dropForgedLastSeen(record, userDataDir) {
+  const r = record && typeof record === 'object' ? { ...record } : {};
+  if (!r.lastSeenAt || !r.lastSeenSeal) return r;
+  const key = safetyKeyOf(userDataDir);
+  if (!key) return r;
+  const keyId = crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+  if (String(r.lastSeenSealKey || '') !== keyId) return r; // ختم حساب تاني: ما نقدرش نحكم
+  const expected = crypto.createHmac('sha256', key)
+    .update('agri-last-seen|' + String(r.lastSeenAt) + '|' + String(r.machineIdHash || '')).digest('hex');
+  const got = String(r.lastSeenSeal || '');
+  const same = got.length === expected.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(expected));
+  if (!same) { delete r.lastSeenAt; delete r.lastSeenSeal; delete r.lastSeenSealKey; }
+  return r;
+}
+
 function mergeRecords(personal, shared) {
   const out = { ...personal };
   for (const [key, value] of Object.entries(shared || {})) {
+    if (key === 'lastSeenAt' || key === 'lastSeenSeal' || key === 'lastSeenSealKey') continue;
     if (isPresent(value) || !isPresent(out[key])) out[key] = value;
+  }
+  const best = maxLastSeenAt(personal && personal.lastSeenAt, shared && shared.lastSeenAt);
+  if (best) {
+    out.lastSeenAt = best;
+    const winner = lastSeenMs(shared && shared.lastSeenAt) === lastSeenMs(best) ? shared : personal;
+    if (winner && winner.lastSeenSeal) { out.lastSeenSeal = winner.lastSeenSeal; out.lastSeenSealKey = winner.lastSeenSealKey; }
+    else { delete out.lastSeenSeal; delete out.lastSeenSealKey; }
+  } else {
+    delete out.lastSeenAt; delete out.lastSeenSeal; delete out.lastSeenSealKey;
   }
   return out;
 }
 
 function read(userDataDir, sharedDir) {
-  const personal = readFromDir(userDataDir);
-  const shared = readFromDir(sharedDir);
+  const personal = dropForgedLastSeen(readFromDir(userDataDir), userDataDir);
+  const shared = dropForgedLastSeen(readFromDir(sharedDir), userDataDir);
   const fileRecord = mergeRecords(personal, shared);
   return memory ? mergeRecords(fileRecord, memory) : fileRecord;
 }
@@ -78,17 +146,17 @@ function syncAcrossDirs(userDataDir, sharedDir, nowIso) {
   const personalCode = String(personal.licenseCode || '').trim();
 
   if (sharedCode && personalCode && sharedCode !== personalCode) {
-    const merged = { ...mergeRecords(personal, shared), recordSync: { ...(shared.recordSync || {}), lastConflictAt: now, lastConflictKept: 'shared' } };
+    const merged = { ...sealLastSeen(mergeRecords(personal, shared), userDataDir), recordSync: { ...(shared.recordSync || {}), lastConflictAt: now, lastConflictKept: 'shared' } };
     writeToDir(userDataDir, JSON.stringify(merged, null, 2));
     log.push({ at: now, action: 'conflict_shared_wins', personalCodeLen: personalCode.length });
     return { ok: true, action: 'conflict_shared_wins', log };
   }
   if (sharedCode) {
-    if (personalCode !== sharedCode) writeToDir(userDataDir, JSON.stringify(mergeRecords(personal, shared), null, 2));
+    if (personalCode !== sharedCode) writeToDir(userDataDir, JSON.stringify(sealLastSeen(mergeRecords(personal, shared), userDataDir), null, 2));
     return { ok: true, action: 'shared_present', log };
   }
   if (personalCode) {
-    const payload = { ...personal, recordSync: { ...(personal.recordSync || {}), migratedAt: now, migratedFrom: 'userData', migratedTo: 'shared' } };
+    const payload = { ...sealLastSeen(mergeRecords(personal, shared), userDataDir), recordSync: { ...(personal.recordSync || {}), migratedAt: now, migratedFrom: 'userData', migratedTo: 'shared' } };
     const text = JSON.stringify(payload, null, 2);
     if (writeToDir(sharedDir, text)) {
       writeToDir(userDataDir, text); // نسخة احتياطية في ملف الحساب، والمشترك هو المرجع
@@ -121,8 +189,16 @@ function writeToDir(dir, payload) {
  * والنتيجة بتسمّى في `lastWriteDir` عشان أي تقرير يقول الحقيقة.
  */
 function write(userDataDir, record, sharedDir) {
-  memory = { ...(record || {}) };
-  const payload = JSON.stringify(record || {}, null, 2);
+  // A7: الكتابة ما تنزّلش lastSeenAt أبداً — حتى لو المستدعي بعت سجلاً أقدم من المخزَّن.
+  const existing = mergeRecords(
+    dropForgedLastSeen(readFromDir(userDataDir), userDataDir),
+    dropForgedLastSeen(readFromDir(sharedDir), userDataDir));
+  const sealed = sealLastSeen({
+    ...(record || {}),
+    lastSeenAt: maxLastSeenAt(record && record.lastSeenAt, existing.lastSeenAt, memory && memory.lastSeenAt)
+  }, userDataDir);
+  memory = { ...sealed };
+  const payload = JSON.stringify(sealed, null, 2);
   // ١٢ ديسمبر: بنكتب في الاتنين — المشترك هو المرجع، وملف الحساب نسخة احتياطية (لو المشترك اتمسح
   // أو الصلاحيات اتغيّرت، الكود لسه موجود ويتُرحّل تاني في أول إقلاع). فشل واحد ما بيفشّلش التاني.
   const wroteShared = !!(sharedDir && writeToDir(sharedDir, payload));
@@ -165,4 +241,4 @@ function backfillLegacyPaidRow(record, row, opts) {
   return { patch, changed: true, reason: 'legacy_paid_without_code' };
 }
 
-module.exports = { read, write, backfillLegacyPaidRow, syncAcrossDirs, readFromDir, mergeRecords, recordPath, resetMemory, get lastWriteDir() { return lastWriteDir; } };
+module.exports = { read, write, backfillLegacyPaidRow, syncAcrossDirs, readFromDir, mergeRecords, maxLastSeenAt, sealLastSeen, recordPath, resetMemory, get lastWriteDir() { return lastWriteDir; } };

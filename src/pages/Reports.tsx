@@ -3,8 +3,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useApp } from '../store/AppContext';
 import { sumAmounts } from '../lib/amounts';
 // TX-05: مفتاح اليوم المحلي للتدقيق — نفس المفتاح للفلتر وللعرض (سطر 01:30 القاهرة كان بيقع في اليوم السابق).
-import { formatCurrency, formatDate, todayLocalDate, arabicCountPhrase, auditLogInRange, localDateKey } from '../lib/utils';
-import { getNetCollections, netCollectionsWarning, getProfitSummary, getPurchasesSummary, getOpeningStockSummary, getInventoryValuation, getUnknownCostSaleLines, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, getPeriodValuationBasis, getInventoryValuationAsOf, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, getRepresentativeReturnValue, getReturnCost, getOpeningDocsValueInPeriod, collectUnreadableAmounts, namedExclusionLines, stockStateLabel, isKnownUnitCost, buildStockReportRows } from '../lib/accounting';
+import { formatCurrency, formatDate, todayLocalDate, arabicCountPhrase, auditLogInRange, localDateKey, shopCurrency } from '../lib/utils';
+import { getNetCollections, netCollectionsWarning, getProfitSummary, getPurchasesSummary, getOpeningStockSummary, getInventoryValuation, getUnknownCostSaleLines, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, getPeriodValuationBasis, getInventoryValuationAsOf, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, getRepresentativeReturnValue, getReturnCost, getOpeningDocsValueInPeriod, collectUnreadableAmounts, namedExclusionLines, stockStateLabel, isKnownUnitCost, buildStockReportRows, explainedShortfallByProduct, stockShortfallSummary, getRepresentativeBalance } from '../lib/accounting';
 import { totalExpenses, expensesInPeriod } from '../lib/expenses';
 import { Download, FileSpreadsheet, FileText, Calendar, X, History, ShieldCheck, ChevronLeft, ChevronRight } from 'lucide-react';
 import { exportToJSONAsync } from '../db/storage';
@@ -12,40 +12,11 @@ import { appAlert, appConfirm } from '../lib/dialogs';
 import MoneyMarksPanel from '../components/MoneyMarksPanel';
 import { repIdFromLine } from '../lib/representativeAudit';
 import { openingLineValue } from '../lib/openingInventory';
-import { toAmount, moneyCellText } from '../lib/amounts';
+import { toAmount, moneyCellText, readMoney } from '../lib/amounts';
 import { buildCostSheet } from '../lib/booksSheet';
 import { isInvertedPeriod, INVERTED_PERIOD_MESSAGE } from '../lib/periodRange';
 import { liveReturns } from '../lib/returnCancel';
-
-function exportExcel(rows: (string | number)[][], sheetName: string, fileName: string) {
-  import('xlsx').then(XLSX => {
-    // POC: خلايا المبالغ تتحوّل أرقام خام والتنسيق يبقى number format.
-    const moneyAddrs: string[] = [];
-    const aoa = rows.map((r, ri) => r.map((v, ci) => {
-      if (typeof v !== 'string') return v;
-      // الخلية كلها مبلغ — مش نص فيه رقم. سطور الاستبعاد فيها مبالغ جوّه الكلام،
-      // ولو حوّلناها رقم كان السطر بيروح والملاحظة تختفي.
-      const m = /^\s*(-?[\d,]+\.\d{2})\s*(ج\.م)?\s*$/.exec(v);
-      if (!m) return v;
-      const n = Number(m[1].replace(/,/g, ''));
-      if (!Number.isFinite(n)) return v;
-      moneyAddrs.push(XLSX.utils.encode_cell({ r: ri, c: ci }));
-      return n;
-    }));
-    // AGP-050 (مقاس المشرف ١١:٢٢): ملف الإكسل كان بيتجمّع كله في الذاكرة بلا سقف صفوف،
-    // وتقرير كبير بيوقف الواجهة أو يقع. السقف بيتقال للمستخدم بالاسم بدل القطع الصامت.
-    const XLSX_MAX_ROWS = 50000;
-    if (aoa.length > XLSX_MAX_ROWS) {
-      appAlert(`التقرير فيه ${aoa.length} صف — أكبر من سقف ملف الإكسل (${XLSX_MAX_ROWS}). ضيّق الفترة أو الأصناف، أو اطبع PDF.`);
-      return;
-    }
-    const ws = XLSX.utils.aoa_to_sheet(aoa);
-    for (const addr of moneyAddrs) { if (ws[addr]) ws[addr].z = '#,##0.00 "ج.م"'; }
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, sheetName);
-    XLSX.writeFile(wb, fileName);
-  });
-}
+import { exportExcel } from '../lib/excelExport';
 
 async function exportPdf(
   title: string,
@@ -57,7 +28,8 @@ async function exportPdf(
   companyAddress?: string,
   companyLogo?: string,
   notes?: string[],
-  footerNote?: string
+  footerNote?: string,
+  extra?: { orientation?: 'portrait' | 'landscape'; colWidths?: number[]; firstColumnEmphasis?: boolean; identityLine?: string; totalsStartIndex?: number; totalsRowIndex?: number; currency?: string; subtitle?: string }
 ) {
   const { exportArabicTablePdf } = await import('../lib/pdf');
   await exportArabicTablePdf({
@@ -70,7 +42,15 @@ async function exportPdf(
     companyAddress,
     companyLogo,
     notes,
-    footerNote
+    footerNote,
+    orientation: extra?.orientation,
+    colWidths: extra?.colWidths,
+    firstColumnEmphasis: extra?.firstColumnEmphasis,
+    identityLine: extra?.identityLine,
+    totalsStartIndex: extra?.totalsStartIndex,
+    totalsRowIndex: extra?.totalsRowIndex,
+    currency: extra?.currency,
+    subtitle: extra?.subtitle
   });
 }
 
@@ -81,6 +61,7 @@ export default function Reports() {
   const companyPhone = data.settings?.phone;
   const companyAddress = data.settings?.address;
   const companyLogo = data.settings?.logo;
+  const currency = shopCurrency(data.settings);
 
   // فلتر الفترة الزمنية — يؤثر على كل التقارير المعروضة في هذه الصفحة (فيما عدا
   // تقرير المخزون الحالي، لأنه لقطة لحظية للرصيد الحالي وليس حركة زمنية)
@@ -89,6 +70,9 @@ export default function Reports() {
   const hasDateFilter = !!(fromDate || toDate);
   // ١٢ ديسمبر (قارئ G): «من» بعد «إلى» = فلتر مقلوب ⇒ تنبيه صريح بدل أصفار تبدو كأنها الحقيقة.
   const periodInverted = isInvertedPeriod(fromDate, toDate);
+  const periodLabel = hasDateFilter
+    ? `الفترة: ${fromDate ? formatDate(fromDate) : 'البداية'} — ${toDate ? formatDate(toDate) : 'اليوم'}`
+    : 'كل الفترات';
 
   const inRange = (d: string) => (!fromDate || d >= fromDate) && (!toDate || d <= toDate);
 
@@ -264,7 +248,7 @@ export default function Reports() {
     setRepairNote('جارٍ إعادة المندوب...');
     const ok = await write(() => restoreRepresentative(repId, hint));
     setRepairNote(ok
-      ? `أُعيد المندوب ${repId} بمعرّفه من سطر حذفه — بلا رصيد مكتوب: عهدته تجي من سطر مستند أول المدة.`
+      ? `أُعيد المندوب ${repId} بمعرّفه من سطر حذفه — بلا رصيد مكتوب: دَين أول المدة ييجي من سطر مستند أول المدة.`
       : `لم يُعَد المندوب ${repId} — راجع سطر الحذف في السجل.`);
     await runIntegrity();
   });
@@ -273,6 +257,15 @@ export default function Reports() {
   // بضاعة أول المدة (رأس مال في المخزون، ومنها ما هو مستحق لمندوب)، وتكلفة المبيعات من ملخص الربح
   // نفسه، وتقييم المخزون من الطبقات نفسها.
   const openingStock = useMemo(() => getOpeningStockSummary(data), [data.openingInventoryDocs]);
+  // M4: إجمالي المستحق للمندوبين على المحل من نفس دالة الرصيد (تشمل بضاعة أول المدة باسمهم).
+  const repPayables = useMemo(() => {
+    const rows = (data.representatives || []).map((r: any) => getRepresentativeBalance(r.id, data));
+    return {
+      total: Math.round(rows.reduce((s, b) => s + Math.max(0, b.balance), 0) * 100) / 100,
+      count: rows.filter(b => b.balance > 0).length,
+      unknownOpeningLines: rows.reduce((s, b) => s + b.unknownOpeningLines, 0)
+    };
+  }, [data]);
   const periodExpenses = useMemo(() => totalExpenses(data.expenses || [], fromDate || undefined, toDate || undefined), [data.expenses, fromDate, toDate]);
   const valuation = useMemo(() => {
     // PC-111 (قرار ١٤ ديسمبر): لازم الأصناف كمان — صنف عليه كمية وصفر طبقات كان بيختفي من
@@ -294,9 +287,10 @@ export default function Reports() {
   // على الشاشة وفي الورقة المطبوعة، بدل أن يرى المحل رقماً هنا ورقماً في التكلفة بلا أن يدري.
   const stockDrift = useMemo(
     () => getStockLayerDrift(data.products || [], data.inventoryLayers || [], {
-      docUnitsByProduct: getOpeningDocUnitsWithoutLayers(data.openingInventoryDocs || [], data.inventoryLayers || [], data.products || [])
+      docUnitsByProduct: getOpeningDocUnitsWithoutLayers(data.openingInventoryDocs || [], data.inventoryLayers || [], data.products || []),
+      explainedShortfallByProduct: explainedShortfallByProduct(data.invoices || [], data.returns || [])
     }),
-    [data.products, data.inventoryLayers, data.openingInventoryDocs]
+    [data.products, data.inventoryLayers, data.openingInventoryDocs, data.invoices, data.returns]
   );
   // AG-P2-س5: الورقة نفسها — نفس الأرقام ونفس المصادر، بس على ورق بنطاقه المطبوع
   // tip30-٣ (حكم المالك، 10 ديسمبر): الورق بيطبع فواتير الفترة بس. كان العنوان بيتطبع من
@@ -421,11 +415,13 @@ export default function Reports() {
     fromDate, toDate, costOfSales: Number(periodProfitSummary.cost || 0), expenses: periodExpenses, returnsToStock: periodReturnsToStock,
     repReturnsToStock: periodRepReturnsToStock, inventoryAdjustments: periodInventoryAdjustments,
     fifoCostOfSales: periodFifoCost,
+    // M7: عجز الفترة الصافي — سبب مسمّى لفرق المعادلة بمقداره فقط
+    stockShortfall: stockShortfallSummary(filteredInvoices, livePeriodReturns),
     deletedReceipts,
     valuation: sheetClosing, openingStock: sheetOpening,
     purchases: { ...purchases, openingDocsInPeriod }, unknownSaleLines, stockDrift,
     basis: { rebuilt: !!periodBasis, addedBackSalesAtStart: periodBasis?.start?.addedBackSales, addedBackSalesAtEnd: periodBasis?.end?.addedBackSales }
-  }), [fromDate, toDate, periodProfitSummary, periodExpenses, sheetClosing, sheetOpening, purchases, openingDocsInPeriod, periodFifoCost, deletedReceipts, periodReturnsToStock, periodRepReturnsToStock, periodInventoryAdjustments, unknownSaleLines, stockDrift, periodBasis]);
+  }), [fromDate, toDate, periodProfitSummary, periodExpenses, sheetClosing, sheetOpening, purchases, openingDocsInPeriod, periodFifoCost, deletedReceipts, periodReturnsToStock, periodRepReturnsToStock, periodInventoryAdjustments, unknownSaleLines, stockDrift, periodBasis, filteredInvoices, livePeriodReturns]);
   // النطاق على الورق نفسه: أول صفوف الورقة، مش حاشية على الشاشة
   // الفترة والاستثناءات بتتطبع في بلوك فوق الجدول، والجدول بيفضل للبنود اللي لها مبلغ.
   // ولا اسم الملف بيتطبع على الورق: التذييل بيقول «اتعمل في ...» مش اسم التنزيل.
@@ -515,16 +511,21 @@ export default function Reports() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `agri-plus-data-${todayLocalDate()}.json`;
+    a.download = `بيانات-اجري-بلس-${todayLocalDate()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
   // AG-P2 (tip24): خانات الفلوس على الورق بتمرّ على نفس قارئ الشاشة — النص غير المقروء يظهر
   // «150-200» بين علامتين بدل ما يتطبع كأنه رقم، وبلوك الملاحظات بيقول المستبعد.
+  // P5: صفوف الورق بتاريخ منسق، وصفوف الإكسل بالتاريخ الخام — مش صف مشترك.
   const salesRows = filteredInvoices.map(inv => [
-    inv.number, inv.customerName, inv.date,
-    moneyCellText(inv.subtotal), moneyCellText(inv.discount), moneyCellText(inv.total)
+    inv.number, inv.customerName, formatDate(inv.date),
+    moneyCellText(inv.subtotal, currency), moneyCellText(inv.discount, currency), moneyCellText(inv.total, currency)
+  ]);
+  const salesExcelRows = filteredInvoices.map(inv => [
+    inv.number, inv.customerName, String(inv.date || '').slice(0, 10),
+    moneyCellText(inv.subtotal, currency), moneyCellText(inv.discount, currency), moneyCellText(inv.total, currency)
   ]);
   // tip24 (حكم المالك، 11 ديسمبر): المستبعد بيتسمّى — «INV-BAD — الصافي: «غير مخزون»» — مش
   // عدّ بس. الاسم من نفس السجلات اللي اتستبعدت (`excluded`)، فأول ٣ و«وN غيرهم».
@@ -565,12 +566,13 @@ export default function Reports() {
 
   const exportSalesExcel = () => {
     exportExcel(
-      [['رقم الفاتورة', 'العميل', 'التاريخ', 'المجموع', 'الخصم', 'الصافي'], ...salesRows,
+      [['رقم الفاتورة', 'العميل', 'التاريخ', 'المجموع', 'الخصم', 'الصافي'], ...salesExcelRows,
         // ١١ ديسمبر: SUM في الإكسل بتتخطى النص **بصامت**، فمحاسب عنده فاتورة مستبعدة هيجمع
       // ويطلع إجمالي ناقص بلا كلمة. سطور الاستبعاد بتنزل في آخر الورقة — جزء من الإصلاح مش تحسين.
       ...(salesExclusionNotes.length ? [[], ...salesExclusionNotes.map((n) => [n])] : [])],
       'المبيعات',
-      `sales-${todayLocalDate()}.xlsx`
+      `تقرير-المبيعات-${todayLocalDate()}.xlsx`,
+      { currency, moneyColumns: [3, 4, 5] }
     );
   };
 
@@ -579,12 +581,14 @@ export default function Reports() {
       'تقرير المبيعات',
       ['رقم الفاتورة', 'العميل', 'التاريخ', 'المجموع', 'الخصم', 'الصافي'],
       salesRows,
-      `sales-${todayLocalDate()}.pdf`,
+      `تقرير-المبيعات-${todayLocalDate()}.pdf`,
       companyName,
       companyPhone,
       companyAddress,
       companyLogo,
-      salesExclusionNotes
+      salesExclusionNotes,
+      undefined,
+      { currency, subtitle: periodLabel, identityLine: `تقرير المبيعات — ${periodLabel}` }
     );
   };
 
@@ -601,7 +605,29 @@ export default function Reports() {
     exportExcel(
       [stockReport.headers, ...stockReport.rows],
       'المخزون',
-      `stock-${todayLocalDate()}.xlsx`
+      `تقرير-المخزون-${todayLocalDate()}.xlsx`,
+      { currency, moneyColumns: [4, 5, 8, 11] }
+    );
+  };
+
+  // P6: المخزون PDF أفقي (12 عمود) بعرض أعمدة موصول، والفلوس بعملة المحل على الورق.
+  const exportStockPdf = () => {
+    const moneyCols = new Set([4, 5, 8, 11]);
+    const rows = stockReport.rows.map(r => r.map((v, ci) =>
+      moneyCols.has(ci) && typeof v === 'number' ? formatCurrency(v, currency) : v));
+    exportPdf(
+      'تقرير المخزون',
+      stockReport.headers,
+      rows,
+      `تقرير-المخزون-${todayLocalDate()}.pdf`,
+      companyName, companyPhone, companyAddress, companyLogo,
+      undefined, undefined,
+      {
+        currency, orientation: 'landscape', firstColumnEmphasis: true,
+        colWidths: [22, 14, 9, 9, 10, 10, 9, 11, 12, 12, 12, 12],
+        identityLine: `تقرير المخزون — ${formatDate(todayLocalDate())}`,
+        subtitle: formatDate(todayLocalDate())
+      }
     );
   };
 
@@ -653,9 +679,11 @@ export default function Reports() {
     let allRows: (string | number)[][];
     try { allRows = await loadAllMovementsRowsForExport(); } catch { return; }
     exportExcel(
-      [['التاريخ', 'الصنف', 'النوع', 'الكمية', 'المرجع', 'ملاحظات'], ...allRows],
+      [['التاريخ', 'الصنف', 'النوع', 'الكمية', 'المرجع', 'ملاحظات'],
+       ...allRows.map(r => [String(r[0] || '').slice(0, 10), ...r.slice(1)])],
       'حركة المخزون',
-      `movements-${todayLocalDate()}.xlsx`
+      `حركة-المخزون-${todayLocalDate()}.xlsx`,
+      { currency }
     );
   };
 
@@ -665,50 +693,89 @@ export default function Reports() {
     await exportPdf(
       'كشف حركة المخزون',
       ['التاريخ', 'الصنف', 'النوع', 'الكمية', 'المرجع', 'ملاحظات'],
-      allRows,
-      `movements-${todayLocalDate()}.pdf`,
+      allRows.map(r => [formatDate(String(r[0] || '')), ...r.slice(1)]),
+      `حركة-المخزون-${todayLocalDate()}.pdf`,
       companyName,
       companyPhone,
       companyAddress,
-      companyLogo
+      companyLogo,
+      undefined, undefined,
+      { currency, subtitle: periodLabel, identityLine: `كشف حركة المخزون — ${periodLabel}` }
     );
   };
 
-  const repReturnsRows = filteredRepReturns.map(r => [
-    r.date, r.representativeName,
+  const repReturnsExcelRows = filteredRepReturns.map(r => [
+    String(r.date || '').slice(0, 10), r.representativeName,
     r.items.map(i => `${i.productName} (${i.quantity})`).join('، '),
     // tip25 (خطوة 1): نفس التعريف في التصدير، عشان الورق ما يخالفش الشاشة
     (() => { const v = getRepresentativeReturnValue(r, data.products); return v === null ? 'غير مقروء' : v; })(), r.notes || ''
   ]);
 
+  const expenseRows = () => expensesInPeriod(data.expenses || [], fromDate || undefined, toDate || undefined);
   const exportExpensesExcel = () => {
-    const rows = expensesInPeriod(data.expenses || [], fromDate || undefined, toDate || undefined);
+    const rows = expenseRows();
     exportExcel(
       [['التاريخ', 'الفئة', 'المبلغ', 'المندوب', 'ملاحظات'],
-       ...rows.map(e => [String(e.date).slice(0, 10), e.category, Number(e.amount) || 0, e.representativeName || '', e.notes || '']),
+       ...rows.map(e => {
+         const read = readMoney(e.amount);
+         return [String(e.date).slice(0, 10), e.category,
+           read.ok && read.value != null ? read.value : `«${String(e.amount)}» (غير مقروء)`,
+           e.representativeName || '', e.notes || ''];
+       }),
        ['', 'الإجمالي', periodExpenses.total, '', ''],
        ['', 'صافي الربح بعد المصروفات', periodProfitSummary.netProfit, '', '']],
-      'المصروفات', 'expenses'
+      'المصروفات', `تقرير-المصروفات-${todayLocalDate()}.xlsx`,
+      { currency, moneyColumns: [2] }
+    );
+  };
+
+  // P6: المصروفات PDF كمان، بتاريخ منسق وفلوس بعملة المحل وإجماليات ما تنقسمش.
+  const exportExpensesPdf = () => {
+    const rows = expenseRows();
+    const paperRows: (string | number)[][] = rows.map(e => [
+      formatDate(String(e.date || '')), e.category, moneyCellText(e.amount, currency),
+      e.representativeName || '', e.notes || ''
+    ]);
+    const totalsStartIndex = paperRows.length;
+    paperRows.push(['', 'الإجمالي', formatCurrency(periodExpenses.total, currency), '', '']);
+    paperRows.push(['', 'صافي الربح بعد المصروفات', formatCurrency(periodProfitSummary.netProfit, currency), '', '']);
+    exportPdf(
+      'تقرير المصروفات',
+      ['التاريخ', 'الفئة', 'المبلغ', 'المندوب', 'ملاحظات'],
+      paperRows,
+      `تقرير-المصروفات-${todayLocalDate()}.pdf`,
+      companyName, companyPhone, companyAddress, companyLogo,
+      periodExpenses.unreadable > 0 ? [`${periodExpenses.unreadable} مصروف مبلغه غير مقروء — مستبعد من الإجمالي وموسوم في الصف.`] : undefined,
+      undefined,
+      { currency, subtitle: periodLabel, identityLine: `تقرير المصروفات — ${periodLabel}`,
+        totalsStartIndex, totalsRowIndex: paperRows.length - 1 }
     );
   };
   const exportRepReturnsExcel = () => {
     exportExcel(
-      [['التاريخ', 'المندوب', 'الأصناف', 'القيمة', 'ملاحظات'], ...repReturnsRows],
+      [['التاريخ', 'المندوب', 'الأصناف', 'القيمة', 'ملاحظات'], ...repReturnsExcelRows],
       'مرتجعات المندوبين',
-      `rep-returns-${todayLocalDate()}.xlsx`
+      `مرتجعات-المندوبين-${todayLocalDate()}.xlsx`,
+      { currency, moneyColumns: [3] }
     );
   };
 
   const exportRepReturnsPdf = () => {
+    const paperRows = repReturnsExcelRows.map(r => [
+      formatDate(String(r[0] || '')), r[1], r[2],
+      typeof r[3] === 'number' ? formatCurrency(r[3], currency) : r[3], r[4]
+    ]);
     exportPdf(
       'تقرير مرتجعات المندوبين',
       ['التاريخ', 'المندوب', 'الأصناف', 'القيمة', 'ملاحظات'],
-      repReturnsRows,
-      `rep-returns-${todayLocalDate()}.pdf`,
+      paperRows,
+      `مرتجعات-المندوبين-${todayLocalDate()}.pdf`,
       companyName,
       companyPhone,
       companyAddress,
-      companyLogo
+      companyLogo,
+      undefined, undefined,
+      { currency, subtitle: periodLabel, identityLine: `تقرير مرتجعات المندوبين — ${periodLabel}` }
     );
   };
 
@@ -778,7 +845,7 @@ export default function Reports() {
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <h2 className="text-2xl font-bold">التقارير</h2>
-          <p className="text-sm text-slate-500">ملخصات محاسبية + تصدير PDF / Excel</p>
+          
         </div>
         <button onClick={handleExportJSON} className="flex items-center gap-2 bg-slate-800 text-white px-4 py-2.5 rounded-xl text-sm hover:bg-slate-700">
           <Download className="w-4 h-4" /> تصدير بيانات JSON (بدون تكاليف)
@@ -871,9 +938,14 @@ export default function Reports() {
           <p className="text-xs flex justify-between border-t border-slate-100 dark:border-slate-700 pt-2">
             <span>صافي الربح بعد المصروفات</span><b className="tabular-nums">{formatCurrency(periodProfitSummary.netProfit)}</b>
           </p>
-          <button onClick={exportExpensesExcel} className="w-full flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 py-2 rounded-xl text-sm">
-            <FileSpreadsheet className="w-4 h-4" /> Excel
-          </button>
+          <div className="flex gap-2">
+            <button onClick={exportExpensesExcel} className="flex-1 flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 py-2 rounded-xl text-sm">
+              <FileSpreadsheet className="w-4 h-4" /> Excel
+            </button>
+            <button onClick={exportExpensesPdf} className="flex-1 flex items-center justify-center gap-1 bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300 py-2 rounded-xl text-sm">
+              PDF
+            </button>
+          </div>
         </div>
 
         <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
@@ -884,9 +956,14 @@ export default function Reports() {
               {negativeStockProducts.length} صنف برصيد سالب (كمية أقل من صفر): {negativeStockProducts.map(p => `${p.name} (${p.currentStock})`).join('، ')}
             </p>
           )}
-          <button onClick={exportStockExcel} className="w-full flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 py-2 rounded-xl text-sm">
-            <FileSpreadsheet className="w-4 h-4" /> Excel
-          </button>
+          <div className="flex gap-2">
+            <button onClick={exportStockExcel} className="flex-1 flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 py-2 rounded-xl text-sm">
+              <FileSpreadsheet className="w-4 h-4" /> Excel
+            </button>
+            <button onClick={exportStockPdf} className="flex-1 flex items-center justify-center gap-1 bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300 py-2 rounded-xl text-sm">
+              PDF
+            </button>
+          </div>
         </div>
 
         <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
@@ -943,17 +1020,21 @@ export default function Reports() {
               <p key={i} className="text-[11px] text-slate-500" data-cost-sheet-scope="1">{line}</p>
             ))}
             <p className="text-slate-700 dark:text-slate-200">
-              بضاعة أول المدة (رأس المال في المخزون): <span className="font-mono" dir="ltr">{openingStock.value.toFixed(2)}</span> — {openingStock.units} وحدة في {arabicCountPhrase(openingStock.lines, { one: 'سطر واحد', two: 'سطران', few: 'سطور', many: 'سطر' })}
+              بضاعة أول المدة (رأس المال في المخزون): <span className="font-mono" dir="ltr">{formatCurrency(openingStock.value, currency)}</span> — {openingStock.units} وحدة في {arabicCountPhrase(openingStock.lines, { one: 'سطر واحد', two: 'سطران', few: 'سطور', many: 'سطر' })}
               {openingStock.heldByRepsValue > 0
-                ? ` | منها مستحق لمندوبين يحملونها: ${openingStock.heldByRepsValue.toFixed(2)} (${openingStock.heldByRepsUnits} وحدة)`
+                ? ` | منها باسم مندوبين: ${formatCurrency(openingStock.heldByRepsValue, currency)} (${openingStock.heldByRepsUnits} وحدة) — دَين على المحل لهم قبل المدفوعات والمرتجعات`
                 : ' | كلها في المخزن'}
               {openingStock.unknownLines ? ` | ${openingStock.unknownLines} سطر بتكلفة غير معروفة خارج القيمة` : ''}
+            </p>
+            <p className="text-slate-700 dark:text-slate-200" data-rep-payables="1">
+              إجمالي المستحق للمندوبين على المحل: <span className="font-mono" dir="ltr">{formatCurrency(repPayables.total, currency)}</span> ({repPayables.count} مندوب)
+              {repPayables.unknownOpeningLines ? ` | ${repPayables.unknownOpeningLines} سطر أول مدة بتكلفة غير معروفة خارج الرقم` : ''}
             </p>
             <p className="text-slate-700 dark:text-slate-200">
               {/* tip30-٣: نفس الفلتر = نفس الرقم. السطر ده كان بيطبع ملخص كل الفترة جنب ورقة
                   مطبوعة بنطاق الفترة — الرقم على الشاشة لازم يقرأ من نفس مصدر الورقة. */}
-              تكلفة المبيعات: <span className="font-mono" dir="ltr">{Number(periodProfitSummary.cost || 0).toFixed(2)}</span>
-              {' | '}تقييم المخزون (من الطبقات): <span className="font-mono" dir="ltr">{valuation.value.toFixed(2)}</span>
+              تكلفة المبيعات: <span className="font-mono" dir="ltr">{formatCurrency(Number(periodProfitSummary.cost || 0), currency)}</span>
+              {' | '}تقييم المخزون (من الطبقات): <span className="font-mono" dir="ltr">{formatCurrency(valuation.value, currency)}</span>
               {valuation.unknownLayers
                 ? ` | ${valuation.unknownLayers} طبقة/صنف بتكلفة غير معروفة خارج التقييم${valuation.unknownLayerNames.length ? `: ${valuation.unknownLayerNames.join('، ')}` : ''}`
                 : ` | ${arabicCountPhrase(valuation.layers, { one: 'طبقة واحدة', two: 'طبقتان', few: 'طبقات', many: 'طبقة' })} مقيّمة، لا مستبعد`}
@@ -965,7 +1046,7 @@ export default function Reports() {
           {(stockDrift.products > 0 || (stockDrift.orphanLayers || []).length > 0) && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 dark:bg-amber-900/20 dark:border-amber-800 p-3 space-y-2 text-xs" data-integrity-finding="stock-vs-layers">
               <p className="font-semibold text-amber-900 dark:text-amber-200">
-                رصيد الصنف لا يطابق مجموع كميات طبقاته ({stockDrift.products} صنف، فرق إجمالي <span className="font-mono" dir="ltr">{stockDrift.totalDifference.toFixed(2)}</span>)
+                رصيد الصنف لا يطابق مجموع كميات طبقاته ({stockDrift.products} صنف، فرق إجمالي <span className="font-mono" dir="ltr">{formatCurrency(stockDrift.totalDifference, currency)}</span>)
               </p>
               <p className="text-amber-800 dark:text-amber-300">
                 الرصيد المعروض على شاشة الأصناف والتقييم المبني على الطبقات بيقروا من مصدرين؛ الفرق ده هو المسافة بينهم. النطاق: أصناف رصيدها الحالي لا يساوي مجموع كميات طبقات المخزون المسجّلة.
@@ -973,7 +1054,7 @@ export default function Reports() {
               <div className="space-y-1">
                 {(stockDrift.orphanLayers || []).length > 0 && (
                   <p className="text-amber-800 dark:text-amber-300">
-                    {stockDrift.orphanLayers.length} طبقة لصنف غير موجود في الأصناف، بكمية {stockDrift.orphanQuantity.toFixed(2)} — {stockDrift.orphanLayers.slice(0, 8).map(o => o.productId).join('، ')}
+                    {stockDrift.orphanLayers.length} طبقة لصنف غير موجود في الأصناف، بكمية {stockDrift.orphanQuantity} — {stockDrift.orphanLayers.slice(0, 8).map(o => o.productId).join('، ')}
                   </p>
                 )}
                 {stockDrift.rows.slice(0, 20).map((r) => (
@@ -1015,7 +1096,7 @@ export default function Reports() {
           {openingOrphans.length > 0 && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 dark:bg-amber-900/20 dark:border-amber-800 p-3 space-y-3 text-xs" data-integrity-finding="opening-stock-orphan">
               <p className="font-semibold text-amber-900 dark:text-amber-200">
-                بضاعة أول المدة في عهدة مندوب مش موجود ({openingOrphans.length} مندوب)
+                بضاعة أول المدة باسم مندوب مش موجود — دَينها مش داخل إجمالي المستحق حتى يرجع صاحبها أو تتنقل ({openingOrphans.length} مندوب)
               </p>
               {openingOrphans.map((o) => {
                 const line = deleteLineFor(o.repId);
@@ -1023,7 +1104,7 @@ export default function Reports() {
                   <div key={o.repId} className="space-y-1 border-t border-amber-200/70 dark:border-amber-800 pt-2 first:border-0 first:pt-0">
                     <div className="text-slate-700 dark:text-slate-200">
                       {o.repName ? `«${o.repName}» ` : ''}<span className="font-mono">{o.repId}</span>
-                      {' — '}{o.lines} سطر في {o.docs.length} مستند | {o.units} وحدة | قيمة السطور المعروفة {o.value.toFixed(2)}
+                      {' — '}{o.lines} سطر في {o.docs.length} مستند | {o.units} وحدة | قيمة السطور المعروفة {formatCurrency(o.value, currency)}
                       {o.unknown ? ` — منها ${o.unknown} سطر بتكلفة غير معروفة` : ''}
                       {o.docs.length ? ` | ${o.docs.join('، ')}` : ''}
                     </div>

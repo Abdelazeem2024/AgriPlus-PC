@@ -160,7 +160,9 @@ console.log('   خيارات الورق: صفوف', opts.rows.length, '| scopeNo
 
 test('١) عدد صفوف الورق = عدد صفوف الشاشة', () => {
   assert.equal(opts.rows.length, statement.rows.length, `الورق ${opts.rows.length} سطر والشاشة ${statement.rows.length}`);
-  assert.equal((paperHtml.match(/<tr/g) || []).length, statement.rows.length + 1, 'صفوف الجدول في الورق مش مطابقة');
+  // B4/P1: سطر تعريف (فاتورة/عميل) داخل thead بيتكرر كل صفحة ⇒ +2 (تعريف + عناوين أعمدة)
+  assert.equal((paperHtml.match(/<tr/g) || []).length, statement.rows.length + 2, 'صفوف الجدول في الورق مش مطابقة');
+  assert.match(paperHtml, /<thead><tr class="identity-row">/);
 });
 
 test('٢) كل صف على الشاشة موجود على الورق بمرجعه', () => {

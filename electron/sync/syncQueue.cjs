@@ -533,12 +533,16 @@ function balances(database) {
       (SELECT COALESCE(SUM(${bad('r.refund_amount')}),0) FROM returns r WHERE r.customer_id = c.id AND COALESCE(r.cancelled,0) = 0) AS refundBad,
       (SELECT COALESCE(SUM(CASE WHEN r.cash_not_returned IS NOT NULL AND typeof(r.cash_not_returned) NOT IN ('integer','real') THEN 1 ELSE 0 END),0) FROM returns r WHERE r.customer_id = c.id) AS keptBad,
       (SELECT COALESCE(SUM(CASE WHEN typeof(r.cash_not_returned) IN ('integer','real') AND r.cash_not_returned > 0
-        THEN MIN(r.cash_not_returned,
+        -- M3: وسم مطابق للعمود = كاش محتجز موثق بسقف المسترد الأصلي، يُحسب كاملًا
+        -- زي قارئ البرنامج؛ بلا وسم يفضل السقف ضد التزوير.
+        THEN CASE WHEN r.notes LIKE '%[كاش لم يُرَد: ' || printf('%.2f', r.cash_not_returned) || ']%'
+          THEN r.cash_not_returned
+          ELSE MIN(r.cash_not_returned,
           CASE WHEN typeof(r.total) IN ('integer','real') AND r.total > 0
             THEN CASE WHEN COALESCE(r.cancelled,0) = 1 THEN r.total
               ELSE MAX(r.total - CASE WHEN typeof(r.refund_amount) IN ('integer','real') THEN MAX(r.refund_amount,0) ELSE 0 END, 0) END
             WHEN typeof(r.refund_amount) IN ('integer','real') THEN MAX(r.refund_amount,0)
-            ELSE 0 END)
+            ELSE 0 END) END
         ELSE 0 END),0) FROM returns r WHERE r.customer_id = c.id) AS kept
     FROM customers c ORDER BY c.name`).all();
   return rows.map((r) => {

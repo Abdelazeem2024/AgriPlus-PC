@@ -205,7 +205,9 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
   ) : null;
   // انتهاء التجربة حقيقة مستقلة عن سلامة الملفات: tampered ما بيعفيهاش. القفل الكامل لـexpired
   // وneeds_reactivation بعد المهلة وللتجربة المنتهية؛ وtampered لوحده ما بيقفلش أي شاشة (شريط بس).
-  if (startupLockDecision === true && location.pathname !== '/settings') {
+  // A2/A11: قفل الاستخدام ما يقفلش بيانات العميل — الإعدادات (تفعيل + تصدير/نسخة)
+    // والتقارير (Excel/PDF/JSON) مفتوحان، والكتابة مقفولة في طبقة البيانات.
+    if (startupLockDecision === true && location.pathname !== '/settings' && location.pathname !== '/reports') {
     const gateHeading = licenseState === 'expired'
       ? 'انتهت صلاحية الترخيص'
       : licenseState === 'needs_reactivation'
@@ -223,12 +225,20 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
         <div className="bg-surface rounded-2xl p-8 max-w-md text-center space-y-4 shadow-2xl border border-slate-200 dark:border-slate-600">
           <h2 className="text-2xl font-bold text-slate-800 dark:text-slate-100">{gateHeading}</h2>
           <p className="text-slate-600 dark:text-slate-300">{gateBody}</p>
-          <a
-            href="#/settings"
-            className="inline-block bg-accent-bg text-white px-6 py-3 rounded-xl font-medium"
-          >
-            الذهاب لشاشة التفعيل
-          </a>
+          <div className="flex flex-wrap gap-3 justify-center">
+            <a
+              href="#/settings"
+              className="inline-block bg-accent-bg text-white px-6 py-3 rounded-xl font-medium"
+            >
+              الذهاب لشاشة التفعيل
+            </a>
+            <a
+              href="#/reports"
+              className="inline-block bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 px-6 py-3 rounded-xl font-medium"
+            >
+              التقارير والتصدير
+            </a>
+          </div>
         </div>
       </div>
     );

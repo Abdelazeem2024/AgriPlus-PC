@@ -119,12 +119,12 @@ export default function Rewards() {
       <div className="rounded-3xl bg-gradient-to-br from-slate-900 to-emerald-950 dark:from-black dark:to-emerald-950 p-8 shadow-2xl shadow-emerald-950/30 relative overflow-hidden">
         <Sparkles className="absolute -left-4 -top-4 w-28 h-28 text-emerald-400/10" />
         <div className="relative space-y-4 text-center">
-          <p className="text-sm font-bold text-emerald-300/80 tracking-wide">كود الدعوة الخاص بك</p>
+          <p className="text-sm font-bold text-emerald-300/80 tracking-wide">كود الدعوة الخاص بجهازك</p>
 
           {!(data.license?.activated && licenseValid) ? (
             <div className="py-6">
               <p className="text-white/70 text-sm">
-                يظهر كود الدعوة الخاص بك تلقائياً بعد تفعيل البرنامج.
+                يظهر كود الدعوة الخاص بجهازك تلقائياً بعد تفعيل البرنامج.
               </p>
             </div>
           ) : (
@@ -150,23 +150,16 @@ export default function Rewards() {
                 </button>
               </div>
 
-              <p className="text-white/50 text-xs max-w-md mx-auto leading-relaxed pt-1">
-                يتم إنشاء كود الدعوة تلقائياً بعد تفعيل البرنامج، وهو خاص بجهازك — ولا تُحتسب الدعوات غير الحقيقية أو المكررة.
-              </p>
+
             </>
           )}
         </div>
       </div>
 
-      {/* شرح النظام */}
-      <p className="text-center text-sm text-slate-500 dark:text-slate-400 font-medium">
-        كل دعوة ناجحة تقربك من مكافأة أكبر. شارك كودك الآن وابدأ في جمع التفعيل المجاني.
-      </p>
-
       {/* التواصل */}
       <div className="rounded-2xl bg-amber-50 dark:bg-amber-900/30 border-2 border-amber-300 dark:border-amber-700 p-5 text-center space-y-2 shadow-md">
         <p className="text-sm font-bold text-slate-900">
-          عند دعوة صديق، اطلب منه ذكر هذا الكود عند التواصل معنا — وسنضيف مكافأتك تلقائياً عند تفعيله.
+          صديقك يذكر الكود عند التواصل.
         </p>
         <div className="flex items-center justify-center gap-2 pt-1">
           <span className="font-mono font-bold text-lg text-slate-900" dir="ltr">{CONTACT_PHONE}</span>
@@ -176,10 +169,6 @@ export default function Rewards() {
         </div>
       </div>
 
-      {/* ملاحظة أسفل الصفحة */}
-      <p className="text-center text-[11px] text-slate-400 dark:text-slate-500 max-w-lg mx-auto leading-relaxed">
-        تُحتسب الدعوة بعد تسجيل العميل الجديد وتفعيل البرنامج، ولا تُحتسب الدعوات الوهمية أو المكررة.
-      </p>
     </div>
   );
 }

@@ -5,7 +5,7 @@
  * ملخص أول المدة. الورقة بتقول نطاقها على الورق نفسه: الفترة اللي التكلفة بتغطيها، والسطور المجهولة
  * التكلفة اللي اتحسبت عددها وخرجت من القيمة — عشان المحاسب اللي بيقرأ الورقة يعرف هو شايف إيه.
  */
-import { arabicCountPhrase, formatMoney } from './utils';
+import { arabicCountPhrase, formatMoney, formatDate, getCurrentShopCurrency } from './utils';
 
 const LAYER_FORMS = { one: 'طبقة واحدة', two: 'طبقتان', few: 'طبقات', many: 'طبقة' };
 const LINE_FORMS = { one: 'سطر واحد', two: 'سطران', few: 'سطور', many: 'سطر' };
@@ -32,6 +32,12 @@ export interface CostSheetInput {
    * «السبب مش معروف» للحالة اللي البرنامج فعلاً مش عارفها بس.
    */
   fifoCostOfSales?: number;
+  /**
+   * M7: بيع فوق المخزون الصافي في نطاق الورقة (عجز الفواتير ناقص ما رجع منه).
+   * تكلفته التقديرية دخلت تكلفة المبيعات بلا وارد يقابلها، فمساهمته في فرق
+   * المعادلة = −قيمته. يُسمّى سببًا فقط لو طابق الفرق؛ غير كده جزء + باقي.
+   */
+  stockShortfall?: { quantity: number; value: number; names?: string[] };
   /**
    * tip30-١٤ (حكم المالك، 11 ديسمبر): الاستلامات المحذوفة داخل نطاق الورق — الحذف سبب معروف،
    * وسطر «السبب مش معروف» ممنوع لما البرنامج عنده السجل اللي بيسمّيه.
@@ -89,7 +95,6 @@ export interface CostSheet {
 
 // tip30-٦ (حكم المالك): كل مبلغ على الورق ياخد عملته. أرقام لاتينية بمنزلتين — الشكل ده مقبول
 // في فاتورة مصرية، واللي ناقص كان العملة نفسها. الورق بيتسلّم لمحاسب أو عميل، ورقم بلا عملة مش رقم.
-const CURRENCY = 'ج.م';
 // الفورماتر الوحيد للفلوس — مفيش دالة فلوس محلية هنا
 const roundMoneySafe = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 
@@ -231,7 +236,7 @@ export function buildCostSheet(input: CostSheetInput): CostSheet {
   } else if (noMovement && Math.abs(fourWayDifference) < 0.005) {
     // فترة بلا استلامات ولا مبيعات بس فيها وارد تاني (بضاعة أول مدة مسجّلة داخلها)
     const gap = roundMoneySafe((Number(input.valuation.value) || 0) - (Number(input.openingStock.value) || 0));
-    scope.push(`مفيش استلامات ومفيش مبيعات في الفترة؛ الفرق بين أول المدة وآخر المخزون ${formatMoney(gap)} جاي من ${openingInPeriod.docs > 0 ? 'بضاعة أول مدة مسجّلة داخل الفترة' : 'سطر وارد في الفترة'}${unknownNote}`.replace(` ${CURRENCY} جاي`, ' جاي'));
+    scope.push(`مفيش استلامات ومفيش مبيعات في الفترة؛ الفرق بين أول المدة وآخر المخزون ${formatMoney(gap)} جاي من ${openingInPeriod.docs > 0 ? 'بضاعة أول مدة مسجّلة داخل الفترة' : 'سطر وارد في الفترة'}${unknownNote}`.replace(` ${getCurrentShopCurrency()} جاي`, ' جاي'));
   } else if (Math.abs(fourWayDifference) >= 0.005) {
     // tip30-٦ (حكم المالك): السطر يسمّي سبب واحد بس لما يكون فيه سطر على الورق بيحمله.
     // قايمة احتمالات بتقرا كأنها تشخيص وهي تخمين — أسوأ من الاعتراف بالجهل.
@@ -242,11 +247,25 @@ export function buildCostSheet(input: CostSheetInput): CostSheet {
     // ترتيب البيان: السبب الحسابي لو مطابق، والحذف لو موجود — الاتنين حقائق مسجّلة،
     // ومفيش «مش معروف» طالما فيه حاجة مسمّاة.
     const parts: string[] = [];
+    // M7: العجز سبب مسمّى بمقداره — كامل لو طابق الفرق، وجزء + باقي لو ما طابقش.
+    const shortfall = input.stockShortfall;
+    let shortfallRemainder: number | null = null;
+    if (shortfall && Number(shortfall.quantity) > 0 && Number(shortfall.value) > 0) {
+      const contribution = -roundMoneySafe(Number(shortfall.value) || 0);
+      const names = (shortfall.names || []).filter(Boolean);
+      const label = `بيع فوق المخزون: ${shortfall.quantity} وحدة${names.length ? ` (${names.join('، ')})` : ''} بتكلفة تقديرية ${formatMoney(Number(shortfall.value) || 0)} دخلت تكلفة المبيعات بلا بضاعة واردة تقابلها`;
+      if (Math.abs(fourWayDifference - contribution) < 0.005) {
+        parts.push(`سبب الفرق ${label} — وهو مقدار الفرق بالظبط`);
+      } else {
+        shortfallRemainder = roundMoneySafe(fourWayDifference - contribution);
+        parts.push(`من الفرق جزء مفسَّر بـ${label}`);
+      }
+    }
     if (fifoGap !== null && Math.abs(fourWayDifference - fifoGap) < 0.005) {
       parts.push(`الفرق = تكلفة الدفعات ${formatMoney(fifo)} مقابل التكلفة المسجّلة ${formatMoney(recorded)}`);
     }
     if (deletions.length > 0) {
-      parts.push(`${deletions.length === 1 ? 'استلام محذوف' : `${deletions.length} استلامات محذوفة`}: ${deletions.slice(0, 3).map(d => `${d.label} (${d.date}) ${d.details}`).join(' | ')}`);
+      parts.push(`${deletions.length === 1 ? 'استلام محذوف' : `${deletions.length} استلامات محذوفة`}: ${deletions.slice(0, 3).map(d => `${d.label} (${formatDate(d.date)}) ${d.details}`).join(' | ')}`);
     }
     if (purchases.unknownReceipts > 0) {
       parts.push(`${purchases.unknownReceipts} استلام بقيمة غير معروفة خارج المشتريات`);
@@ -266,6 +285,9 @@ export function buildCostSheet(input: CostSheetInput): CostSheet {
     if (unreadableSaleCount > 0) {
       parts.push(`${unreadableSalePhrase} بمبلغ غير مقروء خارج التكلفة${unreadableSaleNames.length ? ` — ${unreadableSaleNames.join('، ')}` : ''}`);
     }
+    if (shortfallRemainder !== null) {
+      parts.push(`والباقي ${formatMoney(shortfallRemainder)} لا يفسّره العجز وحده${parts.length === 1 ? ' وسببه مش معروف' : ''}`);
+    }
     const cause = parts.length > 0 ? parts.join('؛ ') : 'السبب مش معروف';
     scope.push(`المعادلة الرباعية: أول المدة + المشتريات${returnsToStock.value ? ' + مرتجعات رجعت للمخزون' : ''}${repReturnsOutflow ? ' − مرتجعات مندوبين' : ''}${adjustmentsInflow ? ' + تسويات جرد' : ''} − آخر المخزون − تكلفة المبيعات = ${formatMoney(fourWayDifference)} — فرق قائم. ${cause}`);
   }
@@ -282,7 +304,7 @@ export function buildCostSheet(input: CostSheetInput): CostSheet {
     ...(openingInPeriod.docs > 0 ? [['بضاعة أول مدة مسجّلة داخل الفترة (وارد الفترة)', formatMoney(openingInPeriod.value)] as (string | number)[]] : []),
     [rebuilt ? 'آخر المخزون (تقييم المخزون في آخر الفترة)' : 'تقييم المخزون (من الطبقات)', formatMoney(input.valuation.value)],
     [rebuilt ? 'أول المدة (تقييم المخزون في بداية الفترة)' : 'بضاعة أول المدة (رأس المال في المخزون)', formatMoney(input.openingStock.value)],
-    ...(rebuilt ? [] : [['منها مستحق لمندوبين يحملونها', formatMoney(input.openingStock.heldByRepsValue)] as (string | number)[]]),
+    ...(rebuilt ? [] : [['منها باسم مندوبين — دَين على المحل لهم قبل المدفوعات والمرتجعات', formatMoney(input.openingStock.heldByRepsValue)] as (string | number)[]]),
     ['عدد الطبقات', String(input.valuation.layers)],
     ...(rebuilt ? [] : [['عدد أسطر أول المدة', String(input.openingStock.lines)] as (string | number)[]])
   ];

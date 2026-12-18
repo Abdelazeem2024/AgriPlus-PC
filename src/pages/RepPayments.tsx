@@ -9,6 +9,7 @@ import { appAlert } from '../lib/dialogs';
 import SearchSelect from '../components/SearchSelect';
 import NumberInput from '../components/NumberInput';
 import { readMoney, sumAmounts, ambiguousMoneyMessage, unreadableMoneyMessage } from '../lib/amounts';
+import { amountProblemMessage } from '../lib/fieldTexts';
 
 export default function RepPayments() {
   const submitWrite = useWriteForm();
@@ -65,7 +66,7 @@ export default function RepPayments() {
       return;
     }
     if (!rep || amount <= 0) {
-      appAlert('اختر مندوباً وأدخل مبلغاً صحيحاً');
+      appAlert(!rep ? 'اختر مندوباً الأول' : amountProblemMessage('مبلغ الدفعة', amount));
       return;
     }
 

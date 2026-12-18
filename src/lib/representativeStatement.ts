@@ -1,6 +1,6 @@
 // كشف حساب المندوب: الحساب نفسه في مكان واحد، خارج الصفحة — عشان الحارس يقيسه بمُدخل حقيقي
 // بدل ما يقيس نص الشاشة. الصفر والنص غير المقروء هما اللي كانوا بيضيّعوا الحكم على الورق.
-import { getStockReceiptValueBreakdown, getRepresentativeReturnValueBreakdown } from './accounting';
+import { getStockReceiptValueBreakdown, getRepresentativeReturnValueBreakdown, getRepresentativeOpeningStock } from './accounting';
 import { readMoney } from './amounts';
 
 export type RepresentativeStatementRow = {
@@ -11,6 +11,8 @@ export type RepresentativeStatementRow = {
   credit: number | null;
   notes: string;
   balance: number;
+  /** سطر فيه جزء مجهول القيمة خارج الرقم المعروف (بضاعة أول مدة مجهولة التكلفة). */
+  unknown?: boolean;
 };
 
 export type RepresentativeStatement = {
@@ -49,6 +51,7 @@ export function buildRepresentativeStatement(
     debit: number | null;
     credit: number | null;
     notes: string;
+    unknown?: boolean;
   };
 
   // مرجع المستند على الورق: رقم المستند، وإلا التاريخ، وإلا معرّف قصير (مش UUID مقطوع —
@@ -79,6 +82,25 @@ export function buildRepresentativeStatement(
         notes: v > 0 ? 'مستحق للمندوب على المحل من قبل الفترة' : 'مستحق للمحل على المندوب من قبل الفترة'
       });
     }
+  }
+
+  // M4 (قرار المالك ١٨ ديسمبر): بضاعة أول المدة باسم المندوب دَين على المحل له، فسطرها
+  // مدين في الكشف نفسه (شاشة وورق) بنفس قيمة النواة — لا سطر جانبي «لا يُعاد احتسابه».
+  // سطر مجهول التكلفة خارج القيمة المعروفة وموسوم، فالحكم «مش محسوم» لا رقم ناقص صامت.
+  for (const doc of getRepresentativeOpeningStock(rep.id, data).docs) {
+    rows.push({
+      date: doc.openingDate,
+      type: 'بضاعة أول المدة',
+      ref: doc.docNumber ? `#${doc.docNumber}` : 'أول المدة',
+      debit: doc.value,
+      credit: 0,
+      unknown: doc.unknownLines > 0,
+      notes: doc.items.map((i: any) => `${i.productName || i.productId}×${i.quantity}`).join('، ')
+        + ' | مستحق للمندوب على المحل'
+        + (doc.unknownLines > 0
+          ? ` | ${doc.unknownLines} سطر بتكلفة غير معروفة خارج القيمة${doc.unknownNames.length ? `: ${doc.unknownNames.join('، ')}` : ''}`
+          : '')
+    });
   }
 
   const inRange = (d: string) => {
@@ -145,7 +167,7 @@ export function buildRepresentativeStatement(
   rows.sort((a, b) => a.date.localeCompare(b.date) || a.type.localeCompare(b.type));
   const openingRows = fromDate ? rows.filter(r => r.date < fromDate) : [];
   const periodRows = rows.filter(r => inRange(r.date));
-  const openingUnknown = openingRows.filter(r => r.debit === null || r.credit === null).length;
+  const openingUnknown = openingRows.filter(r => r.debit === null || r.credit === null || r.unknown).length;
   const openingBalance = openingRows.reduce((s, r) => s + (r.debit ?? 0) - (r.credit ?? 0), 0);
 
   let running = openingBalance;
@@ -156,10 +178,10 @@ export function buildRepresentativeStatement(
 
   // tip25/26: المستندات المجهولة مستبعدة من الإجمالي ومعدودة — والعدّاد بيتعرض على الكارت
   // (كان محسوباً ومالوش استخدام، فالكارت كان بيقول ١٤٬٠٠٠ بلا كلمة إن مستنداً خارج الرقم).
-  const unknownInPeriod = periodRows.filter(r => r.debit === null || r.credit === null).length;
+  const unknownInPeriod = periodRows.filter(r => r.debit === null || r.credit === null || r.unknown).length;
   // tip31: العدّاد الكلي مش كفاية — كل كارت لازم يقول هو نفسه كام مستند مجهول في جانبه،
   // وإلا كارت الدائن يقرا رقماً كاملاً وكارت المدين يقول «ناقص».
-  const unknownDebit = periodRows.filter(r => r.debit === null).length;
+  const unknownDebit = periodRows.filter(r => r.debit === null || r.unknown).length;
   const unknownCredit = periodRows.filter(r => r.credit === null).length;
   const totalDebit = periodRows.reduce((s, r) => s + (r.debit ?? 0), 0);
   const totalCredit = periodRows.reduce((s, r) => s + (r.credit ?? 0), 0);
@@ -176,7 +198,7 @@ export function buildRepresentativeStatement(
   const verdictText = unknownRows > 0
     ? `مش محسوم — فيه ${unknownRows} مستند قيمته غير معروفة، والرقم ده للمعروف بس`
     // (١٤ ديسمبر، تصحيح المالك ٨:٤٧ م): المندوب مندوب شركة المبيدات والمحل بيشتري منه.
-    // الرصيد = مستلم − مرتجع − مدفوع. موجب ⇒ المحل استلم بضاعة ودفع أقل ⇒ **المستحق للمندوب
+    // الرصيد = افتتاحي + أول مدة باسمه + مستلم − مرتجع − مدفوع. موجب ⇒ المحل استلم بضاعة ودفع أقل ⇒ **المستحق للمندوب
     // على المحل**. سالب ⇒ المحل دفع أكتر مما استلم ⇒ **المستحق للمحل على المندوب**.
     // السبب مكتوب بين قوسين عشان ما يبقاش فيه لبس، والنص واحد على الشاشة والورق.
     : closing > 0 ? 'المستحق للمندوب على المحل (استلم بضاعة ودفع أقل)'
@@ -195,7 +217,7 @@ export function buildRepresentativeStatement(
   const receivedTotal = scopedRows.filter(r => String(r.type || '').startsWith('استلام')).reduce((x, r) => x + (r.debit ?? 0), 0);
   const returnedTotal = scopedRows.filter(r => String(r.type || '').includes('مرتجع')).reduce((x, r) => x + (r.credit ?? 0), 0);
   const paidTotal = scopedRows.filter(r => String(r.type || '').includes('دفعة')).reduce((x, r) => x + (r.credit ?? 0), 0);
-  const openingNet = scopedRows.filter(r => String(r.type || '').includes('افتتاحي'))
+  const openingNet = scopedRows.filter(r => String(r.type || '').includes('افتتاحي') || String(r.type || '').includes('أول المدة'))
     .reduce((x, r) => x + (r.debit ?? 0) - (r.credit ?? 0), 0);
   const overpaidAmount = Math.round((paidTotal - Math.max(0, openingNet + receivedTotal - returnedTotal)) * 100) / 100;
   // AGP-068 (مقاس المشرف ١١:٢٠): لما فيه مستند مبلغه غير مقروء، الحكم كله «مش محسوم» — ورقم

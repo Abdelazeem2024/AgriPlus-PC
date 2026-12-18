@@ -19,6 +19,7 @@
 'use strict';
 const crypto = require('crypto');
 const hardwareId = require('./hardwareId.cjs');
+const { durationDaysOf } = require('./activationExpiry.cjs');
 const os = require('os');
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -270,7 +271,8 @@ function evaluatePayload(payload, currentMachineId, signatureVerified) {
       reason: 'code_valid',
       type: 'yearly',
       expiresAt: resolved.dt.toISOString(),
-      durationDays: 365,
+      // A6: المدة من الحمولة الموقَّعة (durationDaysOf) بلا قص لـ365؛ 365 بديل بس.
+      durationDays: durationDaysOf(payload, 365),
       message: 'ترخيص سنوي صالح حتى ' + resolved.expStr,
       payload
     };
@@ -298,7 +300,8 @@ function evaluatePayload(payload, currentMachineId, signatureVerified) {
       reason: 'code_valid',
       type: 'temporary',
       expiresAt: resolved.dt.toISOString(),
-      durationDays: defaultDays,
+      // DAYS<n>: المدة الموقَّعة في الحمولة هي الحكم، وn بديل بس لو الحمولة ما حملتهاش.
+      durationDays: durationDaysOf(payload, defaultDays),
       message: 'تم التفعيل المؤقت بنجاح (صالح حتى ' + resolved.expStr + ')',
       payload
     };

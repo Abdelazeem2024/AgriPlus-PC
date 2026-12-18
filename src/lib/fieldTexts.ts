@@ -60,3 +60,25 @@ export function fieldIssuesMessage(): string {
 export function resetFieldIssues(): void {
   issues.clear();
 }
+
+/**
+ * P12: رسالة إدخال بتسمّي المشكلة نفسها — صفر غير سالب غير فاضي.
+ * «أدخل عدد العبوات» على كمية صفر و«أدخل سعر البيع» على سعر سالب رسائل بتقول غير المشكلة.
+ */
+export function quantityProblemMessage(label: string, value: number): string {
+  if (!Number.isFinite(value)) return `${label} مش رقم واضح — اكتب عدداً أكبر من صفر`;
+  if (value === 0) return `${label} صفر — لازم تكون أكبر من صفر`;
+  if (value < 0) return `${label} سالبة (${value}) — الكمية ما تكونش بالسالب`;
+  return '';
+}
+export function priceProblemMessage(label: string, value: number): string {
+  if (!Number.isFinite(value)) return `${label} مش رقم واضح — اكتب سعراً صفراً أو أكبر`;
+  if (value < 0) return `${label} سالب (${value}) — السعر ما يكونش بالسالب`;
+  return '';
+}
+export function amountProblemMessage(label: string, value: number): string {
+  if (!Number.isFinite(value)) return `${label} مش رقم واضح — اكتب مبلغاً أكبر من صفر`;
+  if (value === 0) return `${label} صفر — لازم يكون أكبر من صفر`;
+  if (value < 0) return `${label} سالب (${value}) — المبلغ ما يكونش بالسالب`;
+  return '';
+}

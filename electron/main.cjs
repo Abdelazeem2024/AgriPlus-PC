@@ -721,12 +721,26 @@ ipcMain.on('show-confirm-sync', (event, payload) => {
 });
 
 /**
- * بوابة التصدير (حكم المالك 18:16): «لا يستطيع أن يأخذ أي شيء، ولكن تظل صفحة الإعدادات تعمل
- * حتى يستطيع التفعيل». الحارس في العملية الرئيسية مش في الشاشة: أي مسار بيطلّع بيانات المحل
- * (PDF · طباعة · تصدير JSON · نسخة احتياطية · كشوف المساعد) بيترفض لما الترخيص مقفول.
- * `tampered` مش مقفول — محل مدفوع بتعديل ملف ما يخسرش فواتيره (حكم 21:00).
+ * بوابة التصدير (A2/A11، سياسة المالك المعتمدة ١٨ ديسمبر): بيانات العميل مش مقفولة —
+ * التصدير مفتوح بعد انتهاء الترخيص في كل المسارات (Excel/CSV في الواجهة، JSON، الأرشيف،
+ * PDF/الطباعة، النسخة الاحتياطية) والحكم الواحد هو `canBackupExport` من آلة الحالة.
+ * قفل الاستخدام (`locked`/`canWrite`) حكم مستقل ولسه شغال على الكتابة والمساعد.
  */
 function licenseExportRefusal() {
+  let gate = null;
+  try { gate = getDb().licenseGate ? getDb().licenseGate() : null; } catch (e) { gate = null; }
+  if (!gate || gate.canBackupExport !== false) return null;
+  return {
+    success: false,
+    canceled: false,
+    licenseReadOnly: true,
+    licenseState: gate.state,
+    error: 'التصدير متوقف مؤقتاً — ادخل كود التفعيل من صفحة الإعدادات.'
+  };
+}
+
+/** قفل الاستخدام للمساعد: قراءة بيانات الشغل من المساعد استعمال، مش تصدير ملف للعميل. */
+function licenseUseRefusal() {
   let gate = null;
   try { gate = getDb().licenseGate ? getDb().licenseGate() : null; } catch (e) { gate = null; }
   if (!gate || !gate.locked) return null;
@@ -735,7 +749,7 @@ function licenseExportRefusal() {
     canceled: false,
     licenseReadOnly: true,
     licenseState: gate.state,
-    error: 'الترخيص مقفول — التصدير والطباعة والنسخة الاحتياطية متوقفين لحد ما يتفعّل البرنامج. صفحة الإعدادات شغالة: ادخل كود التفعيل من هناك.'
+    error: 'الترخيص مقفول — الاستخدام متوقف لحد ما يتفعّل البرنامج من صفحة الإعدادات. التصدير والنسخة الاحتياطية شغالين.'
   };
 }
 
@@ -936,6 +950,49 @@ handle('read-clipboard-text', () => {
   }
 });
 
+/**
+ * A5: حكم الصف المخزَّن وحده (نفس حساب الإقلاع) — محاولة كود غلط ما تمسّش
+ * `licenseValid`/شارة التجربة لمحل دافع. الرد على الرفض بيحمل الحكم ده، مش حكم المحاولة.
+ */
+function storedLicenseState(record, liveIntegrity) {
+  let storedLicense = null;
+  try { storedLicense = getDb().readStoredLicense(); } catch { storedLicense = null; }
+  let storedVerification = null;
+  if (storedLicense && storedLicense.activated) {
+    const storedCode = String(storedLicense.licenseCode || '').trim();
+    storedVerification = storedCode
+      ? licenseMod.isStoredLicenseValidForDevice(storedCode)
+      : { valid: false, reason: 'code_missing' };
+    storedVerification = activationExpiry.rowGoverns(storedVerification, storedLicense.expiresAt, Date.now());
+  }
+  let trialStart = null;
+  try {
+    const r = getDb().liveDatabase().prepare("SELECT value FROM meta WHERE key = 'trial_start'").get();
+    trialStart = r ? r.value : null;
+  } catch { trialStart = null; }
+  let firstSeenAt = null;
+  try {
+    const r = getDb().liveDatabase().prepare("SELECT value FROM meta WHERE key = 'first_seen_at'").get();
+    firstSeenAt = r ? r.value : null;
+  } catch { firstSeenAt = null; }
+  const currentMachineId = licenseMod.getMachineId();
+  const built = licenseStateMod.licenseStateInput({
+    trialStart,
+    firstSeenAt,
+    integrityResult: liveIntegrity,
+    record,
+    machineIdHash: machineIdHashOf(currentMachineId),
+    storedLicense: storedLicense
+      ? { activated: !!storedLicense.activated, type: storedLicense.type || 'trial', expiresAt: storedLicense.expiresAt || null, machineId: storedLicense.machineId || '', hwFingerprint: storedLicense.hwFingerprint || null, legacyPaidAt: storedLicense.legacyPaidAt || null, machineIdHash: storedLicense.machineIdHash || null, lastSeenAt: (() => { try { return require('./db.cjs').readLicenseLastSeen(); } catch { return (record && record.lastSeenAt) || null; } })() }
+      : null,
+    now: (() => { try { return require('./db.cjs').trialHighWaterNow(); } catch { return Date.now(); } })(),
+    currentMachineId,
+    currentHwFingerprint: licenseMod.getHardwareFingerprint(),
+    verification: storedVerification
+  });
+  return licenseStateMod.evaluateLicenseState(built.input);
+}
+
 handle('license-validate', (_, code, machineId) => {
   // M-43/LIC-05: كل تحقق بيسجّل آخر وقت متشوف — ده اللي بيكشف رجوع الساعة في الإقلاع الجاي.
   try { require('./db.cjs').touchLicenseLastSeen(Date.now()); } catch { /* الحكم مش متوقف على التسجيل */ }
@@ -1015,22 +1072,25 @@ handle('license-validate', (_, code, machineId) => {
   }
   const codeStatus = licenseStateMod.codeStatusFrom(verified);
   const expiryStatus = (verified.reason === 'code_expired' || verified.reason === 'code_already_used') ? 'expired' : (verified.valid ? 'valid' : 'unknown');
-  const expiryInput = expiryStatus === 'unknown' ? { status: 'unknown', reason: 'code_rejected' } : { status: expiryStatus };
   const liveIntegrity = currentIntegrity();
-  const state = licenseStateMod.evaluateLicenseState({
-    integrity: licenseStateMod.integrityInput(liveIntegrity),
-    fingerprint: measuredFingerprint(record),
-    expiry: expiryInput,
-    record,
-    acceptOldFingerprint: oldAccepted.accepted
-  });
+  // A5: كود صالح = حكم المحاولة؛ كود مرفوض = حكم الصف المخزَّن زي ما هو (محل دافع يفضل valid،
+  // ومحل منتهي يفضل expired، وتجربة شغالة تفضل شغالة) — المحاولة ما بتغيّرش حالة الجهاز.
+  const state = verified.valid
+    ? licenseStateMod.evaluateLicenseState({
+      integrity: licenseStateMod.integrityInput(liveIntegrity),
+      fingerprint: measuredFingerprint(record),
+      expiry: { status: 'valid' },
+      record,
+      acceptOldFingerprint: oldAccepted.accepted
+    })
+    : storedLicenseState(record, liveIntegrity);
   // إذا فشل فحص سلامة الملفات، نرفض أي تفعيل بشكل حازم (fail-closed).
   if (state.state === 'tampered') {
     return { valid: false, state: state.state, canRead: state.canRead, canWrite: state.canWrite, canBackupExport: state.canBackupExport, message: state.message };
   }
   // حالة الجهاز (state) مفصولة عن حالة الكود (codeStatus) — بند 9. قبل كده كان المفتاح
   // state بيتكتب مرتين بلغتين مختلفتين في نفس الكائن، فآخر واحد بيكسب.
-  const reportedState = verified.valid ? state.state : (state.state === 'valid' ? 'license_rejected' : state.state);
+  const reportedState = state.state;
   const recordPatch = { ...(state.recordPatch || {}) };
   if (expiryStatus === 'expired') recordPatch.lastExpiryStatus = 'expired';
   else if (verified.valid) recordPatch.lastExpiryStatus = 'valid';
@@ -1114,10 +1174,8 @@ handle('license-validate', (_, code, machineId) => {
     reason: verified.reason || (state.reasons && state.reasons[0]) || null,
     stateMessage: state.message,
     canRead: state.canRead,
-    // بند 27 (حكم المالك 23:00): رد التحقق ما يقولش «الكتابة شغالة» وكود مرفوض. الحالة لوحدها
-    // بتقول canWrite، ولو الكود ما اتحققش فالرد بيعلن قراءة فقط — البيانات مش بتتكتب (الحارس بيقرا
-    // صف القاعدة)، لكن الواجهة اللي بتبني على الرد ده ما ينفعش تكذب.
-    canWrite: state.canWrite && !!verified.valid,
+    // A5: canWrite من حكم الصف المخزَّن — كود غلط ما يقفلش كتابة محل دافع ولا يفتح منتهياً.
+    canWrite: state.canWrite,
     canBackupExport: state.canBackupExport,
     machineIdIgnored: idRes.ignoredProvided,
     recordPersisted: recordWritten,
@@ -1367,6 +1425,15 @@ handle('auth-set-profit-password', (_, oldPassword, newPassword) => {
 handle('auth-clear-all-data', (_, password) => {
   try {
     return getDb().clearAllDataVerified(String(password || ''));
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
+// D2: إقرار الختم المعلّق — القاعدة تتحقق من كلمة سر الأرباح وتاخد لقطة وتدقّق قبل إعادة الختم.
+handle('db-acknowledge-pending-seal', async (_, password) => {
+  try {
+    return await getDb().acknowledgePendingSeal(String(password || ''));
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -1727,7 +1794,7 @@ handle('ai-voice-available', () => {
 });
 
 handle('ai-query-stock-movements', (_event, params) => {
-  const refusal = licenseExportRefusal();
+  const refusal = licenseUseRefusal();
   if (refusal) return refusal;
   try {
     if (!params || typeof params !== 'object') {
@@ -1741,7 +1808,7 @@ handle('ai-query-stock-movements', (_event, params) => {
 });
 
 handle('ai-query-audit-logs', (_event, params) => {
-  const refusal = licenseExportRefusal();
+  const refusal = licenseUseRefusal();
   if (refusal) return refusal;
   try {
     if (!params || typeof params !== 'object') {

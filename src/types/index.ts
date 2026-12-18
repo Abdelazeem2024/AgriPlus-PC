@@ -91,6 +91,16 @@ export interface InvoiceItem {
   costEstimated?: boolean;
   /** AG-P2-M75: التكلفة غير معروفة (لا رقم مقاس) — تُعدّ وتُسمّى وتخرج من الربح المؤكد */
   costUnknown?: boolean;
+  /** كمية البيع فوق المخزون (بلا طبقة) على سطر بيع، أو كمية مرتجع خُصصت للعجز */
+  stockShortfall?: number;
+  shortfallQty?: number;
+  unknownQty?: number;
+  discountSharePi?: number;
+  consumedLayers?: { layerId: string; productId: string; quantity: number; unitCost: number; costUnknown: boolean; date: string; seq?: number; receiptId?: string }[];
+  /** M1/M2: أجزاء مرتجع العميل المخصصة (عجز ← مجهول ← معروف بترتيب الاستهلاك)، بهوية كل جزء */
+  returnCostParts?: { quantity: number; unitCost: number | null; unknown?: boolean; estimated?: boolean; shortfall?: boolean; layerCostUnknown?: boolean; layerId?: string; receiptId?: string; date?: string; seq?: number; invoiceLineIndex?: number }[];
+  /** الأجزاء اللي رجعت طبقة فعلًا بهويتها — دفتر سحب أثر المرتجع عند تعديله/إلغائه */
+  restoredLayers?: { productId: string; quantity: number; unitCost: number; receiptId: string; layerId?: string; date?: string; seq?: number; costUnknown?: boolean }[];
   productId: string;
   productName: string;
   quantity: number;
@@ -140,9 +150,15 @@ export interface Return {
   refundAmount?: number;
   /** AG-P2-01: مرتجع غير مربوط بفاتورة ولا يحمل تكلفة البيع — تكلفته مجهولة لا سعر اليوم */
   costUnknown?: boolean;
+  cancelled?: boolean;
+  cancelReason?: string;
+  cancelledAt?: string;
+  /** M3: كاش خرج للعميل وفضل معاه بعد تعديل/إلغاء — مديونية عليه، لا يُمسح عند الحفظ */
+  cashNotReturned?: number;
   date: string;
   notes: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 /** طبقة مخزون بسعر شراء محدد (FIFO للأرباح) */
@@ -241,6 +257,10 @@ export interface LicenseInfo {
   stateReasons?: string[];
   canRead?: boolean;
   canWrite?: boolean;
+  /** A11: التصدير مفتوح دائماً بسياسة المالك — مصدره آلة الحالة */
+  canBackupExport?: boolean;
+  /** A9: مصدر بصمة الجهاز (smbios-uuid/baseboard-serial/disk-serial/identity/legacy-os) */
+  machineIdSource?: string | null;
   /** حالة الكود المسمّاة (بند 9): مفصولة عن حالة الجهاز */
   codeStatus?: 'verified' | 'rejected' | 'absent';
   /** هل اتكتب صف الترخيص فعلاً بعد التحقق (license-validate) */

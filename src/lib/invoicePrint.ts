@@ -2,7 +2,7 @@ import type { Invoice, InvoicePaperSize } from '../types';
 import { liveReturns, cashKeptByCustomer } from './returnCancel';
 // بند 14: `AppData` مصدره `src/db/storage` زي باقي الملفات (types ما بيصدّرهوش).
 import type { AppData } from '../db/storage';
-import { formatCurrency, formatMoney, formatDate } from './utils';
+import { formatCurrency, formatMoney, formatDate, shopCurrency, todayLocalDate } from './utils';
 import { getInvoiceUnreadablePriceLines, getCustomerBalance, collectCustomerUnreadableAmounts } from './accounting';
 import { readMoney } from './amounts';
 import { appAlert } from './dialogs';
@@ -166,8 +166,8 @@ const MM_PER_PX = 25.4 / 96;
  * ٥٨–٨٠ مم ما فيهاش عرض لـ«1,250.00 ج.م» في عمود، والرمز في كل سطر بيلفّ السطر
  * لسطرين وبيطوّل الرول.
  */
-function currencySuffix(): string {
-  return formatCurrency(0).replace(/^[\s\u200E-]*[\d.,]+\s*/, '').trim() || 'ج.م';
+function currencySuffix(settings?: { currency?: string } | null): string {
+  return shopCurrency(settings);
 }
 
 /** مبلغ على الورق الحراري: نفس الفورماتر، بلا رمز العملة. */
@@ -212,7 +212,7 @@ export function estimateRollHeightMm(spec: InvoicePageSpec, options: PrintReport
   }
 
   // ٨٪ فوق كتلة الصفوف: سطر بيلفّ على سطرين بيفضل مساحة، والقص مرفوض
-  const total = spec.est.headMm + rowsMm * 1.08 + notesMm + spec.est.footMm + 2 * spec.marginMm + 2;
+  const total = spec.est.headMm + 4 + rowsMm * 1.08 + notesMm + spec.est.footMm + 2 * spec.marginMm + 2; // +4مم سطر التعريف المكرر P1
   return Math.min(1000, Math.max(60, Math.ceil(total)));
 }
 
@@ -239,6 +239,7 @@ function pageSpecCss(spec: InvoicePageSpec): string {
     rules.push(`.title-band h1 { font-size: ${spec.baseFontPx + 1}px; }`);
     rules.push(`.title-band .subtitle { font-size: ${spec.baseFontPx - 1}px; opacity: 1; color: var(--muted); }`);
     rules.push(`thead th { font-size: ${spec.baseFontPx}px; padding: 3px 4px; white-space: normal; }`);
+    rules.push(`thead tr.identity-row th { font-size: ${spec.baseFontPx - 1}px; padding: 2px 4px; }`);
     rules.push(`tbody td { font-size: ${spec.baseFontPx}px; padding: 3px 4px; }`);
     // بلوك الملاحظات في المحرك ليه ستايل inline (margin 10px · padding 8px 12px · خلفية ·
     // حد يمين · خط 11px)، فالستايل العادي ما بيغلبوش: هنا `!important` بالقصد.
@@ -355,9 +356,9 @@ export function buildInvoiceSheet(inv: Invoice, data: AppData): InvoiceSheetResu
   }
 
   const spec = INVOICE_PAGE_SPECS[pageSize];
-  const cur = currencySuffix();
+  const cur = currencySuffix(data.settings);
   // على الرول الحراري المبلغ بلا رمز، والرمز في رأس العمود مرة واحدة.
-  const money = spec.thermal ? moneyBare : (n: number) => formatCurrency(n);
+  const money = spec.thermal ? moneyBare : (n: number) => formatCurrency(n, cur);
   // ١١ ديسمبر (تدقيق عدائي): سعر الوحدة كان بيتطبع بمنزلتين والإجمالي محسوب بأربع، فسطر
   // «3 × 12.35 = 37.04» بيخلي العميل يضرب بنفسه ويطلع 37.05. السعر بيتطبع بدقته الحقيقية
   // (لحد ٤ خانات، بلا أصفار زايدة)، والسطر اللي فيه كسر تحت القرش بيتقال في ملاحظة على الورقة.
@@ -381,7 +382,7 @@ export function buildInvoiceSheet(inv: Invoice, data: AppData): InvoiceSheetResu
   const headers = spec.columns === 3
     ? ['الصنف', `كمية × سعر (${cur})`, `الإجمالي (${cur})`]
     : spec.thermal
-      ? ['الصنف', 'كمية', `سعر (${cur})`, `إجمالي (${cur})`]
+      ? ['الصنف', 'كمية', 'سعر', `إجمالي (${cur})`]
       : ['الصنف', 'الكمية', 'السعر', 'الإجمالي'];
 
   const rows: (string | number)[][] = spec.columns === 3
@@ -398,7 +399,9 @@ export function buildInvoiceSheet(inv: Invoice, data: AppData): InvoiceSheetResu
       ]);
   const totals = (label: string, value: string): (string | number)[] =>
     spec.columns === 3 ? [label, '', value] : [label, '', '', value];
-  rows.push(totals('الإجمالي', money(inv.subtotal)));
+  const totalsStartIndex = items.length;
+  // P4: على الرول بلا خصم الإجمالي = الصافي، فبيتخفى ويفضل الصافي بس.
+  if (!spec.thermal || inv.discount > 0) rows.push(totals('الإجمالي', money(inv.subtotal)));
   if (inv.discount > 0) rows.push(totals('الخصم', money(-inv.discount)));
   rows.push(totals('الصافي', money(inv.total)));
   const totalsRowIndex = rows.length - 1;
@@ -491,14 +494,24 @@ export function buildInvoiceSheet(inv: Invoice, data: AppData): InvoiceSheetResu
       + (account.refunds > 0 ? ` · مسترد ${money(account.refunds)}` : '')
       + (account.cashKept > 0.005 ? ` · كاش محتجز من مرتجع ملغي ${money(account.cashKept)}` : '')
       + ` · مدفوع ${money(account.paid)}`
-      + ` · المتبقي ${account.unknown > 0 ? `غير معروف (${account.unknown} مبلغ غير مقروء)` : money(account.balance)}`
+      // M10: رصيد سالب = فلوس للعميل عند المحل — «رصيد دائن للعميل» بالقيمة المطلقة،
+      // مش «المتبقي -100» اللي بتقرا دينًا عليه.
+      + (account.unknown > 0
+        ? ` · المتبقي غير معروف (${account.unknown} مبلغ غير مقروء)`
+        : account.balance < -0.005
+          ? ` · رصيد دائن للعميل ${money(Math.abs(account.balance))}`
+          : ` · المتبقي ${money(account.balance)}`)
     : '';
 
   // التفصيل: المرتبط بالفاتورة برقمه. التحصيل غير المرتبط بيتقال على الحساب، مش هنا.
   const paymentDetail = unreadableLinked.length > 0
     ? `${unreadableLinked.length} تحصيل مرتبط مبلغه غير مقروء (${unreadableLinked.map(receiptLabel).join(' · ')}) — المدفوع والمتبقي غير معروفين`
     : (linkedRows.length ? `مرتبط بالفاتورة: ${money(linkedPaid)} (${linkedNames})` : '');
-  const accountShort = account ? (account.unknown > 0 ? 'غير معروف' : money(account.balance)) : '';
+  const accountShort = account
+    ? (account.unknown > 0 ? 'غير معروف'
+      : account.balance < -0.005 ? `رصيد دائن للعميل ${money(Math.abs(account.balance))}`
+      : money(account.balance))
+    : '';
   // قرار المالك (١١/١٢): الفاتورة اللي اتعدّلت بعد ما اتطُبعت لازم الورقة تقول كده — الورق القديم
   // في إيد العميل، والجديد لازم يتعرف. الشرط على التوقيتين، مش على وجود الملاحظة.
   const editedAfterPrint = !!(inv.printedAt && inv.updatedAt && new Date(inv.updatedAt).getTime() > new Date(inv.printedAt).getTime());
@@ -510,8 +523,8 @@ export function buildInvoiceSheet(inv: Invoice, data: AppData): InvoiceSheetResu
     // على الرول: سطرين بالظبط (قرار المالك) — الرول ورق ضيق وكل سطر بيتحسب
     ? [
         `فاتورة ${inv.number} · ${formatDate(inv.date)}`,
-        `مدفوع على الفاتورة ${paidText} · متبقي ${remainingText} ${cur}`
-          + (account ? ` · على الحساب ${accountShort}` : '')
+        `مدفوع على الفاتورة ${paidText} · متبقي ${remainingText}${remainingText === 'غير معروف' ? '' : ' ' + cur}`
+          + (account ? (account.unknown === 0 && account.balance < -0.005 ? ` · ${accountShort}` : ` · على الحساب ${accountShort}`) : '')
           + (paymentDetail ? ' · ' + paymentDetail : '')
           + (editedAfterPrint ? ' · ' + editedMark : '')
       ]
@@ -550,11 +563,14 @@ export function buildInvoiceSheet(inv: Invoice, data: AppData): InvoiceSheetResu
     headers,
     rows,
     totalsRowIndex,
+    totalsStartIndex,
+    currency: cur,
+    identityLine: `فاتورة ${inv.number} — العميل: ${String((data.customers || []).find((c: any) => String(c?.id || '') === String(inv.customerId || ''))?.name || inv.customerName || 'بدون اسم')}`,
     notes,
     footerNote: 'شكراً لتعاملكم معنا'
   };
 
-  return { ok: true, options, fileName: `فاتورة-${inv.number}.pdf`, pageSize, pageSizeWarning: pageSizeResolved.warning };
+  return { ok: true, options, fileName: `فاتورة-${inv.number}-${todayLocalDate()}.pdf`, pageSize, pageSizeWarning: pageSizeResolved.warning };
 }
 
 export interface InvoiceHtmlResult {

@@ -161,11 +161,11 @@ export const UNSUPPORTED_PATTERNS: { topic: 'commission' | 'expenses' | 'expiry_
 ];
 
 export const HELP_TOPIC_PATTERNS: { topic: string; regex: RegExp }[] = [
-  { topic: 'new_invoice', regex: /(انشاء|عمل|اضافه|تسجيل|اصدار)\s*(فاتوره|بيع)/ },
-  { topic: 'add_customer', regex: /(اضافه|تسجيل|انشاء)\s*(عميل|زبون)/ },
-  { topic: 'add_product', regex: /(اضافه|تسجيل|انشاء)\s*(صنف|منتج|مبيد|سماد)/ },
-  { topic: 'add_collection', regex: /(تسجيل|اضافه|عمل)\s*(تحصيل|دفعه|سداد|قبض)/ },
-  { topic: 'customer_return', regex: /(عمل|تسجيل|اضافه)\s*مرتجع(\s*عميل)?/ },
+  { topic: 'new_invoice', regex: /(انشاء|انشئ|عمل|اعمل|اضافه|اضيف|تسجيل|اسجل|اصدار|اصدر|افتح)\s*(فاتوره|بيع)/ },
+  { topic: 'add_customer', regex: /(اضافه|اضيف|تسجيل|اسجل|انشاء|انشئ)\s*(عميل|زبون)/ },
+  { topic: 'add_product', regex: /(اضافه|اضيف|تسجيل|اسجل|انشاء|انشئ)\s*(صنف|منتج|مبيد|سماد)/ },
+  { topic: 'add_collection', regex: /(تسجيل|اسجل|اضافه|اضيف|عمل|اعمل)\s*(تحصيل|دفعه|سداد|قبض)/ },
+  { topic: 'customer_return', regex: /(عمل|اعمل|تسجيل|اسجل|اضافه|اضيف)\s*مرتجع(\s*عميل)?/ },
   { topic: 'rep_return', regex: /(مرتجع\s*(ل?مندوب|للمورد)|ارجاع\s*بضاعه\s*للمندوب)/ },
   { topic: 'backup', regex: /(نسخ\s*احتياطي|نسخه\s*احتياطيه|باك\s*اب)/ },
   { topic: 'profit_password', regex: /(كلمه\s*(سر|مرور)\s*(الارباح)?|قفل\s*الارباح)/ }

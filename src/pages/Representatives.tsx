@@ -109,6 +109,11 @@ export default function Representatives() {
                         الرصيد مش شامل {bal.unknownReceipts + bal.unknownReturns} مستند قيمته غير مقروءة ({bal.unknownReceipts} استلام، {bal.unknownReturns} مرتجع)
                       </span>
                     )}
+                    {bal.unknownOpeningLines > 0 && (
+                      <span className="block text-[10px] font-normal text-amber-700 dark:text-amber-300" data-rep-unknown-opening="1">
+                        الرصيد مش شامل {bal.unknownOpeningLines} سطر بضاعة أول مدة بتكلفة غير معروفة
+                      </span>
+                    )}
                   </td>
                   <td className="p-4">
                     <div className="flex gap-2">

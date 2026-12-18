@@ -14,6 +14,7 @@ import SearchSelect from '../components/SearchSelect';
 import NumberInput, { readFieldMoney, fieldTextHint } from '../components/NumberInput';
 import { customerCreditOnInvoice } from '../lib/invoiceCredit';
 import { invoiceRemaining } from '../lib/accounting';
+import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
 
 export default function EditInvoice() {
   const submitWrite = useWriteForm();
@@ -118,7 +119,7 @@ export default function EditInvoice() {
       return;
     }
     if (qty <= 0) {
-      appAlert('أدخل كمية صالحة أكبر من صفر');
+      appAlert(quantityProblemMessage('الكمية', qty));
       return;
     }
     const existing = items.find(i => i.productId === product.id);
@@ -180,7 +181,9 @@ export default function EditInvoice() {
     }
     for (const item of items) {
       if (!(item.quantity > 0) || item.unitPrice < 0) {
-        appAlert(`أدخل كمية وسعراً صالحين للصنف "${item.productName}"`);
+        appAlert(!(item.quantity > 0)
+          ? quantityProblemMessage(`كمية الصنف "${item.productName}"`, item.quantity)
+          : priceProblemMessage(`سعر الصنف "${item.productName}"`, item.unitPrice));
         return;
       }
     }
