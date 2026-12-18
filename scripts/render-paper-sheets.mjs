@@ -1,7 +1,8 @@
 // يرسم أوراق المحل الأربعة من نفس دوال الورق الحقيقية، ويحوّلها صور PNG للمراجعة البصرية.
 import path from 'node:path'; import fs from 'node:fs'; import esbuild from 'esbuild';
+import { fileURLToPath } from 'node:url';
 const { boot } = await import('../tests/helpers/repro/_harness.mjs');
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const b = boot(); const db = b.load('db.cjs'); db.initDatabase();
 const now = new Date().toISOString();
 const accOut = path.join(ROOT, 'node_modules', '.tmp', 'paper-acc-' + process.pid + '.mjs');

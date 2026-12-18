@@ -1,7 +1,8 @@
 // يرسم ورقة التكاليف (AGP-070) بحالتين — بطبقات مستقبلية وبدونها — من نفس دوال الورق الحقيقية.
 // التشغيل: node scripts/render-cost-sheet.mjs
 import path from 'node:path'; import fs from 'node:fs'; import esbuild from 'esbuild';
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+import { fileURLToPath } from 'node:url';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = '/downloads/paper-sheets';
 fs.mkdirSync(outDir, { recursive: true });
 const tmp = path.join(ROOT, 'node_modules', '.tmp', 'costsheet-' + process.pid + '.mjs');

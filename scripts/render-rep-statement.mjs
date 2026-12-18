@@ -2,7 +2,8 @@
 // استلام 1,000 − مرتجع 300 − مدفوع 0 = 700. وبنسخة تانية فيها مرتجع تكلفته غير معروفة.
 // التشغيل: node scripts/render-rep-statement.mjs
 import path from 'node:path'; import fs from 'node:fs'; import esbuild from 'esbuild';
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+import { fileURLToPath } from 'node:url';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = '/downloads/paper-sheets';
 fs.mkdirSync(outDir, { recursive: true });
 const tmp = path.join(ROOT, 'node_modules', '.tmp', 'repstmt-' + process.pid + '.mjs');
