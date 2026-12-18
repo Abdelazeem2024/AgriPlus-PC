@@ -42,7 +42,9 @@ for (const s of stepsOf(gate)) {
 // ٣) وظيفة البناء على ويندوز وبتعتمد على البوابة
 const build = jobs.build;
 assert.ok(build, 'مفيش وظيفة اسمها build');
-assert.match(String(build['runs-on']), /^windows-latest/, 'وظيفة build لازم تشتغل على windows-latest');
+// windows-2022 مثبّتة قصداً: صورة windows-latest بقت VS18، وnode-gyp القديم اللي جاي
+// مع better-sqlite3 مش بيتعرّف عليها فبيقع npm ci في وظيفة البناء. VS2022 متعرّف عليه.
+assert.equal(String(build['runs-on']), 'windows-2022', 'وظيفة build لازم تشتغل على windows-2022 (VS2022 اللي node-gyp بيتعرّف عليه)');
 assert.ok(needsOf(build).includes('gate'), 'وظيفة build من غير needs: gate — المثبّت هيتولد وبوابة حمرا');
 
 // ٤) أي وظيفة بتنادي electron-builder لازم تكون معتمدة على البوابة (ما عدا gate نفسها)
