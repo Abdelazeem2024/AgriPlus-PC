@@ -2,7 +2,7 @@
 #
 # ١٢ ديسمبر (طلب المالك): «نسخة الكمبيوتر تتبني من GitHub زي الهاتف».
 # ١٣ ديسمبر (قرار القائد): بوابة الحراس مفصولة عن سلسلة البناء. الحراس بتشتغل كاملة على
-# `ubuntu-latest` (هي مكتوبة لينكس: chrome، /tmp، sh)، والبناء على `windows-latest` بيعتمد
+# `ubuntu-latest` (هي مكتوبة لينكس: chrome، /tmp، sh)، والبناء على `windows-2022` بيعتمد
 # عليها بـ`needs: gate` — المثبّت ما يتولدش لو البوابة حمرا. مفيش أي علم تخطّي ولا متغير
 # بيقفل الحراس: نفس المعنى، مش تخطّي.
 name: Build Windows (installer)
@@ -54,9 +54,11 @@ jobs:
         run: xvfb-run -a npm run verify:security-gate
 
   # البناء على ويندوز، بعد بوابة خضرا بس.
+  # windows-2022 مثبّتة قصداً: صورة windows-latest بقت VS18، وnode-gyp القديم اللي جاي
+  # مع better-sqlite3 مش بيتعرّف عليها فبيقع npm ci. VS2022 على windows-2022 متعرّف عليه.
   build:
     needs: gate
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
       - name: Checkout
