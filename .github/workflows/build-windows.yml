@@ -79,6 +79,13 @@ jobs:
           node scripts/inject-update-pubkey.cjs
           node scripts/update-key-gate.cjs --require
 
+      # Python 3.11 مثبّت قصداً: gyp اللي جاي مع node-gyp القديم بيستورد distutils،
+      # ودي اتشالت من Python 3.12 فبيقع بناء better-sqlite3 في npm ci.
+      - name: Setup Python 3.11 (node-gyp distutils)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+
       # الاعتماديات بالإصدارات المقفولة. `npm ci` مش `npm install` — عشان اللي بيتبني هنا
       # هو نفس اللي بيتبني على جهاز المطوّر، مش نسخة أحدث من مكتبة.
       - name: Install dependencies
