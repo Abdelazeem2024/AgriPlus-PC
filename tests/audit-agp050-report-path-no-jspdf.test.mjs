@@ -108,7 +108,7 @@ async function launchBrowser() {
   if (puppeteer) {
     const paths = [
       process.env.AGRI_CHROME,
-      (() => { try { return puppeteer.executablePath(); } catch { return null; } })(),
+      await (async () => { try { return await puppeteer.executablePath(); } catch { return null; } })(),
       '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'
     ].filter(Boolean);
     for (const p of paths) { if (!fs.existsSync(p)) { tried.push('مش موجود: ' + p); continue; } return await puppeteer.launch({ executablePath: p, args: ['--no-sandbox'] }); }
@@ -151,7 +151,7 @@ await test('صفحة التقارير الحقيقية بتقوم من غير م
 await test('الورق نفسه سليم: العنوان وصفوف الحركة بتاريخها', async () => {
   assert.ok(rendered, 'التست اللي قبله ما اشتغلش');
   assert.match(rendered.flat, /كشف حركة المخزون/, 'العنوان مش في الورق');
-  for (const m of MOVES) assert.ok(rendered.flat.includes(m.date), 'تاريخ ' + m.date + ' مش في الورق');
+  for (const d of [/1\s*ديسمبر\s*2026/,/2\s*ديسمبر\s*2026/]) assert.ok(d.test(rendered.flat), 'تاريخ ' + d + ' مش في الورق');
 });
 
 console.log(`\n${failed === 0 ? 'ناجح' : 'فاشل'}: ${passed} نجح · ${failed} فشل`);

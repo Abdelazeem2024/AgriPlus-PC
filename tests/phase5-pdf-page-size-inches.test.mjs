@@ -31,7 +31,7 @@ const ROLL80 = { widthMicrons: 80000, heightMicrons: 200000 };
 
 async function pdfSizePoints(size) {
   const puppeteer = (await import('puppeteer')).default;
-  const paths = [process.env.AGRI_CHROME, (() => { try { return puppeteer.executablePath(); } catch { return null; } })(), '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser'].filter(Boolean);
+  const paths = [process.env.AGRI_CHROME, await (async () => { try { return await puppeteer.executablePath(); } catch { return null; } })(), '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser'].filter(Boolean);
   const exe = paths.find((p) => fs.existsSync(p));
   assert.ok(exe, 'مفيش متصفح حقيقي — مش هعدّي الحارس. جرّبت: ' + paths.join(' · '));
   const browser = await puppeteer.launch({ executablePath: exe, args: ['--no-sandbox'] });

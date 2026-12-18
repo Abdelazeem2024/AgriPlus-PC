@@ -97,7 +97,7 @@ async function launchBrowser() {
   if (puppeteer) {
     const paths = [
       process.env.AGRI_CHROME,
-      (() => { try { return puppeteer.executablePath(); } catch { return null; } })(),
+      await (async () => { try { return await puppeteer.executablePath(); } catch { return null; } })(),
       '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
       '/usr/bin/google-chrome-stable', '/snap/bin/chromium',
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'

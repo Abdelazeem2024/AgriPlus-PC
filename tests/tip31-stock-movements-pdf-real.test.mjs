@@ -84,7 +84,7 @@ async function launchBrowser() {
   if (puppeteer) {
     const paths = [
       process.env.AGRI_CHROME,
-      (() => { try { return puppeteer.executablePath(); } catch { return null; } })(),
+      await (async () => { try { return await puppeteer.executablePath(); } catch { return null; } })(),
       '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
       '/usr/bin/google-chrome-stable', '/snap/bin/chromium',
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
@@ -175,13 +175,13 @@ await test('العنوان في الورق: «كشف حركة المخزون»',
 });
 
 const MOVES_EXPECT = [
-  { product: 'مبيد أ', type: 'توريد / دخول', qty: '10', ref: 'SR-1', date: '2026-12-01' },
-  { product: 'مبيد أ', type: 'صرف / بيع', qty: '3', ref: 'INV-1', date: '2026-12-02' },
-  { product: 'سماد ب', type: 'توريد / دخول', qty: '5', ref: 'SR-2', date: '2026-12-03' }
+  { product: 'مبيد أ', type: 'توريد / دخول', qty: '10', ref: 'SR-1', date: /1\s*ديسمبر\s*2026/ },
+  { product: 'مبيد أ', type: 'صرف / بيع', qty: '3', ref: 'INV-1', date: /2\s*ديسمبر\s*2026/ },
+  { product: 'سماد ب', type: 'توريد / دخول', qty: '5', ref: 'SR-2', date: /3\s*ديسمبر\s*2026/ }
 ];
 
 await test('٣ صفوف حركة على الورق — مش جدول فاضي', async () => {
-  const rows = rendered.text.split('\n').filter((l) => /2026-12-0\d/.test(stripMarks(l)));
+  const rows = rendered.text.split('\n').filter((l) => /[123]\s*ديسمبر\s*2026/.test(stripMarks(l)));
   assert.equal(rows.length, 3, 'عدد صفوف الحركة على الورق ' + rows.length + ' بدل ٣');
 });
 
@@ -191,22 +191,22 @@ await test('كل صف: الصنف والكمية والمرجع والتاريخ
   const norm = (t) => String(t).replace(/\s*\/\s*/g, '/').replace(/\s+/g, ' ').trim();
   const lines = rendered.text.split('\n').map((l) => norm(stripMarks(l)));
   MOVES_EXPECT.forEach((m, i) => {
-    const line = lines.find((l) => l.includes(m.date));
+    const line = lines.find((l) => m.date.test(l));
     assert.ok(line, 'صف بتاريخ ' + m.date + ' مش في الورق');
     assert.ok(line.includes(m.product), 'صف ' + (i + 1) + ': اسم الصنف مش في السطر — ' + line);
     assert.ok(line.includes(m.ref), 'صف ' + (i + 1) + ': المرجع مش في السطر — ' + line);
     assert.ok(line.includes(norm(m.type)), 'صف ' + (i + 1) + ': نوع الحركة مش في السطر — ' + line);
     // الكمية: رقم مستقل في السطر (١٠ · ٣ · ٥) — مش جزء من مرجع ولا تاريخ.
-    const qtyTokens = line.replace(/2026-12-0\d/g, ' ').replace(/[A-Z]+-\d+/g, ' ').split(' ').filter(Boolean);
+    const qtyTokens = line.replace(/[123]\s*ديسمبر\s*2026/g, ' ').replace(/[A-Z]+-\d+/g, ' ').split(' ').filter(Boolean);
     assert.ok(qtyTokens.includes(m.qty), 'صف ' + (i + 1) + ': الكمية ' + m.qty + ' مش في السطر — ' + line);
   });
 });
 
 await test('التاريخ على الورق = تاريخ الحركة نفسه (مفيش يوم قبله)', async () => {
   const flat = rendered.flat;
-  for (const m of MOVES_EXPECT) assert.ok(flat.includes(m.date), 'تاريخ ' + m.date + ' مش في الورق');
+  for (const m of MOVES_EXPECT) assert.ok(m.date.test(flat), 'تاريخ ' + m.date + ' مش في الورق');
   // عيب التاريخ المعروف في مسار التقارير: 'YYYY-MM-DD' بتتقرا UTC وبتتنسّق محلياً فبتطبع اليوم اللي قبله.
-  assert.ok(!flat.includes('2026-11-30'), 'الورق بيطبع 2026-11-30 — اليوم اللي قبل التاريخ (عيب المنطقة الزمنية)');
+  assert.ok(!/30\s*نوفمبر\s*2026/.test(flat), 'الورق بيطبع 30 نوفمبر 2026 — اليوم اللي قبل التاريخ (عيب المنطقة الزمنية)');
 });
 
 await test('الورقة دي بتمر على طابعة بمقاس A4 صريح من المنتج — والمقيس إن الورق طلع A4', async () => {

@@ -122,7 +122,7 @@ async function launchBrowser() {
   if (puppeteer) {
     const paths = [
       process.env.AGRI_CHROME,
-      (() => { try { return puppeteer.executablePath(); } catch { return null; } })(),
+      await (async () => { try { return await puppeteer.executablePath(); } catch { return null; } })(),
       '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
       '/usr/bin/google-chrome-stable', '/snap/bin/chromium',
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
@@ -226,7 +226,11 @@ function balanceCard(text) {
   const lines = text.split('\n');
   const at = lines.findIndex((l) => /المتبقي/.test(l));
   assert.ok(at > -1, 'كارت الرصيد مش في الورق');
-  const valueLine = lines.slice(at + 1).find((l) => /\d/.test(l)) || '';
+  // قيم الكارت ممكن تطلع في سطر واحد أو كل قيمة في سطر (تخطيط مكدّس) — بنجمع
+  // أول ٣ مبالغ بعد عنوان الكارت وقبل سطر إنشاء التقرير، بنفس الترتيب.
+  const region = lines.slice(at + 1);
+  const end = region.findIndex((l) => /تم إنشاء هذا التقرير/.test(l));
+  const valueLine = region.slice(0, end > -1 ? end : undefined).join(' ');
   const money = [...valueLine.matchAll(/[\d,]+\.\d{2}/g)].map((m) => m[0]);
   return { remaining: money[0] || '', credit: money[1] || '', debit: money[2] || '', valueLine };
 }
