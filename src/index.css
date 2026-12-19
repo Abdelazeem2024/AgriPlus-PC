@@ -206,3 +206,6 @@ input, textarea, select, button { pointer-events: auto; }
 .dark :is(.tint-red, .tint-amber, .tint-sky, .tint-stop) :is(p, label, span, li, strong, b):not([class*="text-"]) {
   color: inherit !important;
 }
+
+/* بطاقة التحديث: نص الأزرار مقروء في الداكن والفاتح (لا أبيض على أبيض) */
+.dark [data-update-banner] button { color: #f1f5f9 !important; background-color: #1e293b !important; border-color: #64748b !important; }

@@ -28,6 +28,13 @@ export default function Expenses() {
   const [date, setDate] = useState(todayLocalDate);
   const [notes, setNotes] = useState('');
   const [representativeId, setRepresentativeId] = useState('');
+  const [newCategory, setNewCategory] = useState('');
+  const NEW_CATEGORY = '__new_category__';
+  const [customCategories, setCustomCategories] = useState<string[]>(() => {
+    try { const raw = JSON.parse(localStorage.getItem('agri-expense-custom-categories') || '[]'); return Array.isArray(raw) ? raw.map(String) : []; }
+    catch { return []; }
+  });
+  const allCategories = Array.from(new Set([...EXPENSE_CATEGORIES, ...customCategories, ...(data.expenses || []).map(e => String(e.category || '').trim()).filter(Boolean)]));
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
 
@@ -59,13 +66,14 @@ export default function Expenses() {
     return { collections, refunds: refunds + kept, expenses, repPayments, net: collections - refunds - kept - expenses - repPayments };
   }, [data, today]);
 
-  const openNew = () => {
-    setEditing(null); setCategory(EXPENSE_CATEGORIES[0]); setAmount(0); setAmountRaw(null);
+  const openNew = (addItem = false) => {
+    setEditing(null); setCategory(addItem ? NEW_CATEGORY : EXPENSE_CATEGORIES[0]); setNewCategory('');
+    setAmount(0); setAmountRaw(null);
     setDate(todayLocalDate()); setNotes(''); setRepresentativeId(''); setShow(true);
   };
   const openEdit = (e: Expense) => {
     setEditing(e); setCategory(e.category); setAmount(Number(e.amount) || 0); setAmountRaw(null);
-    setDate(String(e.date).slice(0, 10)); setNotes(e.notes || ''); setRepresentativeId(e.representativeId || ''); setShow(true);
+    setDate(String(e.date).slice(0, 10)); setNotes(e.notes || ''); setRepresentativeId(e.representativeId || ''); setNewCategory(''); setShow(true);
   };
 
   const submit = (ev: React.FormEvent) => {
@@ -75,10 +83,25 @@ export default function Expenses() {
       if (amountRead.ambiguous) { appAlert(ambiguousMoneyMessage(amountRead.raw, amountRead.ambiguous)); return; }
       if (!amountRead.ok) { appAlert(unreadableMoneyMessage('مبلغ المصروف', amountRead.raw)); return; }
       if (!(Number(amountRead.value) > 0)) { appAlert(amountProblemMessage('مبلغ المصروف', Number(amountRead.value))); return; }
+      let finalCategory = category;
+      if (category === NEW_CATEGORY) {
+        finalCategory = newCategory.trim().replace(/\s+/g, ' ');
+        if (!finalCategory) { appAlert('اكتب اسم الصنف الجديد'); return; }
+        if (finalCategory.length > 60) { appAlert('اسم الصنف طويل — ٦٠ حرفًا كحد أقصى'); return; }
+        if (finalCategory === NEW_CATEGORY) { appAlert('اختر اسمًا آخر للصنف'); return; }
+        const existing = allCategories.find(c => c.trim().toLowerCase() === finalCategory.toLowerCase());
+        if (existing) finalCategory = existing;
+        else {
+          const next = [...customCategories, finalCategory];
+          setCustomCategories(next);
+          try { localStorage.setItem('agri-expense-custom-categories', JSON.stringify(next)); } catch { /* الصنف يبقى في المصروف نفسه */ }
+        }
+      }
       const rep = data.representatives.find(r => r.id === representativeId);
+      if (finalCategory === 'عمولة مندوب' && !rep) { appAlert('اختر المندوب لعمولة المندوب'); return; }
       const payload = {
-        category, amount: amountRead.value as any, date, notes,
-        ...(category === 'عمولة مندوب' && rep ? { representativeId: rep.id, representativeName: rep.name } : { representativeId: '', representativeName: '' })
+        category: finalCategory, amount: amountRead.value as any, date, notes,
+        ...(finalCategory === 'عمولة مندوب' && rep ? { representativeId: rep.id, representativeName: rep.name } : { representativeId: '', representativeName: '' })
       };
       const ok = await write(() => editing ? updateExpense(editing.id, payload) : addExpense(payload));
       if (!ok) return;
@@ -96,9 +119,14 @@ export default function Expenses() {
             {period.unreadable > 0 ? ` (${period.unreadable} مبلغ غير مقروء مستبعد)` : ''}
           </p>
         </div>
-        <button onClick={openNew} className="flex items-center gap-2 bg-accent-bg text-white px-4 py-2.5 rounded-xl font-medium hover:bg-emerald-600">
-          <Plus className="w-4 h-4" /> تسجيل مصروف
-        </button>
+        <div className="flex items-center gap-2">
+          <button onClick={() => openNew(true)} data-add-expense-item="1" className="flex items-center gap-2 bg-surface border border-slate-300 dark:border-slate-600 px-4 py-2.5 rounded-xl font-medium">
+            <Plus className="w-4 h-4" /> إضافة صنف
+          </button>
+          <button onClick={() => openNew()} className="flex items-center gap-2 bg-accent-bg text-white px-4 py-2.5 rounded-xl font-medium hover:bg-emerald-600">
+            <Plus className="w-4 h-4" /> تسجيل مصروف
+          </button>
+        </div>
       </div>
 
       <div className="bg-surface rounded-2xl shadow-soft border border-slate-100 dark:border-slate-700 p-4">
@@ -178,9 +206,15 @@ export default function Expenses() {
             <h3 className="text-lg font-bold">{editing ? 'تعديل مصروف' : 'تسجيل مصروف'}</h3>
             <select value={category} onChange={e => setCategory(e.target.value)}
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none">
-              {EXPENSE_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+              {allCategories.map(c => <option key={c} value={c}>{c}</option>)}
+              <option value={NEW_CATEGORY}>إضافة صنف جديد…</option>
             </select>
-            {category === 'عمولة مندوب' && (
+            {category === NEW_CATEGORY && (
+              <input autoFocus value={newCategory} onChange={e => setNewCategory(e.target.value)}
+                placeholder="اسم الصنف الجديد" maxLength={60} data-new-expense-category="1"
+                className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary" />
+            )}
+            {(category === 'عمولة مندوب' || (category === NEW_CATEGORY && newCategory.trim() === 'عمولة مندوب')) && (
               <SearchSelect
                 value={representativeId}
                 display={data.representatives.find(r => r.id === representativeId)?.name || ''}

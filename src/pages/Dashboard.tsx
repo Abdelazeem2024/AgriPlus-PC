@@ -3,10 +3,9 @@ import { liveReturns } from '../lib/returnCancel';
 import { useApp } from '../store/AppContext';
 import { formatCurrency, formatDate, todayLocalDate } from '../lib/utils';
 import { sumAmounts } from '../lib/amounts';
-import { getNetCollections, netCollectionsWarning, getCustomerBalance, getProfitSummary, collectCustomerUnreadableAmounts, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines, getRepresentativeBalance } from '../lib/accounting';
+import { getNetCollections, netCollectionsWarning, getProfitSummary, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines, } from '../lib/accounting';
 import { totalExpenses } from '../lib/expenses';
 import { cashKeptOf } from '../lib/returnCancel';
-import { whyCustomerBalance } from '../lib/whyBalance';
 import { Link } from 'react-router-dom';
 import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
 import { moneyMarkNodes } from '../components/MoneyMarkList';
@@ -90,31 +89,6 @@ export default function Dashboard() {
 
   const recentInvoices = [...data.invoices].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
 
-  // AG-P2-F (د3): بطاقة المديونية — الرقم نفسه الذي في قائمة العملاء وكشف الحساب:
-  // مجموع أرصدة العملاء الموجبة، ولكل عميل تفصيل «لماذا هذا الرقم؟» يجمع رصيده بالضبط.
-  const debtorRows = data.customers
-    .map(c => ({ customer: c, balance: getCustomerBalance(c, data) }))
-    .filter(r => r.balance > 0)
-    .sort((a, b) => b.balance - a.balance);
-  const totalDebt = Math.round(debtorRows.reduce((s, r) => s + r.balance, 0) * 100) / 100;
-  // M4: المستحق للمندوبين على المحل (يشمل بضاعة أول المدة باسمهم) من نفس دالة الرصيد.
-  const repPayableRows = data.representatives
-    .map(r => ({ rep: r, ...getRepresentativeBalance(r.id, data) }))
-    .filter(r => r.balance > 0)
-    .sort((a, b) => b.balance - a.balance);
-  const totalRepPayables = Math.round(repPayableRows.reduce((s, r) => s + r.balance, 0) * 100) / 100;
-  const repUnknownOpeningLines = repPayableRows.reduce((s, r) => s + r.unknownOpeningLines, 0);
-  // AG-P2: الرصيد استبعد صفوفاً مبالغها غير مقروءة، فالبطاقة تقول كم استبعدت ونطاقها
-  const debtUnreadable = data.customers.reduce((acc, c) => {
-    const u = collectCustomerUnreadableAmounts(c, data);
-    return {
-      total: acc.total + u.total,
-      invoices: acc.invoices + u.invoices,
-      collections: acc.collections + u.collections,
-      returns: acc.returns + u.returns
-    };
-  }, { total: 0, invoices: 0, collections: 0, returns: 0 });
-
   return (
     <div className="space-y-6">
       {/* عدّاد التجربة أعلى الشاشة الرئيسية بالنص المطلوب حرفياً، بينقص يومياً من trialDaysLeft. */}
@@ -135,76 +109,6 @@ export default function Dashboard() {
         );
       })()}
 
-      <div className="bg-surface rounded-2xl shadow-soft border border-slate-100 dark:border-slate-700 p-4">
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <h3 className="font-bold flex items-center gap-2"><Wallet className="w-4 h-4 text-red-500" /> المديونية</h3>
-          <div className="text-sm text-slate-500">
-            {debtorRows.length} عميل عليهم رصيد — الإجمالي <span className="font-bold text-red-500 dark:text-red-400 tabular-nums">{formatCurrency(totalDebt)}</span>
-          </div>
-        </div>
-        {debtUnreadable.total > 0 && (
-          <p className="text-xs text-amber-700 dark:text-amber-400 mt-2">
-            {debtUnreadable.total} مبلغ غير مقروء مستبعد من الإجمالي أعلاه (نطاقه: أرصدة العملاء — {debtUnreadable.invoices} فاتورة، {debtUnreadable.collections} تحصيل، {debtUnreadable.returns} مرتجع). لم يُحسب صفراً؛ صحّح المبلغ ليعود للرصيد.
-          </p>
-        )}
-        {debtorRows.length === 0 ? (
-          <p className="text-sm text-slate-400 mt-2">لا أحد عليه رصيد</p>
-        ) : (
-          <div className="mt-2 divide-y divide-slate-100 dark:divide-slate-700">
-            {debtorRows.slice(0, 8).map(r => {
-              const why = whyCustomerBalance(r.customer, data);
-              return (
-                <div key={r.customer.id} className="py-1.5">
-                  <div className="flex items-center justify-between gap-2 text-sm">
-                    <Link to={`/customers/${r.customer.id}/statement`} className="font-medium text-secondary">{r.customer.name}</Link>
-                    <span className="font-bold tabular-nums text-red-500 dark:text-red-400">{formatCurrency(r.balance)}</span>
-                  </div>
-                  <details className="text-[11px] text-slate-500">
-                    <summary className="cursor-pointer">لماذا هذا الرقم؟</summary>
-                    <div className="mt-1 pr-2 tabular-nums">
-                      {why.lines.map(l => (
-                        <div key={l.label} className="flex justify-between gap-2">
-                          <span>{l.sign === '-' ? '− ' : '+ '}{l.label}</span>
-                          <span>{formatCurrency(l.amount)}</span>
-                        </div>
-                      ))}
-                      <div className="flex justify-between gap-2 font-bold text-slate-700 dark:text-slate-200">
-                        <span>الرصيد</span><span>{formatCurrency(why.total)}</span>
-                      </div>
-                      <div className="text-[10px]">{why.formula}</div>
-                    </div>
-                  </details>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-      <div className="bg-surface rounded-2xl shadow-soft border border-slate-100 dark:border-slate-700 p-4" data-rep-payables="1">
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <h3 className="font-bold flex items-center gap-2"><UserCheck className="w-4 h-4 text-orange-500" /> المستحق للمندوبين على المحل</h3>
-          <div className="text-sm text-slate-500">
-            {repPayableRows.length} مندوب لهم رصيد — الإجمالي <span className="font-bold text-orange-600 dark:text-orange-400 tabular-nums">{formatCurrency(totalRepPayables)}</span>
-          </div>
-        </div>
-        {repUnknownOpeningLines > 0 && (
-          <p className="text-xs text-amber-700 dark:text-amber-400 mt-2">
-            الرقم مش شامل {repUnknownOpeningLines} سطر بضاعة أول مدة بتكلفة غير معروفة.
-          </p>
-        )}
-        {repPayableRows.length === 0 ? (
-          <p className="text-sm text-slate-400 mt-2">لا مستحق لمندوب على المحل</p>
-        ) : (
-          <div className="mt-2 divide-y divide-slate-100 dark:divide-slate-700">
-            {repPayableRows.slice(0, 8).map(r => (
-              <div key={r.rep.id} className="py-1.5 flex items-center justify-between gap-2 text-sm">
-                <Link to={`/representatives/${r.rep.id}/statement`} className="font-medium text-secondary">{r.rep.name}</Link>
-                <span className="font-bold tabular-nums text-orange-600 dark:text-orange-400">{formatCurrency(r.balance)}</span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
       <div>
         <h2 className="text-2xl font-bold text-slate-800 dark:text-white">لوحة التحكم</h2>
         {/* تدقيق مستقل (١.٧.٣٦): كان العنوان بيقول «نشاطك اليوم» والبطاقات بتحسب كل الفترة

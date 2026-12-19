@@ -1,0 +1,30 @@
+/**
+ * عدّاد الجرس الأحمر (حكم المالك ١٩ ديسمبر): يظهر فقط بعدد الإشعارات
+ * الجديدة غير المقروءة (تحديث/إعلان)، ويختفي بعد فتح الإشعارات.
+ * تنبيهات نقص المخزون تظهر داخل القائمة بلا عدد أحمر وبلا صوت.
+ */
+export const READ_NOTIFICATIONS_KEY = 'agri-read-notifications-v1';
+
+type Store = { getItem: (k: string) => string | null; setItem: (k: string, v: string) => void };
+function defaultStore(): Store | null {
+  try { return typeof localStorage !== 'undefined' ? localStorage : null; } catch { return null; }
+}
+function readIds(store: Store | null): string[] {
+  if (!store) return [];
+  try {
+    const raw = store.getItem(READ_NOTIFICATIONS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch { return []; }
+}
+export function countUnreadNotifications(ids: string[], store: Store | null = defaultStore()): number {
+  const clean = Array.from(new Set((ids || []).map(id => String(id || '').trim()).filter(Boolean)));
+  const read = new Set(readIds(store));
+  return clean.filter(id => !read.has(id)).length;
+}
+export function markNotificationsRead(ids: string[], store: Store | null = defaultStore()): void {
+  if (!store) return;
+  const clean = Array.from(new Set((ids || []).map(id => String(id || '').trim()).filter(Boolean)));
+  const merged = Array.from(new Set([...readIds(store), ...clean])).slice(-200);
+  try { store.setItem(READ_NOTIFICATIONS_KEY, JSON.stringify(merged)); } catch { /* العدد مش عرض حياة */ }
+}

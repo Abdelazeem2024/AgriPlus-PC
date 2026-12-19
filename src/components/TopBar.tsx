@@ -8,6 +8,7 @@ import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
 import { fetchAnnouncements, type Announcement } from '../lib/announcements';
 import { getDesktopUpdates, type UpdateState } from '../lib/desktopUpdates';
 import { notifyNewArrivals } from '../lib/notificationSound';
+import { countUnreadNotifications, markNotificationsRead } from '../lib/notificationBadge';
 
 interface SearchResult {
   id: string;
@@ -32,15 +33,21 @@ export default function TopBar() {
 
   const isPaidActive = !!(data.license?.activated && licenseValid);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [selectedAnnouncement, setSelectedAnnouncement] = useState<Announcement | null>(null);
+  const [readTick, setReadTick] = useState(0);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   useEffect(() => {
     let alive = true;
-    fetchAnnouncements().then(list => {
+    const loadAnnouncements = () => fetchAnnouncements().then(list => {
       if (!alive) return;
       setAnnouncements(list);
       // F-sound: إعلان جديد بس بيصوّت، مرة واحدة، ولا تكرار عند كل فتح.
       notifyNewArrivals(list.map(a => 'ann:' + a.id));
     }).catch(() => {});
+    loadAnnouncements();
+    // إعلان يُنشر أثناء جلسة طويلة أو بعد عودة النت يظهر بلا إعادة تشغيل.
+    const timer = window.setInterval(loadAnnouncements, 30 * 60 * 1000);
+    window.addEventListener('online', loadAnnouncements);
     const updates = getDesktopUpdates();
     let off: (() => void) | undefined;
     if (updates) {
@@ -55,7 +62,7 @@ export default function TopBar() {
       updates.state().then(onUpdate).catch(() => {});
       off = updates.onState(onUpdate);
     }
-    return () => { alive = false; if (off) off(); };
+    return () => { alive = false; window.clearInterval(timer); window.removeEventListener('online', loadAnnouncements); if (off) off(); };
   }, []);
   const updateAvailable = !!updateState && ['available', 'ready', 'downloading'].includes(updateState.phase);
   const lowStockProducts = useMemo(
@@ -126,6 +133,31 @@ export default function TopBar() {
     else if (e.key === 'ArrowUp') { e.preventDefault(); setActiveIndex(i => Math.max(i - 1, 0)); }
     else if (e.key === 'Enter') { e.preventDefault(); pick(results[activeIndex]); }
     else if (e.key === 'Escape') { setOpen(false); }
+  };
+
+  const notificationIds = [
+    ...announcements.map(a => 'ann:' + a.id),
+    ...(updateAvailable && updateState?.version ? ['update:' + updateState.version] : []),
+  ];
+  // العدد الأحمر لغير المقروء فقط (تحديث/إعلان)؛ نقص المخزون بلا عدد وبلا صوت.
+  const unreadCount = useMemo(
+    () => countUnreadNotifications(notificationIds),
+    // readTick يعيد الحساب بعد فتح الإشعارات وتسجيلها مقروءة
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [announcements, updateAvailable, updateState?.version, readTick]
+  );
+  useEffect(() => {
+    if (alertsOpen && notificationIds.length > 0) {
+      markNotificationsRead(notificationIds);
+      setReadTick(t => t + 1);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [alertsOpen, announcements, updateAvailable, updateState?.version]);
+  const toggleAlerts = () => {
+    setAlertsOpen(v => {
+      if (!v) { markNotificationsRead(notificationIds); setReadTick(t => t + 1); }
+      return !v;
+    });
   };
 
   const typeIcon = { customer: Users, product: Package, representative: UserCheck, invoice: FileText } as const;
@@ -205,7 +237,7 @@ export default function TopBar() {
             </div>
           </div>
         )}
-        {(!isPaidActive || data.license?.type === 'temporary') && (
+        {((!data.license?.activated) || (isPaidActive && data.license?.type === 'temporary')) && (
           <button
             type="button"
             onClick={() => setShowTrialHelp(true)}
@@ -253,14 +285,14 @@ export default function TopBar() {
         <div className="relative" ref={alertsRef}>
           <button
             type="button"
-            onClick={() => setAlertsOpen(v => !v)}
+            onClick={toggleAlerts}
             title="الإشعارات"
             className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 relative"
           >
             <Bell className="w-5 h-5" />
-            {(lowStockProducts.length + announcements.length + (updateAvailable ? 1 : 0)) > 0 && (
-              <span className="absolute -top-0.5 -left-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-danger text-white text-[10px] font-bold flex items-center justify-center">
-                {lowStockProducts.length + announcements.length + (updateAvailable ? 1 : 0)}
+            {unreadCount > 0 && (
+              <span data-notification-badge="1" className="absolute -top-0.5 -left-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-danger text-white text-[10px] font-bold flex items-center justify-center">
+                {unreadCount}
               </span>
             )}
           </button>
@@ -276,7 +308,8 @@ export default function TopBar() {
                 </button>
               )}
               {announcements.map(a => (
-                <div key={a.id} className="px-4 py-2.5 text-xs border-b border-slate-50 dark:border-slate-800">
+                <button type="button" key={a.id} data-announcement-item="1" onClick={() => setSelectedAnnouncement(a)}
+                  className="w-full px-4 py-2.5 text-xs text-right border-b border-slate-50 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800">
                   {a.imageUrl && (
                     <img src={a.imageUrl} alt="" loading="lazy" referrerPolicy="no-referrer"
                       className="w-full rounded-xl mb-2 object-cover max-h-40" />
@@ -284,7 +317,7 @@ export default function TopBar() {
                   <span className="font-bold block">{a.title}</span>
                   {a.body && <span className="text-slate-500 block mt-0.5">{a.body}</span>}
                   {a.date && <span className="text-[10px] text-slate-400">{a.date}</span>}
-                </div>
+                </button>
               ))}
               <div className="px-4 py-2 border-b border-slate-100 dark:border-slate-700 flex items-center justify-between">
                 <span className="text-xs font-bold">تنبيهات نقص المخزون</span>
@@ -314,6 +347,23 @@ export default function TopBar() {
           )}
         </div>
       </div>
+      {selectedAnnouncement && (
+        <div data-announcement-view="1" className="fixed inset-0 z-[95] bg-black/60 flex items-center justify-center p-4" onClick={() => setSelectedAnnouncement(null)}>
+          <article className="bg-surface text-slate-900 dark:text-slate-100 rounded-3xl w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-slate-600" onClick={e => e.stopPropagation()}>
+            {selectedAnnouncement.imageUrl && (
+              <img src={selectedAnnouncement.imageUrl} alt="" referrerPolicy="no-referrer" className="w-full max-h-[60vh] object-contain bg-slate-100 dark:bg-slate-900 rounded-t-3xl" />
+            )}
+            <div className="p-6 space-y-3">
+              <h3 className="text-xl font-bold leading-relaxed">{selectedAnnouncement.title}</h3>
+              {selectedAnnouncement.date && <p className="text-xs text-slate-500 dark:text-slate-400">{selectedAnnouncement.date}</p>}
+              {selectedAnnouncement.body && <p className="text-base leading-8 whitespace-pre-wrap">{selectedAnnouncement.body}</p>}
+              <div className="flex justify-end pt-2">
+                <button type="button" onClick={() => setSelectedAnnouncement(null)} className="bg-accent-bg text-white px-5 py-2 rounded-xl text-sm font-medium">إغلاق</button>
+              </div>
+            </div>
+          </article>
+        </div>
+      )}
     </header>
   );
 }
