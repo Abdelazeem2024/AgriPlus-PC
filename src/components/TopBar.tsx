@@ -1,5 +1,5 @@
 import { useState, useMemo, useRef, useEffect } from 'react';
-import { licenseExpiryNotice, TRIAL_HELP_TEXT } from '../lib/licenseUi';
+import { licenseExpiryNotice, licenseBadge, TRIAL_HELP_TEXT } from '../lib/licenseUi';
 import { Search, Moon, Sun, Bell, Plus, Users, Package, FileText, UserCheck, AlertTriangle } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { useNavigate } from 'react-router-dom';
@@ -237,20 +237,16 @@ export default function TopBar() {
             </div>
           </div>
         )}
-        {((!data.license?.activated) || (isPaidActive && data.license?.type === 'temporary')) && (
+        {(() => { const badge = licenseBadge({ activated: !!data.license?.activated, type: data.license?.type, state: (data.license as any)?.state, licenseValid, trialDaysLeft, expiresAt: (data.license as any)?.expiresAt }); return badge.show && (
           <button
             type="button"
-            onClick={() => setShowTrialHelp(true)}
+            onClick={() => badge.kind === 'trial' ? setShowTrialHelp(true) : navigate('/settings#license')}
             className="text-xs bg-amber-100 hover:bg-amber-200 text-amber-800 dark:bg-amber-900 dark:text-amber-200 px-3 py-1 rounded-full font-medium transition-colors"
             title="الانتقال إلى شاشة التفعيل"
           >
-            {isPaidActive && data.license?.type === 'temporary'
-              ? `تفعيل مؤقت: متبقي ${formatRemainingDaysAr(trialDaysLeft)}`
-              : trialDaysLeft > 0
-                ? `تجريبي: متبقي ${formatRemainingDaysAr(trialDaysLeft)}`
-                : 'انتهت الفترة التجريبية — فعّل الآن'}
+            {badge.label}
           </button>
-        )}
+        ); })()}
 
         {/* بند 27 (قرار 22:31): الحفظ متوقف = المدخل ده ما بيفتحش شاشة كتابة. الزر بيتعطّل بنفس
             السبب، والسبب مكتوب جنبه مش في tooltip بس — صاحب المحل مش بيhover. */}

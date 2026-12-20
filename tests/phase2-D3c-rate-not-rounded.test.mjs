@@ -75,22 +75,23 @@ await test('مرتجع مندوب: السعر من طبقة المخزون بأ�
   assert.equal(ret.totalValue, 1.01, 'إجمالي المستند ' + ret.totalValue);
 });
 
-await test('مرتجع مندوب بلا طبقة: صفر بوسم مجهول وبسؤال، مش صفر صامت', async () => {
+await test('مرتجع مندوب بلا طبقة: القيمة اليدوية هي السعر، وبلا قيمة لا يُحفظ', async () => {
   const h = await mountAppProvider({ initialData });
   const ok = await h.ctx().addRepresentativeReturn({
     representativeId: 'r1', representativeName: 'مندوب', date: DAY, notes: '', paidAmount: 0,
     items: [{ productId: 'p1', productName: 'صنف', quantity: 1, unitPrice: 1.005, total: 1.01 }]
   });
   await h.settle(40);
-  const asked = h.alerts.some(m => /غير معروفة|صفر/.test(String(m)));
-  if (ok === false) {
-    assert.ok(asked, 'الرفض بلا سؤال يسمّي التكلفة المجهولة: ' + JSON.stringify(h.alerts));
-  } else {
-    const item = h.ctx().data.representativeReturns[0].items[0];
-    assert.equal(item.unitPrice, 0, 'بلا طبقة السعر لازم يكون صفر: ' + JSON.stringify(item));
-    assert.equal(item.costUnknown, true, 'السطر المجهول لازم يتوسم: ' + JSON.stringify(item));
-    assert.ok(asked, 'السطر المجهول بلا سؤال يسمّيه: ' + JSON.stringify(h.alerts));
-  }
+  assert.equal(ok, true, 'قيمة يدوية بلا طبقة اترفضت: ' + JSON.stringify(h.alerts));
+  const item = h.ctx().data.representativeReturns[0].items[0];
+  assert.equal(item.unitPrice, 1.005, 'السعر اليدوي ما اتحفظش كما هو: ' + JSON.stringify(item));
+  assert.notEqual(item.costUnknown, true, 'قيمة يدوية معروفة اتوسمت مجهولة');
+  const okZero = await h.ctx().addRepresentativeReturn({
+    representativeId: 'r1', representativeName: 'مندوب', date: DAY, notes: '', paidAmount: 0,
+    items: [{ productId: 'p1', productName: 'صنف', quantity: 1, unitPrice: 0, total: 0 }]
+  });
+  await h.settle(40);
+  assert.equal(okZero, false, 'مرتجع مندوب بلا قيمة اتحفظ');
 });
 
 console.log('\n' + (failed === 0 ? 'النتيجة: ' + passed + '/' + (passed + failed) + ' ناجحة' : 'النتيجة: ' + failed + ' فاشلة من ' + (passed + failed)));

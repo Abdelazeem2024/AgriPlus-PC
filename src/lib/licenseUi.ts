@@ -75,3 +75,35 @@ export const TRIAL_HELP_TEXT =
 export function deviceIdMessage(appName: string, machineId: string): string {
   return `طلب تفعيل ${appName}\nمعرّف الجهاز (Machine ID): ${machineId}`;
 }
+
+/** شارة الترخيص الواحدة (1.7.45): مصدر واحد للرئيسية والهيدر حتى لا تختفي في حالة ولا تظهر 999 في أخرى. */
+export interface LicenseBadge { show: boolean; kind: 'trial'|'expired'|'timed'|'none'; label: string; daysLeft: number | null }
+export function licenseBadge(input: { activated?: boolean; type?: string | null; state?: string | null; licenseValid?: boolean; trialDaysLeft?: number; expiresAt?: string | null }): LicenseBadge {
+  const type = String(input?.type || '').trim().toLowerCase();
+  const state = String(input?.state || '').trim().toLowerCase();
+  const days = Number.isFinite(input?.trialDaysLeft) ? Math.floor(Number(input.trialDaysLeft)) : 0;
+  if (input?.activated && input?.licenseValid) {
+    if (type === 'temporary') {
+      const end = input.expiresAt ? Date.parse(String(input.expiresAt)) : NaN;
+      const real = Number.isFinite(end) ? Math.max(0, Math.ceil((end - Date.now()) / 86400000)) : days;
+      return real > 0 ? { show: true, kind: 'timed', label: `تفعيل مؤقت: متبقي ${real} يوم`, daysLeft: real }
+                      : { show: true, kind: 'expired', label: 'انتهى التفعيل المؤقت — فعّل الآن', daysLeft: 0 };
+    }
+    return { show: false, kind: 'none', label: '', daysLeft: null }; // دائم/سنوي سارٍ: لا عدّاد تجريبي ولا 999
+  }
+  if (input?.activated && !input?.licenseValid) {
+    // مهلة إعادة التفعيل/حالة غير محسومة ليست انتهاءً: لا نقول «انتهى» وترخيصه سارٍ.
+    const end = input.expiresAt ? Date.parse(String(input.expiresAt)) : NaN;
+    const notEnded = Number.isFinite(end) && end > Date.now();
+    if (state === 'tampered') return { show: true, kind: 'expired', label: 'مشكلة في سلامة ملفات البرنامج — أعد التثبيت', daysLeft: 0 };
+    if (notEnded || state === 'needs_reactivation' || state === 'unknown') {
+      return { show: true, kind: 'expired', label: 'الترخيص يحتاج تأكيدًا على هذا الجهاز — افتح الإعدادات', daysLeft: notEnded ? Math.ceil((end - Date.now()) / 86400000) : null };
+    }
+    const label = type === 'temporary' ? 'انتهى التفعيل المؤقت — فعّل الآن'
+      : type === 'yearly' ? 'انتهى الترخيص السنوي — فعّل الآن'
+      : 'الترخيص غير مفعّل على هذا الجهاز — فعّل الآن';
+    return { show: true, kind: 'expired', label, daysLeft: 0 };
+  }
+  if (days > 0) return { show: true, kind: 'trial', label: `متبقي ${days} يوم تجريبي`, daysLeft: days };
+  return { show: true, kind: 'expired', label: 'انتهت الفترة التجريبية — فعّل الآن', daysLeft: 0 };
+}

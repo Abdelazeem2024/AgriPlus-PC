@@ -67,22 +67,35 @@ const ret = (data.representativeReturns || [])[0] || {};
 const item = (ret.items || [])[0] || {};
 const stock = Number((data.products || []).find((p) => p.id === 'p1')?.currentStock || 0);
 
-eq('١) المرتجع اتقبل (مش مرفوض)', !!ok, true);
-eq('٢) والوسم على المستند نفسه', { costUnknown: ret.costUnknown === true, unknownLines: ret.unknownLines, unknownQuantity: ret.unknownQuantity }, { costUnknown: true, unknownLines: 1, unknownQuantity: 2 });
-eq('٣) والوسم على السطر كمان', item.costUnknown === true, true);
-eq('٤) والمخزون نقص فعلاً (٢٠ ⇒ ١٨)', stock, 18);
+eq('١) بلا قيمة لا يُحفظ المرتجع (حكم المالك 2026-12-20)', !!ok, false);
+eq('٢) ولا مستند اتسجل', (data.representativeReturns || []).length, 0);
+eq('٣) ولا سطر مجهول اتخلق', item.costUnknown === true, false);
+eq('٤) والمخزون ما اتحركش (٢٠)', stock, 20);
 
-// القيمة: التعريف الرسمي لازم يقول «غير معروفة»، مش صفر
-const breakdown = LIB.getRepresentativeReturnValueBreakdown(ret, data.products || []);
-eq('٥) القيمة الرسمية للمستند = غير معروفة (مش صفر)', breakdown.value, null);
+// بقيمة يدوية ٩٠×٢ يُحفظ معروفًا
+const okManual = await m.ctx().addRepresentativeReturn({
+  representativeId: 'rep1', representativeName: 'مندوب أ',
+  items: [{ productId: 'p1', productName: 'مبيد بلا سعر', quantity: 2, unitPrice: 90, total: 180 }],
+  totalValue: 180, date: D, notes: ''
+});
+await m.settle(150);
+const manualRet = (m.ctx().data.representativeReturns || [])[0] || {};
+eq('٥) بقيمة يدوية اتحفظ ١٨٠ معروفًا', { ok: !!okManual, totalValue: manualRet.totalValue, costUnknown: manualRet.costUnknown === true }, { ok: true, totalValue: 180, costUnknown: false });
+
+// مستند قديم مجهول: التعريف الرسمي يقول «غير معروفة»، مش صفر
+const legacyRet = { id: 'old1', representativeId: 'rep1', representativeName: 'مندوب أ', date: D, createdAt: D, totalValue: 0,
+  costUnknown: true, unknownLines: 1, unknownQuantity: 2,
+  items: [{ productId: 'p1', productName: 'مبيد بلا سعر', quantity: 2, unitPrice: 0, total: 0, costUnknown: true }] };
+const breakdown = LIB.getRepresentativeReturnValueBreakdown(legacyRet, data.products || []);
+eq('٦) قيمة المستند القديم المجهول = غير معروفة (مش صفر)', breakdown.value, null);
 
 // الكشف: لازم يقول إن الرقم مش شامل مستند مجهول
 // التوقيع: (rep, data, fromDate, toDate) — فاضي = كل الفترة
-const statement = LIB.buildRepresentativeStatement((data.representatives || [])[0], { ...data, representativeReturns: [ret] }, '', '');
+const statement = LIB.buildRepresentativeStatement((data.representatives || [])[0], { ...data, representativeReturns: [legacyRet] }, '', '');
 if (statement) {
-  eq('٦أ) الكشف عرض سطر المرتجع', (statement.rows || []).length, 1);
-  eq('٦) الكشف بيعدّ المستند كمجهول', statement.unknownRows >= 1, true);
-  eq('٧) وبيقول «مش شامل» في الحكم', /مش شامل|غير معروفة/.test(String(statement.verdictText || '')), true);
+  eq('٧أ) الكشف عرض سطر المرتجع القديم', (statement.rows || []).length, 1);
+  eq('٧) الكشف بيعدّ المستند القديم كمجهول', statement.unknownRows >= 1, true);
+  eq('٨) وبيقول «مش شامل» في الحكم', /مش شامل|غير معروفة/.test(String(statement.verdictText || '')), true);
 } else {
   console.log('  ⏭ الكشف: الدالة مش مُصدَّرة بالاسم ده — يتقاس في الجولة الجاية');
 }

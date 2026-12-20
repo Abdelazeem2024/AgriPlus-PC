@@ -84,7 +84,7 @@ const STATES = [
   ['', [0]],
   ['(1500)', []],
 ];
-for (const field of ['سعر الشراء الافتراضي', 'سعر البيع الافتراضي', 'الحد الأدنى من المخزون']) {
+for (const field of ['آخر سعر شراء', 'سعر البيع الافتراضي', 'الحد الأدنى من المخزون']) {
   console.log(`\nب) خانة «${field}»:`);
   for (const [input, want] of STATES) {
     test(`«${input || 'فاضي'}» ⇒ ${want.length ? want[0] : 'مفيش رقم'}`, () => {
@@ -103,7 +103,7 @@ test('الفراغ بيمشي للمتجر كنص فاضي (`??` مش `||`) — 
   assert.match(src, /purchasePrice: purchaseStored as any/);
 });
 test('`1.0055` سعر شراء بيتقبل (معدَّل، مش مبلغ)', () => {
-  assert.deepEqual(open({ decimals: 4, fieldLabel: 'سعر الشراء الافتراضي' }, { onEmpty: false }).send('1.0055').sent, [1.0055]);
+  assert.deepEqual(open({ decimals: 4, fieldLabel: 'آخر سعر شراء' }, { onEmpty: false }).send('1.0055').sent, [1.0055]);
 });
 test('`0` سعر بيع مكتوب بالإيد ⇒ ٠ (الصنف المجاني مشروع، والفراغ مش صفر)', () => {
   assert.deepEqual(open({ decimals: 4, fieldLabel: 'سعر البيع الافتراضي' }, { onEmpty: false }).send('0').sent, [0]);

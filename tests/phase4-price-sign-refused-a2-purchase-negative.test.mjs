@@ -136,11 +136,11 @@ const mountProducts = () => mountAppProvider({ bundlePath: BUNDLE, initialData: 
 // تقسيم (١١ ديسمبر): كل حالة رفض بتاخد ~٣٦ث (المزوّد بيستنى رسالة ما بتتحلّش)، فحالة واحدة لكل ملف.
 // الحارس نفسه ما اتغيّرش — نفس التأكيدات الأربعة، مقسومة على ملفات عشان كل ملف يشتغل قبل التسليم.
 
-test(`سعر الشراء الافتراضي = -12.5: رسالة بتسمّي الخانة والقيمة، والصفر مش بيتكتب مكانه، ومفيش صنف اتضاف`, async () => {
+test(`آخر سعر شراء = -12.5: رسالة بتسمّي الخانة والقيمة، والصفر مش بيتكتب مكانه، ومفيش صنف اتضاف`, async () => {
   const m = await mountProducts();
-  await submitProduct(m, { 'سعر الشراء الافتراضي': ['-12.5', -12.5] });
+  await submitProduct(m, { 'آخر سعر شراء': ['-12.5', -12.5] });
   const alert = m.alerts[m.alerts.length - 1] || '';
-  assert.ok(alert.includes('سعر الشراء الافتراضي'), 'الرسالة مش بتسمّي الخانة: ' + alert);
+  assert.ok(alert.includes('آخر سعر شراء'), 'الرسالة مش بتسمّي الخانة: ' + alert);
   assert.ok(alert.includes('-12.5'), 'الرسالة مش عارضة القيمة: ' + alert);
   assert.ok(alert.includes('سالب') && alert.includes('لم يُحفظ شيء'), 'الرسالة مش بتقول السبب: ' + alert);
   assert.equal(productsOf(m).length, 0, 'الصنف اتحفظ رغم الرفض: ' + JSON.stringify(productsOf(m)));

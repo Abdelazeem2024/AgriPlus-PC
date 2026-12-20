@@ -37,7 +37,7 @@ const { mod, stub } = mounted;
 const render = () => { stub.__beginRender('page:RepresentativeReturns'); return mod.RepresentativeReturnsPage({}); };
 const pick = (tree, label) => collect(tree).find((n) => n.props && typeof n.props.onPick === 'function' && String(n.props.placeholder || '').includes(label));
 
-await test('سطر بسعر صفر (تكلفة مجهولة) بيقول «قيمة غير معروفة» ومش بيطبع ٠٠٠', async () => {
+await test('سطر بلا قيمة لا يُضاف ويطلب القيمة اليدوية، وبقيمة يدوية يظهر سعرها', async () => {
   mounted.alerts.length = 0;
   stub.__resetHooks();
   let tree = render();
@@ -68,13 +68,23 @@ await test('سطر بسعر صفر (تكلفة مجهولة) بيقول «قيم
   await addBtn.props.onClick();
   await mounted.settle(30);
 
-  const after = render();
+  // حكم المالك 2026-12-20: بلا قيمة لا يُضاف السطر ولا يُحفظ المرتجع
+  let after = render();
+  assert.ok(!collect(after).find((n) => n.type === 'li' && textOf(n).includes('سماد ب')), 'سطر بلا قيمة اتضاف');
+  // بقيمة يدوية ٩٠ يُضاف السطر ويظهر سعرها قبل الحفظ
+  const price2 = collect(after).find((n) => n.props && n.props.placeholder === 'السعر');
+  price2.props.onRawText('90'); price2.props.onChange(90);
+  after = render();
+  const addBtn2 = collect(after).find((n) => n.type === 'button' && textOf(n).trim() === 'إضافة');
+  await addBtn2.props.onClick();
+  await mounted.settle(30);
+  after = render();
   const line = collect(after).find((n) => n.type === 'li' && textOf(n).includes('سماد ب'));
-  assert.ok(line, 'السطر ما اتضافش: ' + textOf(after).slice(0, 300));
+  assert.ok(line, 'السطر بقيمة يدوية ما اتضافش: ' + textOf(after).slice(0, 300));
   const lineText = textOf(line);
   console.log('     نص السطر:', lineText.replace(/\s+/g, ' ').trim());
-  assert.match(lineText, /قيمة غير معروفة/, 'السطر مش بيقول إن القيمة غير معروفة: ' + lineText);
-  assert.ok(!/0\.00/.test(lineText), 'السطر لسه بيطبع رقم صفر كأنه قيمة معروفة: ' + lineText);
+  assert.match(lineText, /90/, 'السطر لا يعرض القيمة اليدوية: ' + lineText);
+  assert.ok(!/قيمة غير معروفة/.test(lineText), 'قيمة يدوية معروفة اتعرضت مجهولة: ' + lineText);
 });
 
 console.log(`\n  خلاصة: ${passed} ✓ / ${failed} ✗`);

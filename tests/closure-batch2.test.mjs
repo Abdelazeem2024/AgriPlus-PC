@@ -82,7 +82,7 @@ near('R-006 متبقي فاتورة بعد تحصيل مربوط 700 = 300', L.i
 }
 
 // ── سقوف مرتجعات R-009/R-010/R-011 ──
-has('R-009 سقف كمية المرتجع مجموعًا لا لكل مستند', 'src/store/AppContext.tsx', 'alreadyReturnedByLine(invoice.items, priorReturns)');
+has('R-009 سقف كمية المرتجع مجموعًا لا لكل مستند', 'src/store/AppContext.tsx', 'customerReturnLedgers(');
 near('R-009 متاح للمرتجع بعد 7 من 12 = 5', 12 - Object.values(L.alreadyReturnedByLine(
   [{ productId: 'p1', quantity: 6, unitPrice: 20, total: 120 }, { productId: 'p1', quantity: 6, unitPrice: 25, total: 150 }],
   [{ items: [{ productId: 'p1', quantity: 7, unitPrice: 20, total: 140 }] }])).reduce((a, b) => a + b, 0), 5);

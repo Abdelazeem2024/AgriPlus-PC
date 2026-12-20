@@ -138,8 +138,17 @@ let cached = null;
  * نتيجة القراءة مرة واحدة في عمر العملية: { id, source, value, rejected, reason }.
  * `opts.collect` للاختبار (حقن قيم عتاد بدل تشغيل PowerShell)، و`opts.platform` للاختبار كذلك.
  */
+let cachedFailureAt = 0;
+const FAILURE_CACHE_MS = 2 * 60 * 1000;
+
 function resolve(opts) {
   const o = opts || {};
+  // كاش الفشل له انتهاء (دقيقتان): فشل عابر لحظة الإقلاع ما يلزقش طول الجلسة،
+  // وبنفس الوقت نداءات الإقلاع المتتالية ما تعيدش PowerShell كل مرة.
+  if (cached && cachedFailureAt && Date.now() - cachedFailureAt > FAILURE_CACHE_MS) {
+    cached = null;
+    cachedFailureAt = 0;
+  }
   if (cached && !o.collect && !o.platform && !o.fresh) return cached;
   const platform = o.platform || process.platform;
   // قارئ محقون (حارس أو تشخيص) بيتخطى شرط المنصة: القيم جاهزة، مفيش PowerShell يتشغّل.
@@ -153,11 +162,18 @@ function resolve(opts) {
   try {
     raw = collector();
   } catch (e) {
-    return { id: null, source: null, value: null, rejected: [], reason: 'collect_failed: ' + (e && e.message ? e.message : String(e)) };
+    // ٢٠ ديسمبر (بطء الفتح ٣٠–٦٠ ثانية): الفشل نفسه يُحفظ مرة واحدة في عمر العملية.
+    // كان بيرجع بلا حفظ، فكل نداء getMachineId عند الإقلاع (٤+ قبل النافذة، وغيرها
+    // مع تحميل البيانات) يعيد تشغيل PowerShell المتزامن حتى مهلة ٨ ثوانٍ كاملة،
+    // فيتجمّد فتح البرنامج. النتيجة واحدة في الحالتين (id:null) — الحفظ ما بيغيّرش
+    // أي حكم ترخيص، بيمنع تكرار الانتظار بس. إعادة التشغيل محاولة جديدة.
+    const failed = { id: null, source: null, value: null, rejected: [], reason: 'collect_failed: ' + (e && e.message ? e.message : String(e)) };
+    if (!o.collect && !o.platform) { cached = failed; cachedFailureAt = Date.now(); }
+    return failed;
   }
   const picked = pickHardwareId(raw);
   const result = { ...picked, reason: picked.id ? null : 'no_usable_hardware_source' };
-  if (!o.collect && !o.platform) cached = result;
+  if (!o.collect && !o.platform) { cached = result; cachedFailureAt = 0; }
   return result;
 }
 
@@ -166,4 +182,4 @@ function diagnostics() {
   return { source: r.source, id: r.id, rejected: r.rejected, reason: r.reason };
 }
 
-module.exports = { resolve, pickHardwareId, idFor, uuidUsable, serialUsable, diagnostics, ID_PREFIX };
+module.exports = { resolve, pickHardwareId, idFor, uuidUsable, serialUsable, diagnostics, ID_PREFIX, _resetCacheForTests: () => { cached = null; cachedFailureAt = 0; } };

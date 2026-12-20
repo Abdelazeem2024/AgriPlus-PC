@@ -114,7 +114,12 @@ await twice('مرتجع مندوب: إضافة', () => api.addRepresentativeRetu
   items: [{ productId: 'p1', productName: 'مانكوزيب', quantity: 1, unitPrice: 100 }] }), (d) => d.representativeReturns.length);
 
 // تعديل فاتورة: مرتين متطابقتين — المفروض ما يضاعفش الأثر (مخزون/حركات)
-const invId = disk().invoices[0].id;
+// فاتورة جديدة بلا مرتجع: فاتورة المرتجع غير المرتبط مقفولة الأصناف (مصدر تكلفته)
+const beforeInvIds = new Set(disk().invoices.map((i) => i.id));
+await act(async () => { await api.addInvoice({ customerId: 'c1', customerName: 'عميل', date: today, notes: '',
+  items: [{ productId: 'p1', productName: 'مانكوزيب', quantity: 2, unitPrice: 200, total: 400 }], subtotal: 400, discount: 0, total: 400, paidAmount: 0 }, 0); });
+await settle();
+const invId = disk().invoices.find((i) => !beforeInvIds.has(i.id)).id;
 const before = disk().products.find((p) => p.id === 'p1').currentStock;
 await act(async () => {
   await Promise.all([

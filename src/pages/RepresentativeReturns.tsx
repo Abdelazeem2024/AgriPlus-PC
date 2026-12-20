@@ -48,8 +48,9 @@ export default function RepresentativeReturns() {
   const handlePickProduct = (id: string, label: string) => {
     setSelectedProductId(id);
     setProductSearch(label);
-    const product = data.products.find(p => p.id === id);
-    setUnitPrice(product?.purchasePrice || 0);
+    // لا سعر شراء اليوم مقترحًا: صفر = تكلفة الطبقة تلقائيًا معروضة قبل الحفظ،
+    // وبلا طبقة معروفة القيمة اليدوية إجبارية (حكم المالك 2026-12-20).
+    setUnitPrice(0);
     setUnitPriceRaw(null);
   };
 
@@ -85,8 +86,14 @@ export default function RepresentativeReturns() {
     const fifoLine = priceRepReturnByFifo([{ productId: product.id, productName: product.name, quantity: qty, unitPrice: priceRead.value }], data.inventoryLayers as any);
     const layerCost = Number(fifoLine.lines[0]?.unitPrice || 0);
     const typedPrice = Number(priceRead.value) || 0;
-    if (typedPrice > 0 && Math.abs(typedPrice - layerCost) > 0.0001) {
+    if (typedPrice > 0 && layerCost > 0 && Math.abs(typedPrice - layerCost) > 0.0001) {
       appAlert(`سعر الوحدة المكتوب ${formatCurrency(typedPrice)} مش تكلفة طبقة المخزون ${formatCurrency(layerCost)} — المرتجع بيتسعّر من الطبقات (PC-014). سيب السعر صفر للاحتساب التلقائي، أو اكتب ${formatCurrency(layerCost)}. لم يُضف السطر.`);
+      return;
+    }
+    // حكم المالك 2026-12-20: لا حفظ بلا قيمة — بلا تكلفة طبقة معروفة القيمة
+    // اليدوية إجبارية، والسعر المعروض في السطر قبل الحفظ هو ما سيُحفظ.
+    if (!(layerCost > 0) && !(typedPrice > 0)) {
+      appAlert('مفيش سعر طبقة معروف لهذا الصنف — اكتب سعر الوحدة يدويًا قبل الإضافة، ولن يُحفظ المرتجع بلا قيمة.');
       return;
     }
     const alreadyAdded = items.filter(i => i.productId === product.id).reduce((s, i) => s + i.quantity, 0);
@@ -94,8 +101,8 @@ export default function RepresentativeReturns() {
       appAlert(`المخزون غير كافٍ للصنف "${product.name}". المتاح: ${product.currentStock}`);
       return;
     }
-    // السعر الفعلي للسطر = تكلفة الطبقات (صفر مكتوب = تلقائي)
-    const effectivePrice = typedPrice > 0 ? typedPrice : layerCost;
+    // السعر الفعلي للسطر = تكلفة الطبقات، أو القيمة اليدوية بلا طبقة معروفة
+    const effectivePrice = layerCost > 0 ? layerCost : typedPrice;
     const existing = items.find(i => i.productId === product.id && i.unitPrice === effectivePrice);
     if (existing) {
       setItems(items.map(i => (i.productId === product.id && i.unitPrice === effectivePrice)

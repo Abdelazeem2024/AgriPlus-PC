@@ -35,7 +35,11 @@ export function priceRepReturnByFifo(
     const quantity = Number(item.quantity) || 0;
     const consumed = consumeFifoLayers(probe as any, String(item.productId), quantity, 0, { notAfterDate: opts.notAfterDate });
     probe = (consumed.layers || probe) as any[];
-    const unitPrice = roundRateValue(Number(consumed.averageCost) || 0);
+    // حكم المالك 2026-12-20: بلا تكلفة طبقة معروفة، القيمة اليدوية المكتوبة في
+    // البند هي السعر (المعاينة = المحفوظ)، وبلا قيمة لا يُحفظ المرتجع أصلًا.
+    const layerPrice = roundRateValue(Number(consumed.averageCost) || 0);
+    const manualPrice = roundRateValue(Number(item.unitPrice) || 0);
+    const unitPrice = layerPrice > 0 ? layerPrice : manualPrice;
     const unknown = !(unitPrice > 0);
     if (unknown) unknownLines += 1;
     lines.push({

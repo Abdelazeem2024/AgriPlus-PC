@@ -134,7 +134,7 @@ export default function Products() {
     // الرفض على **اللي هيتحفظ**: رقم سالب يترفض بالاسم، ونص غير مقروء سايبه لبوابة الخانات
     // (الخانة نفسها بتسجّل السبب وبتمنع الحفظ).
     for (const [label, stored, raw] of [
-      ['سعر الشراء الافتراضي', purchaseStored, purchaseRead.raw],
+      ['آخر سعر شراء', purchaseStored, purchaseRead.raw],
       ['سعر البيع الافتراضي', saleStored, saleRead.raw],
     ] as const) {
       if (typeof stored === 'number' && stored < 0) {
@@ -311,12 +311,12 @@ export default function Products() {
               placeholder="اسم الشركة" className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary" />
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-xs text-slate-500 block mb-1">سعر الشراء الافتراضي</label>
+                <label className="text-xs text-slate-500 block mb-1">آخر سعر شراء</label>
                 <NumberInput decimals={4} min={0} value={readUnitRate(form.purchasePrice).value || 0}
                   initialText={typeof form.purchasePrice === 'string' ? form.purchasePrice : undefined}
                   onChange={v => setForm({ ...form, purchasePrice: v })}
                   onRawText={setPurchasePriceRaw}
-                  fieldLabel="سعر الشراء الافتراضي" placeholder="0"
+                  fieldLabel="آخر سعر شراء" placeholder="0"
                   className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary tabular-nums" />
               </div>
               <div>

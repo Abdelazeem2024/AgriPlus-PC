@@ -3,17 +3,18 @@ import { liveReturns } from '../lib/returnCancel';
 import { useApp } from '../store/AppContext';
 import { formatCurrency, formatDate, todayLocalDate } from '../lib/utils';
 import { sumAmounts } from '../lib/amounts';
-import { getNetCollections, netCollectionsWarning, getProfitSummary, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines, } from '../lib/accounting';
+import { getNetCollections, netCollectionsWarning, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines, } from '../lib/accounting';
 import { totalExpenses } from '../lib/expenses';
 import { cashKeptOf } from '../lib/returnCancel';
 import { Link } from 'react-router-dom';
-import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
+import { SAVING_STOPPED_NOTICE, savingStopped, licenseBadge } from '../lib/licenseUi';
 import { moneyMarkNodes } from '../components/MoneyMarkList';
 import { useEffect, useState } from 'react';
 import { allMoneyMarks } from '../lib/moneyMarks';
 
 export default function Dashboard() {
-  const { data, resolveMoneyMark, trialDaysLeft } = useApp();
+  const { data, resolveMoneyMark, trialDaysLeft, licenseValid } = useApp();
+  const badge = licenseBadge({ activated: !!data.license?.activated, type: data.license?.type, state: (data.license as any)?.state, licenseValid, trialDaysLeft, expiresAt: (data.license as any)?.expiresAt });
 
   // ص8: فشل النسخ التلقائي كان بيتكتب في اللوج وبس — المحل يمشي شهور بلا نسخة وهو مش دايري.
   // الحالة بتتخزَّن في إعداد النسخ (backup.cjs) والداشبورد بيقراها من نفس القناة اللي الإعدادات بتقراها.
@@ -69,7 +70,7 @@ export default function Dashboard() {
       .reduce((x: number, r: any) => x + cashKeptOf(r), 0);
   const todayCollections = Math.round((todayCollectionsGross - todayRefunds) * 100) / 100;
   const expensesAll = totalExpenses(data.expenses || []);
-  const profitAll = getProfitSummary(data.invoices, data.returns, data.products, expensesAll.total);
+  // قرار المالك (خصوصية): رقم الأرباح لا يظهر على الصفحة الرئيسية — مكانه صفحتا الأرباح والتقارير فقط.
   // PC-111 (قرار ١٤ ديسمبر): الترتيب والوسم. السالب الأول (مش الأقل رقم عشوائياً)،
   // والصنف اللي رصيده أقل من صفر بيتوسم «رصيد سالب — محتاج جرد» لأنه مش «منخفض»، هو عجز.
   const lowStock = data.products
@@ -83,8 +84,7 @@ export default function Dashboard() {
     { label: 'إجمالي المبيعات', value: formatCurrency(totalSales), icon: TrendingUp, color: 'bg-green-600' },
     { label: 'صافي التحصيلات', value: formatCurrency(totalCollections), icon: Wallet, color: 'bg-teal-500', ...(netCollectionsWarning(totalCollections) ? { note: netCollectionsWarning(totalCollections) } : {}) },
     { label: 'إجمالي المرتجعات', value: formatCurrency(totalReturns), icon: RotateCcw, color: 'bg-orange-500' },
-    { label: 'المصروفات', value: formatCurrency(expensesAll.total), icon: Wallet, color: 'bg-rose-500' },
-    { label: 'صافي الربح بعد المصروفات', value: formatCurrency(profitAll.netProfit), icon: TrendingUp, color: 'bg-violet-600' }
+    { label: 'المصروفات', value: formatCurrency(expensesAll.total), icon: Wallet, color: 'bg-rose-500' }
   ];
 
   const recentInvoices = [...data.invoices].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
@@ -92,9 +92,9 @@ export default function Dashboard() {
   return (
     <div className="space-y-6">
       {/* عدّاد التجربة أعلى الشاشة الرئيسية بالنص المطلوب حرفياً، بينقص يومياً من trialDaysLeft. */}
-      {!data.license?.activated && trialDaysLeft > 0 && (
+      {badge.show && (badge.kind === 'trial' || badge.kind === 'expired') && (
         <div data-trial-countdown="1" className="text-center text-sm font-bold bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200 rounded-2xl px-4 py-2">
-          {`متبقي ${trialDaysLeft} يوم تجريبي`}
+          {badge.label}
         </div>
       )}
       {(() => {

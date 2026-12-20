@@ -7,7 +7,7 @@ import { Plus, Search, Trash2, RotateCcw } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { customerRiskOf, customerRiskConfirmText, customerIsStopped } from '../lib/customerRisk';
 import { formatCurrency, formatDate, includesArabic, todayLocalDate, invoiceDateOnSave } from '../lib/utils';
-import { getCustomerBalance, collectCustomerUnreadableAmounts } from '../lib/accounting';
+import { getCustomerBalance, collectCustomerUnreadableAmounts, lastCustomerSalePrice, allocateCustomerReturnCostParts } from '../lib/accounting';
 import { moneyCellText } from '../lib/amounts';
 import type { InvoiceItem } from '../types';
 import { appAlert, appConfirm } from '../lib/dialogs';
@@ -61,6 +61,9 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
   const [qtyRaw, setQtyRaw] = useState<string | null>(null);
   const [unitPriceRaw, setUnitPriceRaw] = useState<string | null>(null);
   const [refundRaw, setRefundRaw] = useState<string | null>(null);
+  // مصدر سعر الوحدة المعروض قبل الحفظ (حكم المالك 2026-12-20): آخر فاتورة بيع
+  // للعميل، أو تنبيه الإدخال اليدوي الإجباري بلا فاتورة سابقة.
+  const [priceSource, setPriceSource] = useState('');
 
   const returnsList = data.returns.filter(r =>
     includesArabic(r.customerName, search) || includesArabic(r.notes, search)
@@ -95,6 +98,18 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
     setShowForm(true);
   };
 
+  // منتقي الصنف/السعر مربوط بالعميل والفاتورة الحاليين: تغيير أيٍّ منهما أو إغلاق
+  // النموذج يصفّره، فلا يتسرّب سعر عميل سابق لمرتجع عميل آخر (مراجعة مستقلة).
+  const clearPicker = () => {
+    setSelectedProductId('');
+    setProductSearch('');
+    setQty(1);
+    setUnitPrice(0);
+    setQtyRaw(null);
+    setUnitPriceRaw(null);
+    setPriceSource('');
+  };
+
   const resetForm = () => {
     setEditingId('');
     setShowForm(false);
@@ -105,6 +120,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
     setRefundAmount('');
     setRefundRaw(null);
     setDate(todayLocalDate());
+    clearPicker();
   };
 
   /**
@@ -114,6 +130,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
    */
   const dropStaleLines = (what: string) => {
     setNotes('');
+    clearPicker();
     if (items.length === 0) return;
     const dropped = items.map(i => `${i.productName} × ${i.quantity} بسعر ${i.unitPrice}`).join('، ');
     setItems([]);
@@ -122,13 +139,33 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
     appAlert(`اتغيّر ${what} — سطور المرتجع اتشالت (${dropped}) لأن أسعارها كانت من الاختيار القديم. ضيفها من جديد بالسعر الصح.`);
   };
 
-  // عند اختيار صنف: نقترح سعره تلقائياً (من الفاتورة المرتبطة إن وُجدت، وإلا سعر البيع الحالي)
+  // عند اختيار صنف (حكم المالك 2026-12-20): السعر يُعرض على صاحب المحل قبل الحفظ
+  // ليؤكّده أو يعدّله — من الفاتورة المرتبطة إن وُجدت، وإلا من آخر فاتورة بيع
+  // سابقة للعميل نفسه للصنف نفسه. بلا فاتورة سابقة: لا سعر مقترح من سعر اليوم،
+  // والقيمة اليدوية إجبارية وإلا لا يُحفظ المرتجع.
   const handlePickProduct = (id: string, label: string) => {
     setSelectedProductId(id);
     setProductSearch(label);
     const invItem = selectedInvoice?.items.find(ii => ii.productId === id);
-    const product = data.products.find(p => p.id === id);
-    setUnitPrice(invItem ? invItem.unitPrice : (product?.salePrice || 0));
+    if (selectedInvoice && !invItem) {
+      setUnitPrice(0);
+      setPriceSource(`الصنف مش موجود في الفاتورة المرتبطة ${selectedInvoice.number || ''} — المرتجع المرتبط ما يرجّعش صنف ما اتباعش فيها.`);
+    } else if (invItem) {
+      setUnitPrice(invItem.unitPrice);
+      setPriceSource(`سعر الوحدة من الفاتورة المرتبطة ${selectedInvoice?.number || ''} — أكّده أو عدّله قبل الحفظ.`);
+    } else if (customerId) {
+      const last = lastCustomerSalePrice(data.invoices, customerId, id);
+      if (last) {
+        setUnitPrice(last.unitPrice);
+        setPriceSource(`سعر الوحدة من آخر فاتورة بيع للعميل (${last.invoiceNumber}${last.date ? ` — ${formatDate(last.date)}` : ''}) — أكّده أو عدّله قبل الحفظ.`);
+      } else {
+        setUnitPrice(0);
+        setPriceSource('لا توجد فاتورة بيع سابقة لهذا العميل لهذا الصنف — اكتب سعر الوحدة يدويًا، ولن يُحفظ المرتجع من دونه.');
+      }
+    } else {
+      setUnitPrice(0);
+      setPriceSource('اختر العميل أولًا ليأتي سعر الوحدة من آخر فاتورة بيع له، أو اكتبه يدويًا — لن يُحفظ المرتجع بسعر فارغ أو صفر.');
+    }
     setUnitPriceRaw(null);
   };
 
@@ -157,6 +194,12 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
       appAlert(qty <= 0 ? quantityProblemMessage('الكمية', qty) : priceProblemMessage('السعر', unitPrice));
       return;
     }
+    // حكم المالك 2026-12-20: مرتجع بلا فاتورة لا يُحفظ بسعر فارغ أو صفر — السعر
+    // من آخر فاتورة بيع للعميل معروضًا للتأكيد/التعديل، أو قيمة يدوية إجبارية.
+    if (!invoiceId && !(unitPrice > 0)) {
+      appAlert('سعر الوحدة مطلوب في المرتجع غير المرتبط بفاتورة — اكتبه يدويًا قبل الإضافة، ولن يُحفظ المرتجع من دونه.');
+      return;
+    }
     const existing = items.find(i => i.productId === product.id && i.unitPrice === unitPrice);
     if (existing) {
       setItems(items.map(i => (i.productId === product.id && i.unitPrice === unitPrice)
@@ -177,10 +220,39 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
     setUnitPrice(0);
     setQtyRaw(null);
     setUnitPriceRaw(null);
+    setPriceSource('');
   };
 
   const grossTotal = items.reduce((s, i) => s + i.total, 0);
   // AG-P2-D: المعاينة تحسب نفس توزيع الفاتورة (أكبر باقي)، فلا يظهر للمحل رقم ثم يُحفظ غيره.
+  // معاينة غير المرتبط = المحفوظ: خصم فاتورة المصدر يصل لقيمة المرتجع في المتجر،
+  // فالمعاينة تحسبه بنفس التخصيص بدل عرض الإجمالي الخام (مراجعة مستقلة).
+  const unlinkedNet = (() => {
+    if (selectedInvoice || !customerId || items.length === 0) return null;
+    const prior: any[] = liveReturns(data.returns).filter((ret: any) => ret.customerId === customerId && ret.id !== editingId);
+    let net = 0;
+    for (const item of items) {
+      const alloc = allocateCustomerReturnCostParts(
+        data.invoices.filter((i: any) => i.customerId === customerId), prior,
+        item.productId, item.unitPrice, item.quantity);
+      let accounted = 0;
+      for (const part of alloc.parts) {
+        const srcInv = part.invoiceId ? data.invoices.find((i: any) => String(i.id) === String(part.invoiceId)) : null;
+        const line = srcInv && part.invoiceLineIndex !== undefined ? srcInv.items[part.invoiceLineIndex] : null;
+        if (srcInv && line && Number(srcInv.discount) > 0 && Number(line.quantity) > 0) {
+          const lineNetUnit = (Number(line.total) - (Number(line.discountSharePi) || 0) / 100) / Number(line.quantity);
+          const ratio = Number(line.unitPrice) > 0 ? lineNetUnit / Number(line.unitPrice) : 1;
+          net += part.quantity * item.unitPrice * Math.min(1, Math.max(0, ratio));
+        } else {
+          net += part.quantity * item.unitPrice;
+        }
+        accounted += part.quantity;
+      }
+      if (accounted < item.quantity - 1e-9) net += (item.quantity - accounted) * item.unitPrice;
+      prior.push({ invoiceId: '', date, items: [{ productId: item.productId, quantity: item.quantity, unitPrice: item.unitPrice }] });
+    }
+    return Math.max(0, Math.round(net * 100) / 100);
+  })();
   const invoiceDiscountAlloc = selectedInvoice && (selectedInvoice.items || []).length > 0
     ? netReturnTotalForInvoice(
         selectedInvoice.items,
@@ -191,7 +263,9 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
         // فالمحل بيشوف «المتبقي ٠» والدرج بيسجّل ٩٠. القاعدة واحدة: نفس الاستثناء في الاتنين.
         alreadyReturnedByLine(selectedInvoice.items, priorReturnsForInvoice(liveReturns(data.returns), selectedInvoice.id, editingId))
       )
-    : { netPi: Math.round(grossTotal * 100), grossPi: Math.round(grossTotal * 100), discountPi: 0 };
+    : unlinkedNet !== null
+      ? { netPi: Math.round(unlinkedNet * 100), grossPi: Math.round(grossTotal * 100), discountPi: Math.round((grossTotal - unlinkedNet) * 100) }
+      : { netPi: Math.round(grossTotal * 100), grossPi: Math.round(grossTotal * 100), discountPi: 0 };
   const discountShare = invoiceDiscountAlloc.discountPi / 100;
   const netReturnTotal = invoiceDiscountAlloc.netPi / 100;
 
@@ -224,6 +298,10 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
     const customer = data.customers.find(c => c.id === customerId);
     if (!customer || items.length === 0) {
       appAlert('اختر العميل وأضف أصنافاً');
+      return;
+    }
+    if (!invoiceId && items.some(i => !(Number(i.unitPrice) > 0))) {
+      appAlert('فيه بند في المرتجع غير المرتبط بفاتورة بسعر وحدة فارغ أو صفر — اكتب قيمته يدويًا، ولن يُحفظ المرتجع من دونها.');
       return;
     }
     // PC-103: مديونية قديمة أو عميل متوقف ⇒ التحذير بالنص والتأكيد الصريح قبل أي حفظ.
@@ -442,12 +520,11 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                   onQueryChange={() => { if (invoiceId) { dropStaleLines('الفاتورة'); setInvoiceId(''); } }}
                   onPick={(id) => { if (id !== invoiceId) { dropStaleLines('الفاتورة'); setInvoiceId(id); } }}
                 />
-                {/* ١٢ ديسمبر (قارئ L): الخيار ده كان معروض كأنه «عادي». المرتجع غير المربوط بيسيب
-                    طبقة مخزون بتكلفة مجهولة، وسطر «بند مش داخل» في الأرباح — فالمحل لازم يقراها قبل
-                    ما يحفظ، والنص بيقولها كتحذير مش كخيار محايد. */}
+                {/* حكم المالك 2026-12-20: بلا ربط فاتورة، التكلفة تُورث من سطور بيع
+                    العميل نفسه المسجلة؛ المجهول فقط بلا تاريخ بيع للعميل. */}
                 {!invoiceId && (
-                  <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1" data-return-unlinked-warning="1">
-                    بلا فاتورة: التكلفة غير معروفة في الأرباح.
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1" data-return-unlinked-warning="1">
+                    بلا فاتورة: سعر الوحدة من آخر فاتورة بيع للعميل معروضًا للتأكيد أو التعديل، وبلا فاتورة سابقة القيمة اليدوية إجبارية. التكلفة من فواتير العميل المسجلة.
                   </p>
                 )}
               </div>
@@ -474,6 +551,9 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                 <div>
                   <label className="text-[11px] text-slate-400 block mb-0.5">سعر الوحدة</label>
                   <NumberInput value={unitPrice} onChange={setUnitPrice} onRawText={setUnitPriceRaw} fieldLabel="سعر الوحدة في المرتجع" min={0} placeholder="السعر" className="w-28 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center text-sm outline-none" />
+                  {priceSource && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 max-w-[220px]" data-return-price-source="1">{priceSource}</p>
+                  )}
                 </div>
                 <button type="button" onClick={addItem} className="bg-accent-bg text-white px-3 py-2 rounded-xl text-sm">إضافة</button>
               </div>
@@ -503,7 +583,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                         <span>{formatCurrency(grossTotal)}</span>
                       </li>
                       <li className="flex justify-between text-xs text-amber-600 dark:text-amber-400">
-                        <span>حصة الخصم النسبية على الفاتورة</span>
+                        <span>حصة خصم فاتورة المصدر</span>
                         <span>- {formatCurrency(discountShare)}</span>
                       </li>
                     </>

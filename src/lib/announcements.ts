@@ -66,11 +66,21 @@ export async function verifyAnnouncements(
   }
 }
 
-export async function fetchAnnouncements(): Promise<Announcement[]> {
+let fetchInFlight: Promise<Announcement[]> | null = null;
+
+export function fetchAnnouncements(): Promise<Announcement[]> {
+  // فحص واحد جارٍ في المرة: الفحص الدوري وعودة الإنترنت ما يركّبوش طلبات معلّقة.
+  if (fetchInFlight) return fetchInFlight;
+  fetchInFlight = fetchAnnouncementsOnce().finally(() => { fetchInFlight = null; });
+  return fetchInFlight;
+}
+
+async function fetchAnnouncementsOnce(): Promise<Announcement[]> {
   if (!announcementsEnabled()) return [];
   const { url, pubkeyHex } = announceConfig();
   try {
-    const res = await fetch(url, { cache: 'no-store' });
+    // مهلة صريحة: شبكة معلّقة ما تسيبش الطلب مفتوحًا بلا نهاية.
+    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
     if (!res.ok) return [];
     const payload: any = await res.json();
     const rawList: any[] = Array.isArray(payload?.announcements) ? payload.announcements : [];

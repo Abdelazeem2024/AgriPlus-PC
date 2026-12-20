@@ -85,7 +85,7 @@ function invoiceUpdatesAreNoOp(oldInv: Invoice, updates: Partial<Invoice>): bool
 import { collectionOverpayGate } from '../lib/collectionGate';
 import { priorReturnsForInvoice } from '../lib/discount';
 import { readPaymentDate } from '../lib/paymentDate';
-import { consumeFifoLayers, pushInventoryLayer, pushRestoredLayer, restoreCostOf, restorableQuantityOf, restoreConsumedLayers, reallocateProductFifo, getCustomerBalance, isLineCostUnknown, getRepresentativeReturnValue, getStockReceiptValue, getReceiptAffectedInvoices, getRepresentativeBalance, collectedOnInvoice, invoiceRemaining, allocateReturnCostParts, invoiceLineTotalMismatch, repricedInvoiceMoves, type ReturnCostPart } from '../lib/accounting';
+import { consumeFifoLayers, pushInventoryLayer, pushRestoredLayer, restoreCostOf, restorableQuantityOf, restoreConsumedLayers, reallocateProductFifo, getCustomerBalance, isLineCostUnknown, getRepresentativeReturnValue, getStockReceiptValue, getReceiptAffectedInvoices, getRepresentativeBalance, collectedOnInvoice, invoiceRemaining, allocateReturnCostParts, allocateCustomerReturnCostParts, customerReturnLedgers, invoiceLineTotalMismatch, repricedInvoiceMoves, returnSegmentsForLine, type ReturnCostPart } from '../lib/accounting';
 import { customerIsStopped } from '../lib/customerRisk';
 import {
   applyOpeningInventoryToData,
@@ -1830,13 +1830,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // «قفل الفاتورة» (١٤ ديسمبر): المرتجع الملغي مش مرتبط فعليًا — الفاتورة لازم ترجع تتعدّل وتتمسح.
     // قبل كده كان أي مرتجع ملغي بيقفل الفاتورة للأبد: التعديل والحذف بيرفضوا، وحذف المرتجع ممنوع بالتصميم.
     const linkedReturns = liveReturns(cur.returns).filter(r => r.invoiceId === id);
+
+    // فاتورة مصدر مرتجع غير مرتبط محمية زي المرتبطة: حذفها/تعديلها يسيب المرتجع يتيمًا.
+    const unlinkedAttributedEdit = (inv: any): boolean => {
+      const unlinked = liveReturns(cur.returns).filter((ret: any) => ret.customerId === inv.customerId && !ret.invoiceId);
+      if (!unlinked.length) return false;
+      for (const pid of new Set((inv.items || []).map((i: any) => i.productId))) {
+        const led = customerReturnLedgers(
+          (cur.invoices || []).filter((i: any) => i.customerId === inv.customerId),
+          unlinked, String(pid)).get(String(inv.id)) || {};
+        if (Object.values(led).some((q) => Number(q) > 0.000001)) return true;
+      }
+      return false;
+    };
     // PC-009 (قرار ١٤ ديسمبر): الباب كان مقفول على **أي** تعديل لأن الشاشة بتبعت البنود كلها مع
     // كل حفظ — حتى تعديل ملاحظة. القفل بقى على التغيير الفعلي: الأصناف/العميل/الخصم بس،
     // والملاحظات والتاريخ والطباعة مسموحين. والرسالة بتقول اللي بيحصل بالظبط وطريق الحل.
     const itemsReallyChanged = Array.isArray(updates.items) && !sameInvoiceItems(oldInv.items, updates.items);
     const customerReallyChanged = !!(updates.customerId && updates.customerId !== oldInv.customerId);
     const discountReallyChanged = updates.discount != null && Math.abs((Number(updates.discount) || 0) - (Number(oldInv.discount) || 0)) >= 0.005;
-    if (linkedReturns.length > 0 && (itemsReallyChanged || customerReallyChanged || discountReallyChanged)) {
+    if ((linkedReturns.length > 0 || unlinkedAttributedEdit(oldInv)) && (itemsReallyChanged || customerReallyChanged || discountReallyChanged)) {
       appAlert(
         'الفاتورة دي عليها مرتجع ساري، فالأصناف والعميل والخصم مقفولين — عشان أرباحها وكمياتها تفضل مظبوطة.\n'
         + 'الملاحظات والتاريخ والطباعة مسموحين عادي.\n'
@@ -2205,9 +2218,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const sameDay = todayLocalDate() === oldInv.date;
       // التكلفة الاحتياطية لازم تكون **تكلفة وقت البيع**: سعر شراء النهاردة لو التعديل في نفس يوم البيع،
       // وإلا تكلفة سطر الفاتورة الأصلي. لو الأصلية مجهولة يبقى صفر — والسطر يفضل مجهول بدل ما ياخد رقم غلط.
-      const fallbackCost = sameDay
-        ? (Number(product?.purchasePrice) || 0)
-        : (priorCost.unknown ? 0 : priorCost.cost);
+      // عجز بيع سابق: تقديره بسعر وقت البيع الأصلي لا يُعاد تسعيره بسعر شراء اليوم
+      // ولو كان التعديل في نفس اليوم بعد تغيير السعر (50 ثم 70: التقدير يبقى 50).
+      const priorShortfall = priorLine ? returnSegmentsForLine(priorLine, 0, oldInv.date).find(s => s.shortfall) : undefined;
+      const priorEstimate = priorShortfall && priorShortfall.unitCost != null && priorShortfall.unitCost > 0 ? priorShortfall.unitCost : null;
+      const todayPrice = Number(product?.purchasePrice) || 0;
+      const cutoff = String((updates as any).date || oldInv.date || '').slice(0, 10);
+      const availableQty = layers.filter((l: any) => l.productId === item.productId && Number(l.quantity) > 0
+        && (!cutoff || String(l.availableFrom || l.date || '').slice(0, 10) <= cutoff))
+        .reduce((s: number, l: any) => s + Number(l.quantity), 0);
+      const shortfallQty = Math.max(0, Number(item.quantity) - availableQty);
+      const priorShortQty = priorShortfall ? Number(priorShortfall.quantity) : 0;
+      const fallbackCost = priorEstimate != null && sameDay && shortfallQty > priorShortQty && todayPrice > 0
+        ? (Math.min(priorShortQty, shortfallQty) * priorEstimate + (shortfallQty - Math.min(priorShortQty, shortfallQty)) * todayPrice) / shortfallQty
+        : priorEstimate != null
+          ? priorEstimate
+          : sameDay && shortfallQty > 0 && todayPrice > 0
+            ? todayPrice
+            : (priorCost.unknown ? 0 : priorCost.cost);
       // PC-063: نفس قاعدة الإنشاء — التخصيص بيحترم تاريخ الفاتورة بعد التعديل.
       const consumed = consumeFifoLayers(layers, item.productId, item.quantity, fallbackCost, { atSaleTime: true, notAfterDate: (updates as any).date || oldInv.date });
       layers = consumed.layers;
@@ -2304,11 +2332,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // «قفل الفاتورة» (١٤ ديسمبر): المرتجع الملغي مش مرتبط فعليًا — الفاتورة لازم ترجع تتعدّل وتتمسح.
     // قبل كده كان أي مرتجع ملغي بيقفل الفاتورة للأبد: التعديل والحذف بيرفضوا، وحذف المرتجع ممنوع بالتصميم.
     const linkedReturns = liveReturns(cur.returns).filter(r => r.invoiceId === id);
-    if (linkedReturns.length > 0) {
+
+    // فاتورة مصدر مرتجع غير مرتبط محمية زي المرتبطة: حذفها/تعديلها يسيب المرتجع يتيمًا.
+    const unlinkedAttributed = (inv: any): boolean => {
+      const unlinked = liveReturns(cur.returns).filter((ret: any) => ret.customerId === inv.customerId && !ret.invoiceId);
+      if (!unlinked.length) return false;
+      for (const pid of new Set((inv.items || []).map((i: any) => i.productId))) {
+        const led = customerReturnLedgers(
+          (cur.invoices || []).filter((i: any) => i.customerId === inv.customerId),
+          unlinked, String(pid)).get(String(inv.id)) || {};
+        if (Object.values(led).some((q) => Number(q) > 0.000001)) return true;
+      }
+      return false;
+    };
+    if (linkedReturns.length > 0 || unlinkedAttributed(invoice)) {
       // ١٥ ديسمبر (مقاس المشرف): الرسالة كانت بتقول «الغي المرتجع الأول» — والإلغاء اتشال بقرار
       // المالك ١٤ ديسمبر، وحذف المرتجع ممنوع، وتصفيره مرفوض. فالرسالة كانت بتلف في دايرة مسار
       // مش موجود. النص بقى يقول الحقيقة والمسارات المتاحة فعلاً.
-      appAlert(`لا يمكن حذف الفاتورة ${invoice.number}: عليها ${linkedReturns.length === 1 ? 'مرتجع عميل ساري' : `${linkedReturns.length} مرتجعات عميل سارية`}.\n`
+      appAlert(`لا يمكن حذف الفاتورة ${invoice.number}: عليها ${linkedReturns.length === 1 ? 'مرتجع عميل ساري' : linkedReturns.length > 1 ? `${linkedReturns.length} مرتجعات عميل سارية` : 'مرتجع عميل غير مرتبط استهلك سطورها'}.\n`
         + 'البرنامج ما بيمسحش مرتجع، وتصفير المرتجع مش متاح (قرار المالك: «المرتجع ما بيتمسح») — فلحد ما القرار ده يتغيّر، الفاتورة اللي عليها مرتجع ساري ما بتتمسحش.\n'
         + 'المتاح دلوقتي: عدّل كمية/قيمة المرتجع من «مرتجعات العملاء» (التعديل بيتسجل في التدقيق ورصيد العميل والمخزون بيتصلّحوا بالفرق)، أو صحّح بيانات الفاتورة من «تعديل الفاتورة» (ملاحظات/طباعة).');
       return;
@@ -2645,7 +2686,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       // «المرتجع الملغي مش بيحجز كمية» (مقاس): فاتورة وحدتين · رجّعت وحدة · لغيت المرتجع ⇒ محاولة
       // إرجاع الوحدتين كانت بترفض «المتاح للإرجاع 1»، والمخزون والرصيد بيفضلوا غلط. الملغي خارج الحساب.
-      const previousReturns = liveReturns(cur.returns).filter(ret => ret.invoiceId === invoice.id && ret.id !== replacing?.id);
+      const previousReturns = liveReturns(cur.returns).filter(ret => ret.customerId === r.customerId && ret.id !== replacing?.id);
       const reqByProduct: Record<string, number> = {};
       for (const item of r.items) {
         reqByProduct[item.productId] = (reqByProduct[item.productId] || 0) + item.quantity;
@@ -2654,9 +2695,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const sold = invoice.items
           .filter(ii => ii.productId === productId)
           .reduce((s, ii) => s + ii.quantity, 0);
-        const alreadyReturned = previousReturns.reduce((s, prevRet) => {
-          return s + prevRet.items.filter(ii => ii.productId === productId).reduce((rs, ii) => rs + ii.quantity, 0);
-        }, 0);
+        // دفتر موحّد: غير المرتبط اللي استهلك سطور الفاتورة دي بيحجز كميتها زي المرتبط.
+        const led = customerReturnLedgers(
+          (cur.invoices || []).filter((i: any) => i.customerId === r.customerId),
+          previousReturns, productId).get(String(invoice.id)) || {};
+        const alreadyReturned = Object.entries(led).reduce((sum, [idx, q]) =>
+          sum + (String(invoice.items[Number(idx)]?.productId || '') === productId ? Number(q) || 0 : 0), 0);
         const available = sold - alreadyReturned;
         if (reqQty > available) {
           const pName = r.items.find(i => i.productId === productId)?.productName || productId;
@@ -2674,6 +2718,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!appConfirm(`تاريخ المرتجع ${String(r.date).slice(0, 10)} قبل تاريخ الفاتورة ${invoice.number} (${String(invoice.date).slice(0, 10)}) — هيظهر قبلها في كشف العميل. تحب تحفظ؟`)) return false;
     }
     {
+      // حكم المالك 2026-12-20: مرتجع عميل غير مرتبط بفاتورة لا يُحفظ بسعر فارغ
+      // أو صفر أو مجهول — السعر من آخر فاتورة بيع للعميل معروضًا قبل الحفظ
+      // للتأكيد/التعديل، وبلا فاتورة سابقة القيمة اليدوية إجبارية. الرفض هنا في
+      // المتجر نفسه لا الشاشة فقط، فلا مسار (مزامنة/استيراد واجهة) يتجاوزه.
+      if (!r.invoiceId) {
+        const noPrice = (r.items || []).find((it: any) => {
+          const pr = readUnitRate(it.unitPrice);
+          return !pr.ok || !(Number(pr.value) > 0);
+        });
+        if (noPrice) {
+          appAlert(`سعر وحدة «${noPrice.productName || ''}» مطلوب في المرتجع غير المرتبط بفاتورة — اكتب القيمة يدويًا، ولن يُحفظ المرتجع من دونها.`);
+          return false;
+        }
+      }
       const zeroPrice = (r.items || []).filter((it: any) => {
         const pr = readUnitRate(it.unitPrice);
         return pr.ok && Number(pr.value) === 0;
@@ -2693,8 +2751,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (twin && !appConfirm(`⚠️ فيه مرتجع مطابق للعميل بنفس اليوم وبنفس الأصناف (قيمته ${twin.total}). لو ده نفس المرتجع إلغِ، ولو مرتجع حقيقي تاني كمّل.`)) return false;
       }
     }
-    const priorForCost = invoice ? alreadyReturnedByLine(invoice.items, liveReturns(cur.returns).filter(ret => ret.invoiceId === invoice.id && ret.id !== replacing?.id)) : {};
+    const priorForCost = invoice
+      ? { ...(customerReturnLedgers(
+          (cur.invoices || []).filter((i: any) => i.customerId === r.customerId),
+          liveReturns(cur.returns).filter(ret => ret.customerId === r.customerId && ret.id !== replacing?.id),
+          r.items[0]?.productId || '').get(String(invoice.id)) || {}) }
+      : {};
     const costLedger: Record<string, number> = { ...priorForCost };
+    if (invoice) {
+      for (const pid of new Set(r.items.map((i: any) => i.productId))) {
+        const led = customerReturnLedgers(
+          (cur.invoices || []).filter((i: any) => i.customerId === r.customerId),
+          liveReturns(cur.returns).filter(ret => ret.customerId === r.customerId && ret.id !== replacing?.id),
+          pid).get(String(invoice.id)) || {};
+        for (const [idx, q] of Object.entries(led)) costLedger[idx] = Math.max(Number(costLedger[idx]) || 0, Number(q) || 0);
+      }
+    }
     const costPartsByItem: ReturnCostPart[][] = [];
     // tip31: التحقق قبل الـ`map` — الرفض بيرجع من الدالة نفسها (`return false`)، مش من الكولباك.
     const priceByIndex: number[] = [];
@@ -2703,6 +2775,38 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!priceRead.ok) { appAlert(priceRead.message); return false; }
       priceByIndex[i] = roundRateValue(priceRead.value);
     }
+    if (!invoice) {
+      // سقف سعر غير المرتبط: أعلى سعر بيع للصنف عند العميل نفسه (زي PC-013 للمرتبط).
+      for (let i = 0; i < r.items.length; i++) {
+        const pid = r.items[i].productId;
+        const maxSale = (cur.invoices || []).filter((inv: any) => inv.customerId === r.customerId && inv.dataDamaged !== true)
+          .flatMap((inv: any) => inv.items || []).filter((it: any) => String(it.productId) === String(pid))
+          .reduce((mx: number, it: any) => Math.max(mx, Number(it.unitPrice) || 0), 0);
+        if (maxSale > 0 && priceByIndex[i] > maxSale + 1e-9) {
+          appAlert(`سعر الوحدة في المرتجع (${roundMoney(priceByIndex[i])}) أكبر من أعلى سعر بيع للصنف عند العميل (${roundMoney(maxSale)}). عدّل السعر.`);
+          return false;
+        }
+      }
+    }
+    if (replacing) {
+      // تعديل مرتجع سابق فوق مرتجعات لاحقة لنفس العميل والصنف يعيد توزيع المصدر
+      // فيتكلف نفس السطر مرتين — يُرفض لحد ما يتعدّل الأحدث أولًا، بدل رقم غلط.
+      const changed = JSON.stringify((replacing.items || []).map((i: any) => [i.productId, i.quantity, i.unitPrice]))
+        !== JSON.stringify(r.items.map((i: any) => [i.productId, i.quantity, Number(i.unitPrice) || 0]));
+      if (changed) {
+        const later = liveReturns(cur.returns).filter((ret: any) => ret.customerId === r.customerId
+          && ret.id !== replacing.id
+          && (String(ret.date || '') > String(replacing.date || '')
+            || (String(ret.date || '') === String(replacing.date || '') && String(ret.createdAt || '') > String(replacing.createdAt || '')))
+          && (ret.items || []).some((it: any) => r.items.some((ri: any) => ri.productId === it.productId)));
+        if (later.length > 0) {
+          appAlert('فيه مرتجع أحدث لنفس العميل والصنف، وتعديل المرتجع ده هيغيّر توزيع تكلفة الأحدث. عدّل المرتجع الأحدث أولًا، أو سجّل تصحيحًا جديدًا.');
+          return false;
+        }
+      }
+    }
+    // بنود نفس المرتجع غير المرتبط تستهلك من دفتر العميل تراكميًا، لا كل بند من الصفر.
+    const sameReturnPrior: any[] = [];
     const pricedItems = r.items.map((item, itemIndex) => {
       const qty = Math.max(0, Number(item.quantity) || 0);
       const unitPrice = priceByIndex[itemIndex];
@@ -2715,6 +2819,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const alloc = allocateReturnCostParts(invoice.items as any[], costLedger, item.productId, unitPrice, qty, String(invoice.date || ''));
         parts = alloc.parts;
         left = Math.max(0, Math.round((qty - alloc.allocated) * 10000) / 10000);
+      } else {
+        // حكم المالك 2026-12-20: بلا ربط فاتورة، التكلفة من سطور بيع العميل نفسه
+        // المسجلة (بيع 5×300 بتكلفة 100 ومرتجع 2 ⇒ الربح 600)، لا «غير معروف».
+        const alloc = allocateCustomerReturnCostParts(
+          (cur.invoices || []).filter((i: any) => i.customerId === r.customerId),
+          [...liveReturns(cur.returns).filter((ret: any) => ret.customerId === r.customerId && ret.id !== replacing?.id), ...sameReturnPrior],
+          item.productId, unitPrice, qty
+        );
+        parts = alloc.parts;
+        left = Math.max(0, Math.round((qty - alloc.allocated) * 10000) / 10000);
+        sameReturnPrior.push({ invoiceId: '', date: r.date, items: [{ productId: item.productId, quantity: qty, unitPrice }] });
       }
       if (left > 1e-9) {
         // كمية بلا سطر فاتورة: تكلفتها مجهولة إلا لو البند نفسه جايب تكلفته معه
@@ -2722,7 +2837,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (carried !== null && carried !== undefined && Number.isFinite(Number(carried)) && Number(carried) > 0 && (item as any).costUnknown !== true) {
           parts.push({ quantity: left, unitCost: Number(carried), estimated: (item as any).costEstimated === true, date: String(r.date || '') });
         } else {
-          parts.push({ quantity: left, unitCost: null, unknown: true, estimated: (item as any).costEstimated === true, date: String(r.date || '') });
+          parts.push({ quantity: left, unitCost: null, unknown: true, layerCostUnknown: true, estimated: (item as any).costEstimated === true, date: String(r.date || '') });
         }
       }
       const unknownCost = parts.some((part) => part.unknown === true);
@@ -2810,9 +2925,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const grossTotal = roundMoney(pricedItems.reduce((s, i) => s + i.total, 0));
     let netTotal = grossTotal;
+    if (!invoice) {
+      // خصم فاتورة المصدر يصل للمرتجع غير المرتبط: القيمة صافية بنسبة خصم سطر المصدر.
+      let net = 0;
+      pricedItems.forEach((item: any, itemIndex: number) => {
+        const parts = costPartsByItem[itemIndex] || [];
+        let accounted = 0;
+        for (const part of parts) {
+          const srcInv = part.invoiceId ? (cur.invoices || []).find((i: any) => String(i.id) === String(part.invoiceId)) : null;
+          const line = srcInv && part.invoiceLineIndex !== undefined ? srcInv.items[part.invoiceLineIndex] : null;
+          if (srcInv && line && Number(srcInv.discount) > 0 && Number(line.quantity) > 0) {
+            const lineNetUnit = (Number(line.total) - (Number(line.discountSharePi) || 0) / 100) / Number(line.quantity);
+            const ratio = Number(line.unitPrice) > 0 ? lineNetUnit / Number(line.unitPrice) : 1;
+            net += part.quantity * item.unitPrice * Math.min(1, Math.max(0, ratio));
+          } else {
+            net += part.quantity * item.unitPrice;
+          }
+          accounted += part.quantity;
+        }
+        if (accounted < item.quantity - 1e-9) net += (item.quantity - accounted) * item.unitPrice;
+      });
+      netTotal = Math.max(0, roundMoney(net));
+    }
     if (invoice && (invoice.items || []).length > 0) {
-      const priorReturns = priorReturnsForInvoice(liveReturns(cur.returns), invoice.id, replacing?.id);
-      const priorByLine = alreadyReturnedByLine(invoice.items, priorReturns);
+      const priorByLine: Record<string, number> = {};
+      for (const pid of new Set(pricedItems.map((i: any) => i.productId))) {
+        const led = customerReturnLedgers(
+          (cur.invoices || []).filter((i: any) => i.customerId === r.customerId),
+          liveReturns(cur.returns).filter(ret => ret.customerId === r.customerId && ret.id !== replacing?.id),
+          pid).get(String(invoice.id)) || {};
+        for (const [idx, q] of Object.entries(led)) priorByLine[idx] = Math.max(Number(priorByLine[idx]) || 0, Number(q) || 0);
+      }
       const { netPi } = netReturnTotalForInvoice(invoice.items, Number(invoice.discount) || 0, pricedItems, priorByLine);
       netTotal = Math.max(0, Math.round(netPi) / 100);
     }
@@ -4432,14 +4575,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const probe = consumeFifoLayers(probeLayers, i.productId, quantity, 0, { notAfterDate: r.date });
       probeLayers = (probe.layers || probeLayers) as any[];
       const layerCost = Number(probe.averageCost) || 0;
-      if (!(layerCost > 0)) {
-        // D7: الناتج صفر أو فاضي ⇒ تحذير صريح و«موافق» بيكمّل ويسجّل (مفيش سعر مخترع).
-        if (!appConfirm(
-          `مفيش سعر طبقة معروف لـ«${i.productName || repProduct?.name || ''}» (الطبقات مالهاش تكلفة).\n`
-          + 'المرتجع هيتسجل بسعر صفر وتكلفته هتتعامل «غير معروفة». تحب تكمّل؟'
-        )) return false;
+      // حكم المالك 2026-12-20 (بنفس روح مرتجع العميل): لا حفظ بلا قيمة. سعر
+      // الطبقة هو الأصل والمعروض قبل الحفظ؛ بلا تكلفة طبقة معروفة، القيمة
+      // اليدوية المكتوبة في البند هي السعر، وبلا قيمة لا يُحفظ المرتجع.
+      const manualPrice = Number(readUnitRate((i as any).unitPrice ?? 0).value) || 0;
+      if (!(layerCost > 0) && !(manualPrice > 0)) {
+        appAlert(`مفيش سعر طبقة معروف لـ«${i.productName || repProduct?.name || ''}» — اكتب سعر الوحدة يدويًا قبل الحفظ، ولن يُحفظ المرتجع بلا قيمة.`);
+        return false;
       }
-      const unitPrice = roundRateValue(layerCost);
+      const unitPrice = roundRateValue(layerCost > 0 ? layerCost : manualPrice);
       // ١٥ ديسمبر (مقاس المشرف): مرتجع مندوب بتكلفة مجهولة كان بيتقبل **بصفر بصمت** — الوحدة
       // تخرج من المخزون، وقيمة السطر صفر، وحساب المندوب ما بيتحركش، ومفيش أي وسم. القرار:
       // يتقبل **بوسم ظاهر** (زي PC-070 وC-14)، مش يترفض — البضاعة رجعت فعلاً.

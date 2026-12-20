@@ -1807,6 +1807,7 @@ export interface ReturnCostPart {
   date?: string;
   seq?: number;
   invoiceLineIndex?: number;
+  invoiceId?: string;
 }
 
 const roundQty4 = (n: number) => Math.round((Number(n) || 0) * 10000) / 10000;
@@ -1938,6 +1939,122 @@ export function allocateReturnCostParts(
     left = roundQty4(left - takeLine);
   }
   return { parts, allocated: roundQty4(toAmount(quantity) - left) };
+}
+
+/**
+ * آخر سعر بيع مسجل للصنف عند العميل نفسه (حكم المالك 2026-12-20): مرتجع العميل
+ * غير المرتبط بفاتورة يُسأل صاحب المحل عن سعره قبل الحفظ — السعر ييجي من آخر
+ * فاتورة بيع سابقة للعميل للصنف نفسه ويُعرض ليؤكّده أو يعدّله، ولو مفيش فاتورة
+ * سابقة لا يُحفظ المرتجع حتى يدخل القيمة يدويًا. «آخر» بتاريخ الفاتورة ثم وقت
+ * إنشائها؛ سطر بسعر صفر/غير مقروء لا يُقترح.
+ */
+export function lastCustomerSalePrice(
+  invoices: any[],
+  customerId: string,
+  productId: string
+): { unitPrice: number; invoiceNumber: string; date: string } | null {
+  let best: { unitPrice: number; invoiceNumber: string; date: string; stamp: string } | null = null;
+  for (const inv of invoices || []) {
+    if (!inv || inv.dataDamaged === true || String(inv.customerId || '') !== String(customerId || '')) continue;
+    for (const line of inv.items || []) {
+      if (!line || String(line.productId || '') !== String(productId || '')) continue;
+      const price = toAmount(line.unitPrice);
+      if (!(price > 0)) continue;
+      const stamp = `${String(inv.date || '').slice(0, 10)}|${String(inv.createdAt || '')}`;
+      if (!best || stamp >= best.stamp) {
+        best = { unitPrice: price, invoiceNumber: String(inv.number || ''), date: String(inv.date || '').slice(0, 10), stamp };
+      }
+    }
+  }
+  return best ? { unitPrice: best.unitPrice, invoiceNumber: best.invoiceNumber, date: best.date } : null;
+}
+
+/**
+ * مرتجع عميل **بلا ربط فاتورة** (حكم المالك 2026-12-20): التكلفة تُورث من سطور بيع
+ * العميل نفسه المسجلة — كالسيوم تكلفته 100 وبيعه 300، بيع 5 ربحه 1000 ومرتجع 2
+ * يبقى الربح 600. قبل كده المرتجع غير المرتبط تكلفته «غير معروف» رغم إدخال قيمته
+ * وسعر وحدته، فصافي الربح المؤكد يظهر 1000 كأن المرتجع ما حصلش.
+ * التوزيع: فواتير العميل الأقدم أولًا (مطابقة سعر الوحدة أولًا داخل الترتيب)،
+ * ودفتر الاستهلاك يشمل المرتجعات المرتبطة وغير المرتبطة السابقة بإعادة تشغيلها
+ * بنفس القاعدة، فلا تُخصَّص نفس الوحدة مرتين. ما لا مصدر بيع له يبقى مجهولًا —
+ * لا اختراع بسعر شراء اليوم.
+ */
+export function allocateCustomerReturnCostParts(
+  customerInvoices: any[],
+  priorReturns: any[],
+  productId: string,
+  unitPrice: number,
+  quantity: number
+): { parts: ReturnCostPart[]; allocated: number } {
+  const ledgers = customerReturnLedgers(customerInvoices, priorReturns, productId);
+  return allocateAcrossCustomerInvoices(customerInvoices, ledgers, productId, unitPrice, quantity);
+}
+
+function sortedCustomerInvoices(customerInvoices: any[], productId: string): any[] {
+  return (customerInvoices || [])
+    .filter((inv) => inv && inv.dataDamaged !== true && (inv.items || []).some((it: any) => String(it?.productId || '') === String(productId)))
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.number || '').localeCompare(String(b.number || ''), undefined, { numeric: true }));
+}
+
+function allocateAcrossCustomerInvoices(
+  customerInvoices: any[],
+  ledgers: Map<string, Record<string, number>>,
+  productId: string,
+  unitPrice: number,
+  quantity: number
+): { parts: ReturnCostPart[]; allocated: number } {
+  const invoices = sortedCustomerInvoices(customerInvoices, productId);
+  // الترتيب بسعر **هذا** المرتجع: مطابقة السعر أولًا ثم الأقدم.
+  const priceMatch = (inv: any) => (inv.items || []).some((it: any) =>
+    String(it?.productId || '') === String(productId)
+    && Math.round(toAmount(it.unitPrice) * 100) === Math.round(toAmount(unitPrice) * 100));
+  const ordered = [...invoices.filter(priceMatch), ...invoices.filter((inv) => !priceMatch(inv))];
+  let left = Math.max(0, toAmount(quantity));
+  const parts: ReturnCostPart[] = [];
+  for (const inv of ordered) {
+    if (!(left > 0.000001)) break;
+    const key = String(inv.id);
+    if (!ledgers.has(key)) ledgers.set(key, {});
+    const alloc = allocateReturnCostParts(inv.items as any[], ledgers.get(key) as Record<string, number>, productId, unitPrice, left, String(inv.date || ''));
+    parts.push(...alloc.parts.map((part) => ({ ...part, invoiceId: key })));
+    left = roundQty4(left - alloc.allocated);
+  }
+  return { parts, allocated: roundQty4(toAmount(quantity) - left) };
+}
+
+/**
+ * دفتر استهلاك سطور بيع العميل من كل مرتجعاته السابقة — مرتبط وغير مرتبط معًا،
+ * وكل مرتجع سابق يُعاد تشغيله بترتيب سعره هو. ده الدفتر الواحد اللي السقف
+ * والتكلفة والخصم وقفل الفاتورة بيقروا منه، فلا تُخصَّص نفس الوحدة مرتين.
+ */
+export function customerReturnLedgers(
+  customerInvoices: any[],
+  priorReturns: any[],
+  productId: string
+): Map<string, Record<string, number>> {
+  const invoices = sortedCustomerInvoices(customerInvoices, productId);
+  const ledgers = new Map<string, Record<string, number>>();
+  const ledgerFor = (inv: any) => {
+    const key = String(inv.id);
+    if (!ledgers.has(key)) ledgers.set(key, {});
+    return ledgers.get(key) as Record<string, number>;
+  };
+  const prior = [...(priorReturns || [])].sort((a, b) =>
+    String(a?.date || '').localeCompare(String(b?.date || '')) || String(a?.createdAt || '').localeCompare(String(b?.createdAt || '')));
+  for (const ret of prior) {
+    for (const item of (ret?.items || [])) {
+      if (String(item?.productId || '') !== String(productId)) continue;
+      const qty = Math.max(0, toAmount(item.quantity));
+      if (!(qty > 0)) continue;
+      if (ret.invoiceId) {
+        const inv = invoices.find((i) => String(i.id) === String(ret.invoiceId));
+        if (inv) allocateReturnCostParts(inv.items as any[], ledgerFor(inv), productId, toAmount(item.unitPrice), qty, String(inv.date || ''));
+      } else {
+        allocateAcrossCustomerInvoices(customerInvoices, ledgers, productId, toAmount(item.unitPrice), qty);
+      }
+    }
+  }
+  return ledgers;
 }
 
 /** صافي العجز القائم (بيع فوق المخزون ناقص ما رجع منه) بالكمية والقيمة التقديرية والاسم. */

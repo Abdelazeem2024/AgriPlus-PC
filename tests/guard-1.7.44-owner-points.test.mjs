@@ -6,9 +6,9 @@ let checks=0, failed=0; const eq=(name,got,want)=>{const ok=JSON.stringify(got)=
 const top=read('src/components/TopBar.tsx'), dash=read('src/pages/Dashboard.tsx'),
   exp=read('src/pages/Expenses.tsx'), banner=read('src/components/DesktopUpdateBanner.tsx'),
   css=read('src/index.css'), pkg=JSON.parse(read('package.json'));
-eq('الإصدار 1.7.44', !!(pkg.version==='1.7.44'), true);
-eq('شارة التجربة لا تظهر مع أي تفعيل دائم/سنوي', !!(top.includes("(!data.license?.activated) || (isPaidActive && data.license?.type === 'temporary')")), true);
-eq('عدّاد الرئيسية تجريبي فقط', !!(dash.includes('!data.license?.activated && trialDaysLeft > 0')), true);
+eq('الإصدار 1.7.45', !!(pkg.version==='1.7.45'), true);
+eq('شارة الترخيص من مصدر واحد licenseBadge', !!(top.includes('licenseBadge(') && top.includes('badge.label')), true);
+eq('عدّاد الرئيسية من نفس المصدر', !!(dash.includes('licenseBadge(') && dash.includes('data-trial-countdown')), true);
 eq('بطاقتا المديونية والمستحق محذوفتان من الرئيسية', !!(!dash.includes('> المديونية<') && !dash.includes('المستحق للمندوبين على المحل')), true);
 eq('الرئيسية تبدأ بلوحة التحكم', !!(dash.indexOf('لوحة التحكم') < dash.indexOf('اسأل مساعد')), true);
 eq('العدد الأحمر لغير المقروء فقط', !!(top.includes('unreadCount > 0') && top.includes('countUnreadNotifications')), true);

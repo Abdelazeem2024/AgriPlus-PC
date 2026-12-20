@@ -161,7 +161,7 @@ await test('استلام لصنف سعره المخزَّن «1,250»: بيتح�
 // ظاهر** (`costUnknown` + `unknownLines`/`unknownQuantity`) مع سؤال قبل الحفظ ورسالة بعده — مش
 // رفض. البضاعة رجعت فعلاً، ورفضها بيسيب المخزون غلط. الاختبار كان لسه بيثبت القرار القديم (رفض)،
 // فبقى يقيس القرار النافذ: السؤال بيسمّي الصنف، والمستند بيتحفظ موسوم، والرسالة بتقول الأثر.
-await test('مرتجع مندوب بتكلفة مجهولة: بيتحفظ بوسم ظاهر، والسؤال والرسالة بيسمّوا الصنف والأثر', async () => {
+await test('مرتجع مندوب بلا قيمة: لا يُحفظ حتى تُدخل يدويًا، والرفض يسمّي الصنف', async () => {
   const legacy2 = { ...legacyProduct, purchasePrice: 'غير محدد' };
   const h = await mountAppProvider({ bundlePath, initialData: { ...initialData(), products: [legacy2] } });
   await h.settle(100);
@@ -172,13 +172,13 @@ await test('مرتجع مندوب بتكلفة مجهولة: بيتحفظ بوس
     assert.fail('المسار رمى استثناء: ' + (e && e.message));
   }
   await h.settle(80);
-  assert.equal(ok, true, 'مرتجع بتكلفة مجهولة اترفض (القرار النافذ: يتقبل موسوم): ' + h.alerts.join(' | '));
+  assert.equal(ok, false, 'مرتجع مندوب بلا قيمة اتحفظ (حكم المالك 2026-12-20): ' + h.alerts.join(' | '));
   const doc = h.ctx().data.representativeReturns[0];
-  assert.equal(doc && doc.costUnknown, true, 'المستند مش موسوم بتكلفة مجهولة');
-  assert.equal(doc && doc.unknownQuantity, 1, 'عدد الوحدات المجهولة غلط: ' + JSON.stringify(doc && doc.unknownQuantity));
+  assert.equal(doc, undefined, 'مستند بلا قيمة اتسجل');
+  assert.equal((h.ctx().data.representativeReturns || []).length, 0, 'مستند بلا قيمة في القائمة');
   const said = [...h.confirms, ...h.alerts].join(' | ');
   assert.match(said, /سماد ورقي/, 'السؤال/الرسالة ما سمّوش الصنف: ' + said);
-  assert.match(h.alerts.join(' | '), /غير معروفة/, 'مفيش رسالة بتقول إن القيمة مش داخلة حساب المندوب: ' + h.alerts.join(' | '));
+  assert.match(h.alerts.join(' | '), /يدويًا/, 'الرفض لا يطلب القيمة اليدوية: ' + h.alerts.join(' | '));
 });
 
 console.log(`\nالنتيجة: ${passed} ناجح، ${failed} فاشل`);

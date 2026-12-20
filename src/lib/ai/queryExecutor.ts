@@ -1359,7 +1359,7 @@ export function executeParsedClause(
           summary: `سعر ${prodPrice.name}: البيع ${saleTxt} · الشراء ${buyTxt} (للـ${prodPrice.unit || 'وحدة'}). الرصيد الحالي ${qtyFmt(prodPrice.currentStock)} ${prodPrice.unit || 'وحدة'}.`,
           stats: [
             { label: 'سعر البيع', value: saleTxt },
-            { label: 'سعر الشراء', value: buyTxt },
+            { label: 'آخر سعر شراء', value: buyTxt },
             { label: 'الرصيد الحالي', value: `${qtyFmt(prodPrice.currentStock)} ${prodPrice.unit || 'وحدة'}` }
           ],
           actionLinks: [{ label: 'صفحة المنتجات', to: '/products' }]

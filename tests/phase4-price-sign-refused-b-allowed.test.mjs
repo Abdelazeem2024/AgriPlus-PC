@@ -143,7 +143,7 @@ test('سعر بيع = 0 (هدية/عينة): بيتحفظ صفر، مفيش رس
 
 test('بيع بخسارة (شراء 200 · بيع 100): بيتحفظ — الخسارة رقم موجب وبتظهر في الأرباح', async () => {
   const m = await mountProducts();
-  await submitProduct(m, { 'سعر الشراء الافتراضي': ['200', 200], 'سعر البيع الافتراضي': ['100', 100] });
+  await submitProduct(m, { 'آخر سعر شراء': ['200', 200], 'سعر البيع الافتراضي': ['100', 100] });
   const saved = productsOf(m);
   assert.equal(saved.length, 1, 'الصنف ما اتحفظش: ' + JSON.stringify(m.alerts));
   assert.equal(saved[0].salePrice, 100);

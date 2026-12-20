@@ -431,7 +431,13 @@ function createWindow() {
     loadBuiltApp();
   }
 
-  mainWindow.once('ready-to-show', () => mainWindow.show());
+  // ٢٠ ديسمبر (بطء الفتح): النافذة ما تفضلش مخفية لو أول رسم اتأخر لأي سبب —
+  // تظهر بعد ٤ ثوانٍ بشاشة «جاري تحميل البيانات...» بدل لا شيء، فالمالك يشوف
+  // إن البرنامج بيفتح ومش محتاج يقفله ويعيد فتحه.
+  const showFallback = setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) mainWindow.show();
+  }, 4000);
+  mainWindow.once('ready-to-show', () => { clearTimeout(showFallback); mainWindow.show(); });
 
   // انتظار تفريغ الكتابة المعلقة إلى SQLite قبل إغلاق النافذة وقاعدة البيانات
   mainWindow.on('close', (e) => {

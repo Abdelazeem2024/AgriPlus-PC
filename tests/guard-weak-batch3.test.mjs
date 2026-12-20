@@ -90,9 +90,9 @@ const zeroBd = repRet ? ACC.getRepresentativeReturnValueBreakdown(repRet, repAft
 console.log('   saved=' + okZero + ' · مستندات=' + (repAfter.representativeReturns || []).length
   + ' · وسوم السطر=' + JSON.stringify(zeroLine && { costUnknown: zeroLine.costUnknown, unitPrice: zeroLine.unitPrice })
   + ' · التفصيل=' + JSON.stringify(zeroBd) + ' · تنبيه=' + (alerts[0] || '').split('\n')[0]);
-check('البضاعة رجعت فالمستند اتسجل (مش مرفوض)', okZero === true && !!repRet, 'saved=' + okZero);
-check('والسطر متوسّم «تكلفة مجهولة» — مش صفر صامت', !!(zeroLine && zeroLine.costUnknown === true), JSON.stringify(zeroLine && zeroLine.costUnknown));
-check('والتفصيل بيقول مجهول مش صفر معروف', !!(zeroBd && zeroBd.excluded === true && zeroBd.value === null), JSON.stringify(zeroBd));
+check('بلا قيمة المستند ما اتسجلش (حكم المالك 2026-12-20)', okZero === false && !repRet, 'saved=' + okZero);
+check('ولا سطر مجهول اتخلق', !zeroLine, JSON.stringify(zeroLine));
+check('والتفصيل بلا مستند مش صفر معروف', zeroBd === null || zeroBd.value === null, JSON.stringify(zeroBd));
 
 console.log('\nAGP-056/057 — المساعد: الرصيد والمبيعات بنفس تعريف الشاشة');
 const withCancelled = db.loadAllData();
