@@ -101,9 +101,12 @@ check('N2-02 مبلغ عادي يمر', !L.paymentLimitViolation('مبلغ', '50
 
 // ── FIFO: مستقبلي/عجز جزئي/ترتيب إنشاء ──
 {
+  // تاريخ الطبقة المستقبلية نسبي لليوم (+30 يوم): التاريخ الثابت 2026-12-20 وصل
+  // يوم البناء فبقت الطبقة حالية بحق في التقييم وكسر الحارس بلا عيب في البرنامج.
+  const futureDay = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const layers = [
     { id: 'l1', productId: 'p1', quantity: 10, unitCost: 10, date: '2026-12-01', receiptId: 'r1' },
-    { id: 'l2', productId: 'p1', quantity: 10, unitCost: 100, date: '2026-12-20', receiptId: 'r2', availableFrom: '2026-12-20' }
+    { id: 'l2', productId: 'p1', quantity: 10, unitCost: 100, date: futureDay, receiptId: 'r2', availableFrom: futureDay }
   ];
   const res = L.consumeFifoLayers(layers, 'p1', 12, 0, { notAfterDate: '2026-12-10' });
   check('R-058 طبقة مستقبلية لا تُستهلك قبل تاريخها', res.shortfall >= 2 || res.costUnknown === true, JSON.stringify(res));
