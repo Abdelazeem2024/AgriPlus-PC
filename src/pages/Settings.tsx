@@ -46,6 +46,47 @@ export default function Settings(props: { testSeam?: SettingsTestSeam } = {}) {
     return () => { active = false; off(); };
   }, []);
   const [machineMessageCopied, setMachineMessageCopied] = useState(false);
+  const [clipboardFeedback, setClipboardFeedback] = useState('');
+
+  const copyLicenseText = async (text: string, kind: 'id' | 'message') => {
+    const value = String(text || '').trim();
+    if (!value) {
+      setClipboardFeedback('معرّف الجهاز لسه بيتحمّل — استنى لحظة وحاول تاني.');
+      return;
+    }
+    let copied = false;
+    try {
+      const res = await window.electronAPI?.writeClipboardText?.(value);
+      copied = res?.ok === true;
+    } catch { copied = false; }
+    if (!copied) {
+      try {
+        await navigator.clipboard.writeText(value);
+        copied = true;
+      } catch { copied = false; }
+    }
+    if (!copied) {
+      const area = document.createElement('textarea');
+      area.value = value;
+      area.setAttribute('readonly', 'true');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      try { copied = document.execCommand('copy'); } catch { copied = false; }
+      area.remove();
+    }
+    if (kind === 'id') setMachineIdCopied(copied);
+    else setMachineMessageCopied(copied);
+    setClipboardFeedback(copied
+      ? (kind === 'id' ? '✔ اتنسخ معرّف الجهاز.' : '✔ الرسالة جاهزة واتنسخت — الصقها وابعتها للبائع.')
+      : 'تعذّر النسخ التلقائي — حدّد معرّف الجهاز وانسخه يدويًا.');
+    window.setTimeout(() => {
+      setMachineIdCopied(false);
+      setMachineMessageCopied(false);
+      setClipboardFeedback('');
+    }, 3000);
+  };
   // ١٢ ديسمبر (مراجعة 1.7.33): «الترخيص» بقى بند في القائمة الجانبية — التمرير للمرساة هنا.
   const location = useLocation();
   useUnsavedWork(Boolean(JSON.stringify(form) !== JSON.stringify(data.settings) || licenseCode || wipePassword));
@@ -291,29 +332,21 @@ export default function Settings(props: { testSeam?: SettingsTestSeam } = {}) {
             <div>
               <label className="text-xs text-slate-500 block mb-1">معرف الجهاز (Machine ID)</label>
               <div className="flex gap-2">
-                <input readOnly value={machineId} className="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 text-sm font-mono" />
+                <input readOnly value={machineId} onFocus={e => e.currentTarget.select()} onClick={e => e.currentTarget.select()} className="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 text-sm font-mono" />
                 <button
-                  onClick={async () => {
-                    try { await navigator.clipboard.writeText(machineId); setMachineIdCopied(true); setTimeout(() => setMachineIdCopied(false), 1800); }
-                    catch { setMachineIdCopied(false); }
-                  }}
+                  type="button"
+                  data-machine-id-copy="1"
+                  onClick={() => void copyLicenseText(machineId, 'id')}
                   className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-sm"
                 >{machineIdCopied ? '✔ اتنسخ' : 'نسخ'}</button>
                 <button
                   type="button"
                   data-machine-message="1"
-                  onClick={async () => {
-                    // بند ٨: رسالة جاهزة كاملة على الحافظة — اسم البرنامج + المعرّف. مفيش أي
-                    // رقم/إيميل/رابط ثابت في الكود: جهة الاتصال عند العميل نفسه.
-                    try {
-                      await navigator.clipboard.writeText(deviceIdMessage('Agri Plus', machineId));
-                      setMachineMessageCopied(true);
-                      setTimeout(() => setMachineMessageCopied(false), 1800);
-                    } catch { setMachineMessageCopied(false); }
-                  }}
+                  onClick={() => void copyLicenseText(deviceIdMessage('Agri Plus', machineId), 'message')}
                   className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-sm whitespace-nowrap"
                 >{machineMessageCopied ? '✔ الرسالة جاهزة' : 'تجهيز الرسالة'}</button>
               </div>
+              <p data-clipboard-feedback="1" className="text-xs mt-2 min-h-4 text-emerald-700 dark:text-emerald-300">{clipboardFeedback || '\u00a0'}</p>
             </div>
             {/* حكم المالك (13:18): «يمكن وضع الكود أو كود التفعيل الجديد في أي وقت — تبقى الخانة
                 مفعّلة في أي وقت». كانت الخانة مقفولة على صاحب الترخيص السنوي/الدائم

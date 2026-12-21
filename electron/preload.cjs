@@ -97,6 +97,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ١٢ ديسمبر (مراجعة 1.7.33): قراءة الحافظة من العملية الرئيسية — navigator.clipboard.readText
   // بترمي NotAllowedError جوه Electron، فزرار «لصق من الحافظة» كان ميت.
   readClipboardText: () => ipcRenderer.invoke('read-clipboard-text'),
+  writeClipboardText: (text) => ipcRenderer.invoke('write-clipboard-text', text),
   focusWindow: () => ipcRenderer.invoke('focus-window'),
   printToPdf: (pageSpec) => ipcRenderer.invoke('print-to-pdf', pageSpec),
   // pageSpec اختياري: { widthMicrons, heightMicrons } — ورقة الفاتورة بتبعت مقاسها (بند 14).

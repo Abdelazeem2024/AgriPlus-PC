@@ -163,9 +163,9 @@ const backup = require(path.join(ROOT, 'electron/backup.cjs'));
 // ── الإصدار ──
 {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  eq('الإصدار 1.7.45', pkg.version, '1.7.45');
+  eq('الإصدار 1.7.46', pkg.version, '1.7.46');
   const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
-  eq('قفل الإصدار 1.7.45', lock.version, '1.7.45');
+  eq('قفل الإصدار 1.7.46', lock.version, '1.7.46');
 }
 
 console.log(`\nbatch1-acceptance: ${pass} ناجح، ${fail} فاشل`);

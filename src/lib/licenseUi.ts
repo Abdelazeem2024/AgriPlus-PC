@@ -63,6 +63,29 @@ export function nextStartupLockDecision(prev: boolean | null, locksWorkNow: bool
   return prev;
 }
 
+/**
+ * قفل التجربة النهائي: غير المفعّل يقفل فور وصوله لنهاية 30 يومًا، حتى لو كان
+ * البرنامج مفتوحًا لحظة الانتهاء. كل الصفحات مقفولة ما عدا الإعدادات للتفعيل.
+ */
+export function trialExpiredLock(input: {
+  activated?: boolean | null;
+  licenseValid?: boolean | null;
+  trialDaysLeft?: number | null;
+}): boolean {
+  return input?.activated !== true
+    && input?.licenseValid !== true
+    && !(Number(input?.trialDaysLeft) > 0);
+}
+
+export function licenseGateLocked(input: {
+  startupLocked?: boolean | null;
+  activated?: boolean | null;
+  licenseValid?: boolean | null;
+  trialDaysLeft?: number | null;
+}): boolean {
+  return input?.startupLocked === true || trialExpiredLock(input);
+}
+
 /** شريط «انتهت التجربة»: بيوصف اللي بيحصل فعلاً — الحفظ متوقف والبيانات محفوظة. */
 export const TRIAL_ENDED_BAR_TEXT =
   'انتهت التجربة — الحفظ متوقف. بياناتك محفوظة ومش بتتمسح، والتفعيل من الإعدادات في أي وقت';

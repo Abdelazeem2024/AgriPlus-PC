@@ -24,6 +24,10 @@ const os = require('os');
 
 // ─────────────────────────────────────────────────────────────────────────
 const PRODUCT_ID = 'PROD-002';
+// مولّد الأكواد سجّل نسخة الكمبيوتر بمعرف PROD-001 وبنفس مفتاحها الصحيح، بينما
+// الإصدارات السابقة من البرنامج كانت تقبل PROD-002. نقبل المعرفين معًا حتى تعمل
+// الأكواد الصادرة من المولّد والأكواد القديمة، ولا يتغير المفتاح أو تنكسر التفعيلات.
+const ACCEPTED_PRODUCT_IDS = Object.freeze(['PROD-001', 'PROD-002']);
 
 const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA/WG4y+lBTrKkz6jGKJkZC2EoAo3Fj3qofbTaz7B+y8A=
@@ -243,7 +247,7 @@ function evaluatePayload(payload, currentMachineId, signatureVerified) {
     return { valid: false, reason: 'code_unverified', message: 'بيانات الكود غير مكتملة' };
   }
 
-  if ((payload.productId || '').trim().toUpperCase() !== PRODUCT_ID) {
+  if (!ACCEPTED_PRODUCT_IDS.includes((payload.productId || '').trim().toUpperCase())) {
     return { valid: false, reason: 'code_unverified', message: 'هذا الكود لا يخص هذا البرنامج' };
   }
 
@@ -361,6 +365,7 @@ function isStoredLicenseValid(storedCode, currentMachineId) {
 
 module.exports = {
   PRODUCT_ID,
+  ACCEPTED_PRODUCT_IDS,
   CODE_PREFIX,
   getMachineId,
   // مفتاح الترخيص العام فقط. مفتاح التحديث منفصل (AGRI_UPDATE_PUBKEY_HEX) ولا يُشتق من هنا.

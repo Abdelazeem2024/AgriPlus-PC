@@ -58,9 +58,10 @@ await test('A11/A2: كل الحالات canBackupExport=true من مصدر وا�
   assert.match(main, /function licenseExportRefusal\(\) \{[\s\S]*?gate\.canBackupExport !== false/);
   assert.match(main, /ai-query-stock-movements[\s\S]*?licenseUseRefusal\(\)/);
   assert.doesNotMatch(main, /التصدير والطباعة والنسخة الاحتياطية متوقفين/);
-  // Excel في الواجهة بلا بوابة ترخيص، والتقارير مفتوحة وقت القفل، والإعدادات تصدير فقط.
+  // حكم المالك 21 ديسمبر: وقت القفل لا صفحة مفتوحة إلا الإعدادات، والتقارير مقفولة أيضًا.
   assert.doesNotMatch(read('src/pages/Reports.tsx'), /licenseLocked|canBackupExport/);
-  assert.match(read('src/App.tsx'), /location\.pathname !== '\/reports'/);
+  assert.match(read('src/App.tsx'), /gateLocked && location\.pathname !== '\/settings'/);
+  assert.doesNotMatch(read('src/App.tsx'), /location\.pathname !== '\/reports'/);
   assert.match(read('src/pages/Settings.tsx'), /<BackupRestoreSection exportOnly \/>/);
   assert.match(read('src/components/BackupRestoreSection.tsx'), /\{!exportOnly && \(<button[\s\S]*?استعادة نسخة احتياطية/);
 });

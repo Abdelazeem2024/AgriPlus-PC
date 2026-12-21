@@ -1,11 +1,11 @@
 {
-  "license.cjs": "156df50830ea338c30417a3cd5dd0904abeef5d702cfae6352bc97eb5c01d26a",
+  "license.cjs": "96fd186898c76afaa26c048e3c296ffe096216e939a435614e9ea125264682e7",
   "licenseState.cjs": "720b7626acabb696d897dd4e93df89b55698b7d9657d8e3dd0505ab85ad8a70a",
   "licenseTypes.json": "987c097689ce5bda69cc7e795344077a98da233fac6656f9c50ae1d06aa31034",
   "integrity.cjs": "30d7a736ae779c94d3edfb831d36d8aa6bd624a0e8d56f460b72ecfe274014c7",
-  "main.cjs": "01856db2afa5559b86465099e48810feb10b926e8c822b04747d4cf8dbec0376",
+  "main.cjs": "c98b9f76988171ff24323bed0271676786fb6a0dfadd14e6257f4bd087460ab6",
   "db.cjs": "53da65fe01257f4c881f54e5aa0c383342054704df399629702466eb22b60b12",
-  "preload.cjs": "d869c374ffe6d5e8de756b4c93117b5f2b2b884c51b324a64451ed50ede6ab32",
+  "preload.cjs": "59ac23a7a7f19c2e574350d3bc1f2914dbaaeb3dde235e51c59dedfcd3150f85",
   "backupArchive.cjs": "3f149a5b43c4fec82ef6a74876764875bac385fce19f2190a24265dc6f01fde6",
   "deviceIdentity.cjs": "e60d2a1e8dbdcb8eb515beba24f49405750224e47cdc9abbe049662035ff4c86",
   "hardwareId.cjs": "b14e84b4f97f6c6af63f501a9844877599bc3df379e8b35c61e46eebe1194f23",
@@ -47,5 +47,5 @@
   "res:whisper-bin/whisper.dll": "0a29e5824c7495185b833ad07df7ab9cadf130a9be848f967c6b88aeca971566",
   "res:whisper-bin/ggml.dll": "4e77ead4ecc32324f9432acb06ee71444708880ca6780c918baa6903389ba257",
   "res:whisper-bin/ggml-base.dll": "cb1dfa532b8bf14c3cd54d8bd7ef12b8d07d3f7d85dbef01c135c1475e08ed38",
-  "_buildId": "1.7.45-1f35544ae91f"
+  "_buildId": "1.7.46-9b015b2cdec3"
 }

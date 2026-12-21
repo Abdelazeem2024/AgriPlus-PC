@@ -7,14 +7,13 @@ import { getNetCollections, netCollectionsWarning, sumMoneyRows, invoiceHasUnrea
 import { totalExpenses } from '../lib/expenses';
 import { cashKeptOf } from '../lib/returnCancel';
 import { Link } from 'react-router-dom';
-import { SAVING_STOPPED_NOTICE, savingStopped, licenseBadge } from '../lib/licenseUi';
+import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
 import { moneyMarkNodes } from '../components/MoneyMarkList';
 import { useEffect, useState } from 'react';
 import { allMoneyMarks } from '../lib/moneyMarks';
 
 export default function Dashboard() {
-  const { data, resolveMoneyMark, trialDaysLeft, licenseValid } = useApp();
-  const badge = licenseBadge({ activated: !!data.license?.activated, type: data.license?.type, state: (data.license as any)?.state, licenseValid, trialDaysLeft, expiresAt: (data.license as any)?.expiresAt });
+  const { data, resolveMoneyMark } = useApp();
 
   // ص8: فشل النسخ التلقائي كان بيتكتب في اللوج وبس — المحل يمشي شهور بلا نسخة وهو مش دايري.
   // الحالة بتتخزَّن في إعداد النسخ (backup.cjs) والداشبورد بيقراها من نفس القناة اللي الإعدادات بتقراها.
@@ -91,12 +90,7 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-6">
-      {/* عدّاد التجربة أعلى الشاشة الرئيسية بالنص المطلوب حرفياً، بينقص يومياً من trialDaysLeft. */}
-      {badge.show && (badge.kind === 'trial' || badge.kind === 'expired') && (
-        <div data-trial-countdown="1" className="text-center text-sm font-bold bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200 rounded-2xl px-4 py-2">
-          {badge.label}
-        </div>
-      )}
+      {/* رسالة الترخيص وعدّاد التجربة يظهران مرة واحدة فقط في الشريط العلوي. */}
       {(() => {
         const marks = allMoneyMarks(data);
         if (marks.length === 0) return null;

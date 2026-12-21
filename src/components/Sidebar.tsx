@@ -4,7 +4,7 @@ import {
   BarChart3, Lock, Settings, Leaf, RotateCcw, Wallet, PackagePlus, Sparkles, Smartphone, KeyRound, Receipt
 } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { BUILD_ID, APP_VERSION } from '../lib/buildId';
+import { APP_VERSION } from '../lib/buildId';
 
 const links = [
   { to: '/', icon: LayoutDashboard, label: 'الرئيسية' },
@@ -64,10 +64,6 @@ export default function Sidebar() {
       </nav>
       <div className="p-4 border-t border-white/10 text-center text-xs text-white/50">
         الإصدار {APP_VERSION}
-        {/* ختم البناء: مشتق من محتوى الشجرة (scripts/build-stamp.cjs) — بيبان عشان أي حزمة تتقارن بالباندل */}
-        {BUILD_ID && (
-          <span className="block mt-1 font-mono text-[10px] text-white/30" data-build-id={BUILD_ID}>{BUILD_ID}</span>
-        )}
       </div>
     </aside>
   );

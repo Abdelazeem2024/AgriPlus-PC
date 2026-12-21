@@ -1,7 +1,7 @@
 import { useState, lazy, Suspense, Component, type ReactNode } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AppProvider, useApp } from './store/AppContext';
-import { nextStartupLockDecision, TRIAL_ENDED_BAR_TEXT } from './lib/licenseUi';
+import { licenseGateLocked, nextStartupLockDecision, TRIAL_ENDED_BAR_TEXT, trialExpiredLock } from './lib/licenseUi';
 import Layout from './components/Layout';
 import SplashScreen from './components/SplashScreen';
 import Dashboard from './pages/Dashboard';
@@ -66,6 +66,7 @@ declare global {
       licenseValidate: (code: string, machineId?: string) => Promise<{ valid: boolean; type?: string; expiresAt?: string; message: string }>;
       // ١٢ ديسمبر: قراءة الحافظة من العملية الرئيسية (navigator بترمي NotAllowedError في Electron)
       readClipboardText?: () => Promise<{ ok: boolean; text: string }>;
+      writeClipboardText?: (text: string) => Promise<{ ok: boolean; error?: string }>;
       focusWindow?: () => Promise<boolean>;
       printToPdf?: () => Promise<any>;
       exportHtmlToPdf?: (html: string, suggestedFileName?: string) => Promise<any>;
@@ -182,7 +183,20 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
   // يتاخد تاني ويقفل الشاشة في وش الموظف. القفل بيتقرر مرة واحدة في عمر التشغيل.
   // القفل ما بيبتديش أثناء التشغيل، والفتح بعد التفعيل بيحصل فوراً (عيب لحظة الدفع — ١٣ ديسمبر).
   startupLockDecision = nextStartupLockDecision(startupLockDecision, locksWorkNow);
-  const expiredWhileOpen = locksWorkNow && startupLockDecision !== true;
+  // حكم المالك 21 ديسمبر: انتهاء التجربة يقفل البرنامج كله فورًا، حتى لو كان مفتوحًا،
+  // ولا تبقى صفحة مفتوحة إلا الإعدادات للتفعيل. مهلة إعادة تأكيد ترخيص مدفوع لا تتأثر.
+  const trialLockNow = trialExpiredLock({
+    activated: !!data?.license?.activated,
+    licenseValid: !!licenseValid,
+    trialDaysLeft: Number(trialDaysLeft) || 0,
+  });
+  const gateLocked = licenseGateLocked({
+    startupLocked: startupLockDecision,
+    activated: !!data?.license?.activated,
+    licenseValid: !!licenseValid,
+    trialDaysLeft: Number(trialDaysLeft) || 0,
+  });
+  const expiredWhileOpen = locksWorkNow && !gateLocked;
 
   const expiredBar = expiredWhileOpen ? (
     <div
@@ -205,10 +219,11 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
   ) : null;
   // انتهاء التجربة حقيقة مستقلة عن سلامة الملفات: tampered ما بيعفيهاش. القفل الكامل لـexpired
   // وneeds_reactivation بعد المهلة وللتجربة المنتهية؛ وtampered لوحده ما بيقفلش أي شاشة (شريط بس).
-  // A2/A11: قفل الاستخدام ما يقفلش بيانات العميل — الإعدادات (تفعيل + تصدير/نسخة)
-    // والتقارير (Excel/PDF/JSON) مفتوحان، والكتابة مقفولة في طبقة البيانات.
-    if (startupLockDecision === true && location.pathname !== '/settings' && location.pathname !== '/reports') {
-    const gateHeading = licenseState === 'expired'
+  // حكم المالك 21 ديسمبر: بعد انتهاء التجربة/الترخيص لا صفحة مفتوحة إلا الإعدادات.
+    if (gateLocked && location.pathname !== '/settings') {
+    const gateHeading = trialLockNow
+      ? 'انتهت الفترة التجريبية'
+      : licenseState === 'expired'
       ? 'انتهت صلاحية الترخيص'
       : licenseState === 'needs_reactivation'
         ? 'الترخيص محتاج تفعيل تاني على الجهاز ده'
@@ -231,12 +246,6 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
               className="inline-block bg-accent-bg text-white px-6 py-3 rounded-xl font-medium"
             >
               الذهاب لشاشة التفعيل
-            </a>
-            <a
-              href="#/reports"
-              className="inline-block bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 px-6 py-3 rounded-xl font-medium"
-            >
-              التقارير والتصدير
             </a>
           </div>
         </div>

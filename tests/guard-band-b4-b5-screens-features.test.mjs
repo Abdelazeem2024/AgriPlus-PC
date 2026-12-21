@@ -197,9 +197,10 @@ await test('B5 صورة إعلان: توقيع الأداة يتحقق، تبد�
   assert.ok(top.indexOf('a.imageUrl') < top.indexOf('{a.title}'), 'الصورة فوق النص في الجرس');
 });
 
-await test('B5 عدّاد تجربة حرفي أعلى الرئيسية + بلا فقرات شرح', () => {
+await test('B5 عدّاد تجربة حرفي مرة واحدة أعلى الشاشة + بلا فقرات شرح', () => {
   const dash = src('src/pages/Dashboard.tsx');
-  assert.match(dash, /data-trial-countdown="1"[\s\S]*?\{badge\.label\}/); assert.match(dash, /licenseBadge\(/);
+  assert.doesNotMatch(dash, /data-trial-countdown|licenseBadge\(/);
+  assert.match(src('src/components/TopBar.tsx'), /licenseBadge\([\s\S]*?badge\.label/);
   assert.doesNotMatch(src('src/pages/Reports.tsx'), /ملخصات محاسبية \+ تصدير/);
   assert.doesNotMatch(src('src/components/OpeningInventoryModal.tsx'), /تتيح لك هذه الشاشة/);
   assert.doesNotMatch(src('src/pages/Rewards.tsx'), /تُحتسب الدعوة بعد تسجيل/);

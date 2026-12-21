@@ -956,6 +956,20 @@ handle('read-clipboard-text', () => {
   }
 });
 
+// نسخ معرّف الجهاز ورسالة التفعيل من العملية الرئيسية أيضًا؛ navigator.clipboard
+// غير مضمونة داخل Electron/file:// وكانت تجعل زري «نسخ» و«تجهيز الرسالة» صامتين.
+handle('write-clipboard-text', (text) => {
+  try {
+    const value = String(text || '');
+    if (!value) return { ok: false, error: 'empty' };
+    const { clipboard } = require('electron');
+    clipboard.writeText(value);
+    return { ok: clipboard.readText() === value };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+});
+
 /**
  * A5: حكم الصف المخزَّن وحده (نفس حساب الإقلاع) — محاولة كود غلط ما تمسّش
  * `licenseValid`/شارة التجربة لمحل دافع. الرد على الرفض بيحمل الحكم ده، مش حكم المحاولة.

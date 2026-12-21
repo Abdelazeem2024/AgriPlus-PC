@@ -36,7 +36,7 @@ ok(lic.licenseBadge({ activated: true, type: 'permanent', state: 'tampered', lic
 // الشاشتان من نفس المصدر
 const dash = fs.readFileSync(path.join(ROOT, 'src/pages/Dashboard.tsx'), 'utf8');
 const top = fs.readFileSync(path.join(ROOT, 'src/components/TopBar.tsx'), 'utf8');
-ok(dash.includes('licenseBadge(') && dash.includes('data-trial-countdown'), 'الرئيسية من licenseBadge');
+ok(!dash.includes('licenseBadge(') && !dash.includes('data-trial-countdown'), 'لا تكرار لرسالة الترخيص في الرئيسية');
 ok(top.includes('licenseBadge(') && top.includes('badge.label'), 'الهيدر من licenseBadge');
 
 // «آخر سعر شراء» على بطاقة الصنف والمساعد؛ عمود الاستلام الفعلي وسجل التدقيق التاريخي كما هما
