@@ -37,12 +37,21 @@ export default function Settings(props: { testSeam?: SettingsTestSeam } = {}) {
   const [activationFeedback, setActivationFeedback] = useState<ActivationFeedback | null>(null);
   const [machineIdCopied, setMachineIdCopied] = useState(false);
   const [autoUpdate, setAutoUpdate] = useState(true);
+  const [autoUpdateAvailable, setAutoUpdateAvailable] = useState(false);
   useEffect(() => {
     const api = getDesktopUpdates();
     if (!api) return;
     let active = true;
-    void api.state().then((v) => { if (active) setAutoUpdate(v.autoUpdate !== false); }).catch(() => {});
-    const off = api.onState((v) => { if (active && typeof v.autoUpdate === 'boolean') setAutoUpdate(v.autoUpdate); });
+    void api.state().then((v) => {
+      if (!active) return;
+      setAutoUpdate(v.autoUpdate !== false);
+      setAutoUpdateAvailable(v.phase !== 'disabled');
+    }).catch(() => {});
+    const off = api.onState((v) => {
+      if (!active) return;
+      if (typeof v.autoUpdate === 'boolean') setAutoUpdate(v.autoUpdate);
+      setAutoUpdateAvailable(v.phase !== 'disabled');
+    });
     return () => { active = false; off(); };
   }, []);
   const [machineMessageCopied, setMachineMessageCopied] = useState(false);
@@ -276,8 +285,9 @@ export default function Settings(props: { testSeam?: SettingsTestSeam } = {}) {
       <div className="bg-surface rounded-2xl p-6 shadow-soft border border-slate-100 dark:border-slate-700 flex items-center justify-between">
         <span className="font-bold">التحديث التلقائي</span>
         <button type="button" role="switch" aria-checked={autoUpdate} aria-label="التحديث التلقائي"
-          onClick={() => { const next = !autoUpdate; setAutoUpdate(next); void getDesktopUpdates()?.setAutoUpdate(next).catch(() => setAutoUpdate(!next)); }}
-          className={`w-12 h-7 rounded-full transition-colors ${autoUpdate ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`}>
+          disabled={!autoUpdateAvailable}
+          onClick={() => { const next = !autoUpdate; setAutoUpdate(next); void getDesktopUpdates()?.setAutoUpdate(next).then((v) => { if (v && typeof v.autoUpdate === 'boolean') setAutoUpdate(v.autoUpdate); }).catch(() => setAutoUpdate(!next)); }}
+          className={`w-12 h-7 rounded-full transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${autoUpdate ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`}>
           <span className={`block w-5 h-5 bg-white rounded-full transition-transform ${autoUpdate ? '-translate-x-6' : '-translate-x-1'}`} />
         </button>
       </div>
@@ -419,7 +429,7 @@ export default function Settings(props: { testSeam?: SettingsTestSeam } = {}) {
       {!licenseLocked && (
       <div className="bg-surface rounded-2xl p-6 shadow-soft border border-red-200 dark:border-red-900/50 space-y-4">
         <h3 className="font-bold text-red-600 dark:text-red-400">حذف جميع البيانات</h3>
-        <p className="text-sm text-slate-500 dark:text-slate-400">يحذف العملاء والأصناف والفواتير وكل الحركات. لا يمكن التراجع. يتطلب كلمة مرور الأرباح.</p>
+        <p className="text-sm text-slate-500 dark:text-slate-400">يحذف كل البيانات واسم المحل وشعاره وكلمة سر الأرباح، والتفعيل يفضل. قبل الحذف تتعمل نسخة أمان pre-clear-all-…agpbackup وهي طريق الرجوع الوحيد. يتطلب كلمة مرور الأرباح.</p>
         <input type="password" value={wipePassword} onChange={e => setWipePassword(e.target.value)}
           placeholder="كلمة مرور الأرباح للتأكيد"
           className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-red-500" />

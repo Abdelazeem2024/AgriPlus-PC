@@ -9,7 +9,7 @@ import { formatCurrency, todayLocalDate } from '../lib/utils';
 import type { InvoiceItem } from '../types';
 import { Plus, Trash2, ArrowRight } from 'lucide-react';
 import { appAlert, appConfirm } from '../lib/dialogs';
-import { stockShortages, stockShortageWarning, futureStockShortages, futureStockWarning } from '../lib/stockShortage';
+import { stockShortages, stockShortageWarning } from '../lib/stockShortage';
 import SearchSelect from '../components/SearchSelect';
 import NumberInput, { readFieldMoney, fieldTextHint } from '../components/NumberInput';
 import { customerCreditOnInvoice } from '../lib/invoiceCredit';
@@ -197,9 +197,7 @@ export default function EditInvoice() {
     if (shortageWarning && !appConfirm(shortageWarning)) return;
 
     // PC-063: تغيير تاريخ الفاتورة لماضي أقدم من البضاعة — تحذير على الشاشة قبل الحفظ.
-    const futureShortage = futureStockShortages(items, projectedProducts, data.inventoryLayers || [], date);
-    const futureWarning = futureStockWarning(futureShortage, date);
-    if (futureWarning && !appConfirm(futureWarning)) return;
+    // 1.7.48: تأكيد البيع قبل طبقة المخزون في المتجر (مصدر واحد، بلا تأكيد مزدوج).
 
     // حفظ بلا سكوت: لو الحارس رمى، المحل يشوف كلمة بدل ما يقعد يستنى حفظ ما حصلش
     let ok = false;

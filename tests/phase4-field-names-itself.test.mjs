@@ -119,7 +119,7 @@ for (const fnName of ['rateProblemMessage', 'ambiguousRateMessage']) {
   });
 }
 test('القارئ نفسه مابيفترضش نوع: مفيش «التكلفة» ولا «المعدّل» جوّه نص الرسالتين', () => {
-  const src = read('src/lib/amounts.ts');
+  const src = read('src/lib/amounts.ts').replaceAll('\r\n', '\n');
   for (const name of ['rateProblemMessage', 'ambiguousRateMessage']) {
     const i = src.indexOf('export function ' + name);
     assert.notEqual(i, -1, `مش لاقي ${name}`);

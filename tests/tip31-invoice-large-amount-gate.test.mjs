@@ -26,7 +26,8 @@ const data = {
   license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true },
   auditLogs: [], trialStart: now
 };
-db.saveAllData(data);
+const seedRes = db.saveAllData(data);
+assert.equal(seedRes && seedRes.success, true, 'seed failed: ' + JSON.stringify(seedRes));
 assert.equal(db.loadAllData().products[0].currentStock, 3, 'الإعداد الأولي غلط');
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });

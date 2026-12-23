@@ -13,7 +13,7 @@ import { formatCurrency, shopCurrency, todayLocalDate } from '../lib/utils';
 import type { InvoiceItem } from '../types';
 import { appAlert, appConfirm } from '../lib/dialogs';
 import { invoiceSaveGate } from '../lib/invoiceSaveGate';
-import { stockShortages, stockShortageWarning, futureStockShortages, futureStockWarning } from '../lib/stockShortage';
+import { stockShortages, stockShortageWarning } from '../lib/stockShortage';
 import SearchSelect from '../components/SearchSelect';
 import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
 
@@ -211,9 +211,7 @@ export default function NewInvoice() {
 
     // PC-063 (قرار ١٤ ديسمبر): فاتورة بتاريخ قديم ما تستهلكش بضاعة وصلت بعده — تحذير على الشاشة
     // قبل الحفظ، بأسامي الأصناف والأرقام.
-    const futureShortage = futureStockShortages(items, data.products, data.inventoryLayers || [], invoiceDateOnSave(date, dateEdited));
-    const futureWarning = futureStockWarning(futureShortage, invoiceDateOnSave(date, dateEdited));
-    if (futureWarning && !appConfirm(futureWarning)) return;
+    // 1.7.48: تأكيد البيع قبل طبقة المخزون في المتجر (مصدر واحد، بلا تأكيد مزدوج).
 
     const zeroPriced = items.filter(i => i.unitPrice === 0);
     if (zeroPriced.length > 0) {

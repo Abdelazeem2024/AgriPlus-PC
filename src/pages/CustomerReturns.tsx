@@ -154,7 +154,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
       setUnitPrice(invItem.unitPrice);
       setPriceSource(`سعر الوحدة من الفاتورة المرتبطة ${selectedInvoice?.number || ''} — أكّده أو عدّله قبل الحفظ.`);
     } else if (customerId) {
-      const last = lastCustomerSalePrice(data.invoices, customerId, id);
+      const last = lastCustomerSalePrice(data.invoices, customerId, id, date);
       if (last) {
         setUnitPrice(last.unitPrice);
         setPriceSource(`سعر الوحدة من آخر فاتورة بيع للعميل (${last.invoiceNumber}${last.date ? ` — ${formatDate(last.date)}` : ''}) — أكّده أو عدّله قبل الحفظ.`);
@@ -234,7 +234,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
     for (const item of items) {
       const alloc = allocateCustomerReturnCostParts(
         data.invoices.filter((i: any) => i.customerId === customerId), prior,
-        item.productId, item.unitPrice, item.quantity);
+        item.productId, item.unitPrice, item.quantity, date);
       let accounted = 0;
       for (const part of alloc.parts) {
         const srcInv = part.invoiceId ? data.invoices.find((i: any) => String(i.id) === String(part.invoiceId)) : null;

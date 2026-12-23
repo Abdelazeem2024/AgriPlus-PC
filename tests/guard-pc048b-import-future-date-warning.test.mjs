@@ -11,6 +11,8 @@ import path from 'node:path';
 import { loadDbModule } from './helpers/db-harness.mjs';
 
 const NOW = '2026-12-11T10:00:00.000Z';
+// تاريخ مستقبلي نسبي لليوم — تاريخ ثابت كان هيبقى ماضي ويكسر الحارس (date bomb).
+const FUTURE_DATE = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
 // `loadDbModule` بيحمّل `electron/db.cjs` من `process.cwd()` — فبنشتغل من جذر الشجرة المطلوبة،
 // وإلا `AGRI_TREE` ما بيتأثرش والقياس يبقى على الشجرة الحالية في الحالتين.
 const ROOT = process.env.AGRI_TREE ? path.resolve(process.env.AGRI_TREE) : process.cwd();
@@ -42,11 +44,11 @@ const payload = JSON.parse(JSON.stringify(exported));
 payload.customers = [{ id: 'c1', name: 'مزارع', phone: '', address: '', region: '', notes: '', status: 'active', openingBalance: 0, createdAt: NOW, updatedAt: NOW }];
 payload.products = [{ id: 'p1', name: 'صنف', unit: 'عبوة', purchasePrice: 40, salePrice: 100, minStock: 0, currentStock: 10, createdAt: NOW, updatedAt: NOW }];
 payload.invoices = [{
-  id: 'i1', number: 'INV-FUT', customerId: 'c1', customerName: 'مزارع', date: '2027-01-05',
+  id: 'i1', number: 'INV-FUT', customerId: 'c1', customerName: 'مزارع', date: FUTURE_DATE,
   items: [{ productId: 'p1', productName: 'صنف', quantity: 1, unitPrice: 100, total: 100, costAtSale: 40 }],
   subtotal: 100, discount: 0, total: 100, notes: '', createdAt: NOW, updatedAt: NOW
 }];
-payload.collections = [{ id: 'k1', customerId: 'c1', customerName: 'مزارع', amount: 50, invoiceId: 'i1', date: '2027-01-05', notes: '', createdAt: NOW }];
+payload.collections = [{ id: 'k1', customerId: 'c1', customerName: 'مزارع', amount: 50, invoiceId: 'i1', date: FUTURE_DATE, notes: '', createdAt: NOW }];
 
 const res = db.importJson(JSON.stringify(payload), []);
 console.log('  رد الاستيراد:', JSON.stringify(res).slice(0, 220));

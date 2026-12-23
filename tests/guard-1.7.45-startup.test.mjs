@@ -28,7 +28,7 @@ ok(hw.diagnostics().reason === first.reason, 'التشخيص يعكس النتي
 const src = fs.readFileSync(path.join(root, 'electron/hardwareId.cjs'), 'utf8');
 const failBranch = src.slice(src.indexOf('collect_failed'));
 ok(/cached = failed/.test(failBranch.slice(0, 600)), 'فشل القراءة يُحفظ في الكاش');
-ok(/timeout: 8000/.test(src), 'مهلة PowerShell موجودة');
+ok(/timeout: 3000/.test(src), 'مهلة PowerShell موجودة');
 
 // جلب الإعلانات: مهلة صريحة وفحص واحد جارٍ.
 const ann = fs.readFileSync(path.join(root, 'src/lib/announcements.ts'), 'utf8');

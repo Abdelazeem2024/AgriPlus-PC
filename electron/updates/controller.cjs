@@ -44,6 +44,7 @@ function createController({ appVersion, pem, retiredKeys = RETIRED, statePath, s
   try { publicKey(pem); buildRing({ current: pem, retired: retiredKeys }); }
   catch { return { snapshot: () => ({ phase: 'disabled' }) }; }
   let stored = {}, candidate, approved, checking, busy, timer, retryAfter = 0, failures = 0;
+  let checkingManual = false;
   let lastAttempt = -Infinity;
   let storageQueue = Promise.resolve(), stopped = false, sessionSeen;
   let state = { phase: 'idle', autoUpdate: true };
@@ -104,11 +105,20 @@ function createController({ appVersion, pem, retiredKeys = RETIRED, statePath, s
     timer?.unref?.();
   }
   function check(reason = 'auto') {
-    if (checking) return checking;
+    if (checking) {
+      // فحص يدوي أثناء فحص تلقائي: المحل يشوف «جاري البحث» والنتيجة
+      // (أحدث نسخة/خطأ) — مش صمت لأن الفحص بدأ تلقائيًا.
+      if (reason === 'manual') {
+        checkingManual = true;
+        notify({ phase: 'checking', error: null });
+      }
+      return checking;
+    }
+    checkingManual = reason === 'manual';
     checking = (async () => {
       await loaded;
       if (busy) return snapshot();
-      const manual = reason === 'manual';
+      const manual = reason === 'manual' || checkingManual;
       const t = now();
       if (!online() && !manual) return snapshot();
       if (!manual && stored.autoUpdate === false) return snapshot();
@@ -135,15 +145,15 @@ function createController({ appVersion, pem, retiredKeys = RETIRED, statePath, s
         const sameReady = newer && approved?.version === payload.version && approved.sha512 === payload.sha512 && approved.url === payload.url && approved.size === payload.size;
         candidate = newer ? { raw, payload } : null;
         if (!sameReady) approved = null;
-        return notify({ phase: sameReady ? 'ready' : newer ? 'available' : manual ? 'current' : 'idle', version: newer ? payload.version : null,
+        return notify({ phase: sameReady ? 'ready' : newer ? 'available' : (manual || checkingManual) ? 'current' : 'idle', version: newer ? payload.version : null,
           banner: Boolean(show), error: null, percent: sameReady ? 100 : 0 });
       } catch (e) {
         retryAfter = now() + RETRY[Math.min(failures++, RETRY.length - 1)];
-        if (raw) { candidate = approved = null; return notify({ phase: 'idle', version: null, banner: false, error: e?.code === 'UPDATE_EXPIRED' ? 'expired' : e?.code === 'UPDATE_KEY_EXPIRED' ? 'keyExpired' : e?.code === 'INVALID_SIGNATURE' ? 'signature' : manual ? 'check' : null }); }
-        if (manual) return notify({ phase: approved ? 'ready' : candidate ? 'available' : 'idle', error: /HTTP_404/.test(String(e && e.message)) ? 'notPublished' : 'check' });
+        if (raw) { candidate = approved = null; return notify({ phase: 'idle', version: null, banner: false, error: e?.code === 'UPDATE_EXPIRED' ? 'expired' : e?.code === 'UPDATE_KEY_EXPIRED' ? 'keyExpired' : e?.code === 'INVALID_SIGNATURE' ? 'signature' : (manual || checkingManual) ? 'check' : null }); }
+        if (manual || checkingManual) return notify({ phase: approved ? 'ready' : candidate ? 'available' : 'idle', error: /HTTP_404/.test(String(e && e.message)) ? 'notPublished' : 'check' });
         return snapshot();
       }
-    })().finally(() => { checking = null; schedule(); });
+    })().finally(() => { checking = null; checkingManual = false; schedule(); });
     return checking;
   }
   async function dismiss() {

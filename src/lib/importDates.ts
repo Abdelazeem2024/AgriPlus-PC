@@ -118,7 +118,8 @@ export const IMPORT_DATE_FIELDS: { collection: string; field: string; label: str
   { collection: 'collections', field: 'date', label: 'تحصيل' },
   { collection: 'payments', field: 'date', label: 'دفعة' },
   { collection: 'stockReceipts', field: 'date', label: 'استلام بضاعة' },
-  { collection: 'openingInventoryDocs', field: 'date', label: 'مستند أول المدة' }
+  { collection: 'openingInventoryDocs', field: 'openingDate', label: 'مستند أول المدة' },
+  { collection: 'expenses', field: 'date', label: 'مصروف' }
 ];
 
 /**

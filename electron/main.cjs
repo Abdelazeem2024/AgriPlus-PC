@@ -34,6 +34,12 @@ const isDev = !app.isPackaged;
  */
 
 let mainWindow = null;
+const startupStartedAt = Date.now();
+const startupTimings = {};
+function markStartup(name) { startupTimings[name] = Date.now() - startupStartedAt; }
+function persistStartupTimings() {
+  try { fs.writeFileSync(path.join(app.getPath('userData'), 'startup-timings.json'), JSON.stringify({ at: new Date().toISOString(), timingsMs: startupTimings }), 'utf8'); } catch { /* تشخيص فقط */ }
+}
 let dbModule = null;
 let dbInitError = null;
 let allowWindowClose = false;
@@ -66,16 +72,24 @@ integrityMod.configure({
 // الإقلاع بيحسب الفحص مرة واحدة ويحفظه في كاش العملية؛ كل loadAllData بعد كده بيقرا نفس النتيجة
 // (بند 2) — كان بيشغّل دورة المحاولات/النوم (241ms مع مانيفست مقفول) على كل تحميل.
 integrityMod.invalidateIntegrityCache();
-const integrityResult = integrityMod.checkIntegrityCached({ boot: gotSingleInstanceLock });
+// 1.7.47: فحص السلامة بعد ظهور نافذة التحميل، مش قبلها. القيمة الأولية محافظة
+// لحد ما الفحص الحقيقي يخلص في runBootSteps قبل أي حكم ترخيص أو تحميل بيانات.
+let integrityResult = { checked: false, ok: false, degraded: true, mismatches: [], message: 'pending' };
+function runBootIntegrityCheck() {
+  const t = Date.now();
+  integrityResult = integrityMod.checkIntegrityCached({ boot: gotSingleInstanceLock });
+  startupTimings.integrityMs = Date.now() - t;
+  if (integrityResult.checked && !integrityResult.ok) {
+    console.error('⚠️ فشل فحص سلامة الملفات! الملفات المتأثرة:', integrityResult.mismatches.join(', '));
+  } else if (integrityResult.degraded) {
+    console.warn('⚠️ تعذّر التحقق من سلامة الملفات هذه المرة؛ الترخيص مبني على آخر حالة موثوقة.', integrityResult.message);
+  }
+  return integrityResult;
+}
 // W4: نفس الفحص بيتنادى عند الطلب بذاكرة قصيرة، مش لقطة إقلاع أبدية.
 const integrityProbe = integrityMod.createIntegrityProbe(undefined, 1500);
 function currentIntegrity() {
   return integrityProbe.get();
-}
-if (integrityResult.checked && !integrityResult.ok) {
-  console.error('⚠️ فشل فحص سلامة الملفات! الملفات المتأثرة:', integrityResult.mismatches.join(', '));
-} else if (integrityResult.degraded) {
-  console.warn('⚠️ تعذّر التحقق من سلامة الملفات هذه المرة؛ الترخيص مبني على آخر حالة موثوقة.', integrityResult.message);
 }
 // ── سجل الترخيص المخزَّن (W1) ──────────────────────────────────────────────
 // آلة الحالة كانت بتتنادى بـpreviousState:'valid' نصًّا وبصمة {status:'same'} نصًّا،
@@ -381,7 +395,7 @@ function createWindow() {
     height: 900,
     minWidth: 1100,
     minHeight: 700,
-    show: false,
+    show: true,
     backgroundColor: '#0F172A',
     icon: path.join(__dirname, '../public/logo.png'),
     webPreferences: {
@@ -422,21 +436,25 @@ function createWindow() {
     loadBuiltApp();
   };
 
-  if (isDev) {
-    mainWindow.loadURL('http://localhost:5173').catch(fallBackToBuild);
-    if (process.env.AGRI_DEVTOOLS === '1') mainWindow.webContents.openDevTools({ mode: 'detach' });
-    // سيرفر التطوير مش شغّال ⇒ ما نسيبهاش نافذة بيضاء: نرجّع للمبنى في dist.
-    mainWindow.webContents.on('did-fail-load', fallBackToBuild);
-  } else {
-    loadBuiltApp();
-  }
+  // 1.7.47: شاشة تحميل فورية؛ التطبيق نفسه يتحمّل بعد خطوات الإقلاع.
+  mainWindow.loadFile(path.join(__dirname, 'loading.html')).catch(() => {});
+  mainWindow.__agriLoadApp = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (isDev) {
+      mainWindow.loadURL('http://localhost:5173').catch(fallBackToBuild);
+      if (process.env.AGRI_DEVTOOLS === '1') mainWindow.webContents.openDevTools({ mode: 'detach' });
+      mainWindow.webContents.on('did-fail-load', fallBackToBuild);
+    } else {
+      loadBuiltApp();
+    }
+  };
 
   // ٢٠ ديسمبر (بطء الفتح): النافذة ما تفضلش مخفية لو أول رسم اتأخر لأي سبب —
   // تظهر بعد ٤ ثوانٍ بشاشة «جاري تحميل البيانات...» بدل لا شيء، فالمالك يشوف
   // إن البرنامج بيفتح ومش محتاج يقفله ويعيد فتحه.
   const showFallback = setTimeout(() => {
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) mainWindow.show();
-  }, 4000);
+    if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.isVisible === 'function' && !mainWindow.isVisible()) mainWindow.show();
+  }, 4000); markStartup('windowCreatedMs');
   mainWindow.once('ready-to-show', () => { clearTimeout(showFallback); mainWindow.show(); });
 
   // انتظار تفريغ الكتابة المعلقة إلى SQLite قبل إغلاق النافذة وقاعدة البيانات
@@ -551,8 +569,16 @@ app.on('web-contents-created', (_event, contents) => {
 });
 
 if (gotSingleInstanceLock) {
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+   try {
     try { if (!isDev) Menu.setApplicationMenu(null); } catch { /* بلا قائمة */ }
+    // 1.7.47: النافذة أولًا بشاشة تحميل، ثم كل الشغل التقيل.
+    createWindow();
+    markStartup('loadingShownMs');
+    await new Promise((r) => setImmediate(r));
+    runBootIntegrityCheck();
+    try { require('./hardwareId.cjs').configureCachePath(path.join(app.getPath('userData'), 'hardware-id-cache.json')); } catch { /* */ }
+    { const t = Date.now(); try { await require('./hardwareId.cjs').resolveAsync(); } catch { /* بديل الهوية موجود */ } startupTimings.hardwareMs = Date.now() - t; }
     // PC-004 (قرار المالك ١٥ ديسمبر): هوية الجهاز العشوائية **قبل** أي قراءة بصمة — كل حسابات
     // الترخيص بتقرأ من `licenseMod.getMachineId()`.
     //
@@ -635,14 +661,15 @@ if (gotSingleInstanceLock) {
       console.error('DB init error:', e);
     }
 
-    // AG-P1-ص2: قاعدة لا تُفتح تعني أن شاشة التطبيق لا تُرسم — فالاستعادة تُفتح قبله.
     if (dbInitError) {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
       createRecoveryWindow();
-    } else {
-      createWindow();
+    } else if (mainWindow && mainWindow.__agriLoadApp) {
+      markStartup('bootStepsMs'); persistStartupTimings();
+      mainWindow.__agriLoadApp();
     }
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      if (BrowserWindow.getAllWindows().length === 0) { createWindow(); if (mainWindow && mainWindow.__agriLoadApp) mainWindow.__agriLoadApp(); }
     });
     try {
       const trustedUpdateBoot = integrityResult.checked && integrityResult.ok && !integrityResult.degraded;
@@ -659,10 +686,12 @@ if (gotSingleInstanceLock) {
       if (dbInitError) return;
       try {
         const result = await backupMod.maybeRunAutoBackupAsync(getBackupContext(), {
-          onProgress: sendBackupProgress
+          onProgress: sendBackupProgress,
+          // A8: تفضيلات الواجهة الحقيقية المحفوظة من الشاشة، لا افتراضيات.
+          uiPreferences: backupMod.readCachedUiPreferences(app.getPath('userData'))
         });
         if (result.ran && result.success) {
-          console.log('✔ نسخة احتياطية تلقائية موثقة:', result.filePath);
+          console.log('✔ نسخة احتياطية تلقائية (فحص تلف SHA-256):', result.filePath);
           try { backupMod.recordAutoBackupSuccess(app.getPath('userData')); } catch { /* ignore */ }
         } else if (result.error) {
           console.warn('⚠️ تنبيه النسخ الاحتياطي التلقائي:', result.error);
@@ -677,6 +706,14 @@ if (gotSingleInstanceLock) {
     };
     setTimeout(runAutoBackupCheck, 15000);
     setInterval(runAutoBackupCheck, 30 * 60 * 1000);
+   } catch (bootError) {
+    // أي رمي في خطوات الإقلاع يفتح نافذة الاسترداد — مش خروج صامت ولا تعليق
+    // على شاشة تحميل للأبد.
+    console.error('Boot failed, opening recovery window:', bootError);
+    dbInitError = (bootError && bootError.message) || 'فشل إقلاع البرنامج';
+    try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close(); } catch { /* */ }
+    try { createRecoveryWindow(); } catch (e) { console.error('recovery window failed:', e); }
+   }
   });
 }
 
@@ -958,7 +995,7 @@ handle('read-clipboard-text', () => {
 
 // نسخ معرّف الجهاز ورسالة التفعيل من العملية الرئيسية أيضًا؛ navigator.clipboard
 // غير مضمونة داخل Electron/file:// وكانت تجعل زري «نسخ» و«تجهيز الرسالة» صامتين.
-handle('write-clipboard-text', (text) => {
+handle('write-clipboard-text', (_event, text) => {
   try {
     const value = String(text || '');
     if (!value) return { ok: false, error: 'empty' };
@@ -1367,7 +1404,8 @@ handle('db-integrity-report', () => {
       foreignKeyOrphans: stats.foreignKeyOrphans || [],
       relationsCheckedDocs: stats.relationsCheckedDocs,
       relationsUnmeasured: stats.relationsUnmeasured || [],
-      tableCounts: stats.tableCounts
+      tableCounts: stats.tableCounts,
+      startupTimingsMs: startupTimings
     };
   } catch (err) {
     return { success: false, error: err.message };
@@ -1586,6 +1624,10 @@ handle('backup-config-update', (_, patch) => {
   return buildBackupConfigResponse();
 });
 
+handle('ui-preferences-sync', async (_, uiPreferences) => {
+  try { return { success: backupMod.cacheUiPreferences(app.getPath('userData'), uiPreferences || {}) }; }
+  catch { return { success: false }; }
+});
 handle('backup-run-now', async (_, uiPreferences) => {
   const refusal = licenseExportRefusal();
   if (refusal) return refusal;
@@ -1618,9 +1660,9 @@ handle('backup-export-archive', async (_, options = {}) => {
   try {
     const today = backupMod.todayStr();
     const { filePath, canceled } = await dialog.showSaveDialog(mainWindow, {
-      title: 'حفظ نسخة احتياطية كاملة وموثّقة',
+      title: 'حفظ نسخة احتياطية كاملة',
       defaultPath: options.defaultFileName || `agri-plus-backup-${today}.agpbackup`,
-      filters: [{ name: 'نسخة Agri Plus الموثقة (.agpbackup)', extensions: ['agpbackup'] }]
+      filters: [{ name: 'نسخة Agri Plus (.agpbackup)', extensions: ['agpbackup'] }]
     });
     if (canceled || !filePath) return { success: false, canceled: true };
 

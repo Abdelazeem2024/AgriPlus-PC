@@ -81,6 +81,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   backupConfigSetEnabled: (enabled) => ipcRenderer.invoke('backup-config-set-enabled', enabled),
   backupSetAutoPassword: (password, enableEncryption) => ipcRenderer.invoke('backup-set-auto-password', password, enableEncryption),
   backupRunNow: (uiPreferences) => ipcRenderer.invoke('backup-run-now', uiPreferences),
+  syncUiPreferences: (uiPreferences) => ipcRenderer.invoke('ui-preferences-sync', uiPreferences),
   backupListFolder: () => ipcRenderer.invoke('backup-list-folder'),
   backupExportArchive: (options) => ipcRenderer.invoke('backup-export-archive', options),
   backupPickFile: () => ipcRenderer.invoke('backup-pick-file'),

@@ -9,7 +9,7 @@ import fs from 'node:fs'; import path from 'node:path'; import esbuild from 'esb
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const b = boot(); const db = b.load('db.cjs'); db.initDatabase();
 const now = new Date().toISOString(); const today = now.slice(0, 10);
-const future = '2027-06-01';
+const future = new Date(Date.now() + 160*864e5).toISOString().slice(0,10);
 db.saveAllData({
   customers: [{ id: 'c1', name: 'عميل', phone: '', address: '', region: '', notes: '', status: 'active', openingBalance: 0, createdAt: now, updatedAt: now }],
   representatives: [{ id: 'r1', name: 'مندوب', phone: '', company: '', region: '', notes: '', balance: 0, createdAt: now, updatedAt: now }],

@@ -198,7 +198,7 @@ await testAsync('أ-بيانات: تصدير JSON وهو مقفول بيرجّع
 
 // ── ب) صفحة الإعدادات فاتحة وشغالة، وقسم التصدير مش موجود
 const appSrc = readSrc('src/App.tsx');
-const settingsSrc = readSrc('src/pages/Settings.tsx');
+const settingsSrc = readSrc('src/pages/Settings.tsx').replaceAll('\r\n', '\n');
 
 test('ب-١: شاشة القفل ما بتمنعش /settings (الحكم: الصفحة تفضل تعمل)', () => {
   const lines = appSrc.split('\n');

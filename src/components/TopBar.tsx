@@ -117,8 +117,10 @@ export default function TopBar() {
       if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false);
       if (alertsRef.current && !alertsRef.current.contains(e.target as Node)) setAlertsOpen(false);
     };
+    const onEscape = (e: KeyboardEvent) => { if (e.key === 'Escape') setAlertsOpen(false); };
     document.addEventListener('mousedown', onClickOutside);
-    return () => document.removeEventListener('mousedown', onClickOutside);
+    document.addEventListener('keydown', onEscape);
+    return () => { document.removeEventListener('mousedown', onClickOutside); document.removeEventListener('keydown', onEscape); };
   }, []);
 
   const pick = (r: SearchResult) => {
@@ -296,6 +298,9 @@ export default function TopBar() {
             <div className="absolute left-0 top-full mt-2 w-72 bg-surface border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 overflow-hidden">
               <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-700 flex items-center justify-between">
                 <span className="text-xs font-bold">الإشعارات</span>
+                <button type="button" aria-label="إغلاق الإشعارات" title="إغلاق"
+                  onClick={() => { markNotificationsRead(notificationIds); setReadTick(t => t + 1); setAlertsOpen(false); }}
+                  className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-sm leading-none px-1">✕</button>
               </div>
               {updateAvailable && (
                 <button type="button" onClick={() => { setAlertsOpen(false); navigate('/settings'); }}

@@ -805,8 +805,10 @@ export function absentTablesInImportJson(json: string): string[] {
   try {
     const raw = JSON.parse(json);
     if (!raw || typeof raw !== 'object') return [];
-    // N2-09: قسم حاضر كـ[] صريحة يُعامل كغائب (يُبقى) — ملف نقل ناقص لا يمسح طبقات/مرتجعات الجهاز.
-    const absent: string[] = IMPORT_OPTIONAL_TABLES.filter((k) => (raw as any)[k] === undefined || (Array.isArray((raw as any)[k]) && (raw as any)[k].length === 0));
+    // 1.7.48 (A3): الغياب وحده يُبقي الجدول الحالي. قائمة فارغة صريحة [] تعني
+    // «استبدل بفارغ» وتدور round-trip كما هي — الخلط بينهما كان يمنع تفريغ
+    // جدول مقصودًا ويعيد بيانات حذفها صاحب النسخة.
+    const absent: string[] = IMPORT_OPTIONAL_TABLES.filter((k) => (raw as any)[k] === undefined);
     if ((raw as any).settings === undefined) absent.push('settings');
     return absent;
   } catch { return []; }
@@ -877,9 +879,16 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
       return { success: false, message: check.error || 'ملف غير صالح' };
     }
     const absentFromFile = absentTablesInImportJson(json);
-    if (absentFromFile.includes('settings') && isElectron() && (window as any).electronAPI?.dbLoad) {
-      const current = await (window as any).electronAPI.dbLoad();
-      if (current?.success && current.data?.settings) raw.settings = current.data.settings;
+    if (absentFromFile.includes('settings')) {
+      // A4: غياب الإعدادات يُبقي هوية المحل وشعاره الحاليين — في Electron
+      // وفي مسار الويب على السواء، لا اسم فارغ يمسح الهوية بصمت.
+      if (isElectron() && (window as any).electronAPI?.dbLoad) {
+        const current = await (window as any).electronAPI.dbLoad();
+        if (current?.success && current.data?.settings) raw.settings = current.data.settings;
+      } else {
+        const current = memoryCache || loadData();
+        if (current?.settings) raw.settings = current.settings;
+      }
     }
     const incoming = normalizeData(raw);
     const summary = {
@@ -900,12 +909,12 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
           return { success: false, message: prep.message || 'فشل تحضير البيانات المستوردة' };
         }
         if (prep && prep.success && prep.data) {
-          // PC-001 (١٥ ديسمبر): الملف اللي مش جايبه طبقات (أو جايبه `[]`) كان بيعدّي على إعادة
-          // التخصيص بطبقات فاضية، فسطور البيع كلها تطلع «تكلفة غير معروفة» رغم إن الجهاز عنده
-          // طبقات حقيقية. الجداول الغايبة/الفاضية بتتكمّل من القاعدة الحية **لحساب التكلفة بس**.
+          // PC-001 (١٥ ديسمبر): الملف اللي مش جايبه طبقات كان بيعدّي على إعادة
+          // التخصيص بطبقات فاضية. الجداول **الغايبة فقط** بتتكمّل من القاعدة الحية
+          // **لحساب التكلفة بس** — أما [] الصريحة فهي تفريغ مقصود (A3) والتكلفة
+          // تفضل مجهولة بصدق بدل استعارة طبقات حذفها صاحب النسخة.
           let reallocInput = prep.data;
-          const emptyOrAbsent = (key: string) => absentFromFile.includes(key)
-            || !Array.isArray((prep.data as any)[key]) || ((prep.data as any)[key] || []).length === 0;
+          const emptyOrAbsent = (key: string) => absentFromFile.includes(key);
           const needsLive = ['inventoryLayers', 'stockReceipts', 'openingInventoryDocs', 'representativeReturns', 'returns']
             .some((key) => emptyOrAbsent(key));
           if (needsLive && typeof (window as any).electronAPI?.dbLoad === 'function') {

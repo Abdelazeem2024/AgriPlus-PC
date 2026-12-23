@@ -35,7 +35,7 @@ const base = {
   invoices: [], collections: [], returns: [], stockReceipts: [receipt], inventoryLayers: r.layers,
   representativeReturns: [], payments: [], stockMovements: [], openingInventoryDocs: [], openingInventoryAdjustments: [],
   settings: { name: 'م', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
-  license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true }, auditLogs: [], trialStart: '2026-12-01'
+  license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true }, auditLogs: [], trialStart: new Date().toISOString()
 };
 const saved = db.saveAllData(base, { internal: true, replaceAll: true, fullRestore: true });
 console.log('  الحفظ:', JSON.stringify({ ok: saved && saved.success, err: String((saved && saved.error) || '').slice(0, 90) }));

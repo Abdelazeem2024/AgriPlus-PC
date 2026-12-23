@@ -30,7 +30,7 @@ const payload = {
   collections: [], returns: [], stockReceipts: [], representativeReturns: [], payments: [],
   stockMovements: [], inventoryLayers: [], auditLogs: [], openingInventoryDocs: [], openingInventoryAdjustments: [],
   settings: { name: 'محل', phone: '', address: '', logo: '', currency: 'ج.م', profitPassword: '' },
-  license: { activated: false, type: 'trial' }, trialStart: '2026-12-09'
+  license: { activated: false, type: 'trial' }, trialStart: new Date().toISOString()
 };
 
 const checked = dbMod.validateAndSanitizeImportPayload(payload);
@@ -42,7 +42,7 @@ const base = {
   collections: [], returns: [], stockReceipts: [], representativeReturns: [], payments: [],
   stockMovements: [], inventoryLayers: [], auditLogs: [], openingInventoryDocs: [], openingInventoryAdjustments: [],
   settings: { name: 'محل', phone: '', address: '', logo: '', currency: 'ج.م', profitPassword: '' },
-  license: { activated: false, type: 'trial' }, trialStart: '2026-12-09'
+  license: { activated: false, type: 'trial' }, trialStart: new Date().toISOString()
 };
 
 const failures = [];

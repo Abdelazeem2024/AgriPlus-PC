@@ -33,7 +33,8 @@ const seed = () => db.saveAllData({
   license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true },
   auditLogs: [], trialStart: now
 });
-seed();
+const seedRes = seed();
+assert.equal(seedRes && seedRes.success, true, 'seed failed: ' + JSON.stringify(seedRes));
 
 const { JSDOM } = await import('jsdom');
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });

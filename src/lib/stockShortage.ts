@@ -8,6 +8,7 @@ export type StockShortage = {
   available: number;
   needed: number;
   short: number;
+  futureFrom?: string;
 };
 
 export function stockShortages(
@@ -56,7 +57,7 @@ export function stockShortageWarning(shortages: StockShortage[]): string | null 
 export function futureStockShortages(
   items: Array<{ productId?: string; quantity?: unknown }>,
   products: Array<{ id: string; name?: string; currentStock?: unknown }>,
-  layers: Array<{ productId?: string; quantity?: unknown; unitCost?: unknown; date?: unknown; costUnknown?: unknown }>,
+  layers: Array<{ productId?: string; quantity?: unknown; unitCost?: unknown; date?: unknown; availableFrom?: unknown; costUnknown?: unknown }>,
   documentDate: string
 ): StockShortage[] {
   const day = String(documentDate || '').slice(0, 10);
@@ -72,22 +73,25 @@ export function futureStockShortages(
   const out: StockShortage[] = [];
   for (const [productId, qty] of needed) {
     const product = (products || []).find((p) => p && p.id === productId);
-    const availableAsOf = (layers || [])
-      .filter((l) => l && String(l.productId || '') === productId)
-      .filter((l) => {
-        const d = String(l.date || '').slice(0, 10);
-        return !d || d <= day; // طبقة بلا تاريخ مش «مستقبلية»
-      })
+    const mine = (layers || []).filter((l) => l && String(l.productId || '') === productId);
+    const layerDay = (l: any) => String(l.availableFrom || l.date || '').slice(0, 10);
+    const availableAsOf = mine
+      .filter((l) => { const d = layerDay(l); return !d || d <= day; })
       .reduce((sum, l) => sum + (Number(l.quantity) || 0), 0);
-    const stockNow = Number(product?.currentStock) || 0;
-    // بس لو المخزون الحالي يكفي واللي موجود في التاريخ مش كافي: يعني الفرق جاي من بضاعة أحدث.
-    if (qty > availableAsOf && qty <= stockNow) {
+    const futureLayers = mine.filter((l) => layerDay(l) > day && (Number(l.quantity) || 0) > 0);
+    const futureQty = futureLayers.reduce((sum, l) => sum + (Number(l.quantity) || 0), 0);
+    // 1.7.48: التحذير كلما جزء من العجز هيتغطى من طبقة أحدث من تاريخ البيع —
+    // حتى لو الكمية أكبر من مخزون النهارده كمان (الجزء المستقبلي لسه هيتستهلك
+    // مجهول التكلفة). قبل كده الشرط qty<=stockNow كان بيخفي الحالة دي.
+    const fromFuture = Math.min(Math.max(0, qty - availableAsOf), futureQty);
+    if (fromFuture > 0.000001) {
       out.push({
         productId,
         name: String(product?.name || productId),
         available: availableAsOf,
         needed: qty,
-        short: qty - availableAsOf
+        short: Math.round(fromFuture * 10000) / 10000,
+        futureFrom: futureLayers.map(layerDay).sort()[0]
       });
     }
   }
@@ -97,9 +101,10 @@ export function futureStockShortages(
 export function futureStockWarning(shortages: StockShortage[], documentDate: string): string | null {
   if (!shortages || shortages.length === 0) return null;
   const lines = shortages.map(
-    (s) => `• «${s.name}»: المتاح في ${documentDate} هو ${s.available}، والمطلوب ${s.needed} — الفرق ${s.short} من بضاعة وصلت بعد التاريخ ده`
+    (s) => `• «${s.name}»: المتاح في ${documentDate} هو ${s.available}، والمطلوب ${s.needed} — ${s.short} من بضاعة وصلت بعد التاريخ ده${s.futureFrom ? ` (أقربها ${s.futureFrom})` : ''}`
   );
-  return `⚠️ التاريخ ${documentDate} أقدم من بضاعة موجودة في المخزن:\n${lines.join('\n')}\n\n`
-    + 'الكمية دي هتتخصم من الرف عادي، لكن تكلفتها هتتسجل **غير معروفة** لأن البضاعة ما كانتش موجودة في التاريخ ده — '
-    + 'فمش هتتحسب ربح مؤكد.\n\nهل تريد الاستمرار؟';
+  return `⚠️ تاريخ البيع ${documentDate} قبل تاريخ البضاعة اللي هتتستهلك:\n${lines.join('\n')}\n\n`
+    + 'أثرها على الربح: الإيراد هيتسجل كامل، لكن تكلفة الكمية دي هتتسجل **غير معروفة** '
+    + 'لأن البضاعة ما كانتش موجودة في تاريخ البيع — فربح الكمية دي مش هيتحسب ربحًا مؤكدًا '
+    + 'وهيظهر مستبعدًا من صافي الربح المؤكد لحد ما تتسوى التكلفة.\n\nهل تريد الحفظ؟';
 }

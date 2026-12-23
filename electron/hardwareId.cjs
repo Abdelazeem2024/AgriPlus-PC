@@ -26,7 +26,9 @@
  * كل الأوامر دي بتتقرا من حساب مستخدم عادي بلا أدمن. مفيش أدمن ولا كتابة.
  */
 const crypto = require('crypto');
-const { execFileSync } = require('child_process');
+const { execFileSync, execFile } = require('child_process');
+const fs = require('fs');
+const path = require('path');
 
 const ID_PREFIX = 'AGRI-HW1';
 
@@ -117,7 +119,7 @@ const PS_SCRIPT = [
 /** قراءة واحدة تجيب كل المصادر مع بعض — عملية PowerShell واحدة (~١ ثانية)، مش أربعة. */
 function collectWindows() {
   const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_SCRIPT], {
-    timeout: 8000,
+    timeout: 3000,
     encoding: 'utf8',
     windowsHide: true
   });
@@ -150,6 +152,7 @@ function resolve(opts) {
     cachedFailureAt = 0;
   }
   if (cached && !o.collect && !o.platform && !o.fresh) return cached;
+  if (!o.collect && !o.platform && !o.fresh) { const disk = readDiskCache(); if (disk) { cached = disk; return disk; } }
   const platform = o.platform || process.platform;
   // قارئ محقون (حارس أو تشخيص) بيتخطى شرط المنصة: القيم جاهزة، مفيش PowerShell يتشغّل.
   const collector = o.collect || (platform === 'win32' ? collectWindows : null);
@@ -173,7 +176,7 @@ function resolve(opts) {
   }
   const picked = pickHardwareId(raw);
   const result = { ...picked, reason: picked.id ? null : 'no_usable_hardware_source' };
-  if (!o.collect && !o.platform) { cached = result; cachedFailureAt = 0; }
+  if (!o.collect && !o.platform) { cached = result; cachedFailureAt = 0; writeDiskCache(result); }
   return result;
 }
 
@@ -183,3 +186,76 @@ function diagnostics() {
 }
 
 module.exports = { resolve, pickHardwareId, idFor, uuidUsable, serialUsable, diagnostics, ID_PREFIX, _resetCacheForTests: () => { cached = null; cachedFailureAt = 0; } };
+
+// 1.7.47: كاش قرص + قراءة غير متزامنة. المحفوظ هو البصمة (hash) ومصدرها فقط،
+// مش السيريال الخام. الكاش بيمنع تشغيل PowerShell في كل إقلاع.
+// 1.7.48: الكاش له انتهاء (٣٠ يوم) وإعادة تحقق، ومصدره من قائمة مسموحة،
+// وله بصمة سلامة (فحص تلف/عبث عابر — مش إثبات مصدر)؛ كاش منتهي/تالف/مصدر
+// غريب يترفض ويتقرا العتاد من جديد بدل بصمة قديمة تلزق للأبد.
+const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const CACHE_SOURCES = new Set(['smbios-uuid', 'baseboard-serial', 'disk-serial']);
+let cachePath = null;
+function configureCachePath(p) { cachePath = p || null; }
+function cacheCheck(id, source, at) {
+  return crypto.createHash('sha256').update(`${ID_PREFIX}|cache|${id}|${source}|${at}`).digest('hex').slice(0, 32);
+}
+function readDiskCache(nowMs = Date.now()) {
+  if (!cachePath) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (!raw || !/^[0-9A-F]{32}$/.test(String(raw.id || '')) || !CACHE_SOURCES.has(raw.source)) return null;
+    const atMs = Date.parse(String(raw.at || ''));
+    if (!Number.isFinite(atMs) || atMs > nowMs + 5 * 60 * 1000 || nowMs - atMs > CACHE_TTL_MS) return null;
+    if (raw.check !== cacheCheck(raw.id, raw.source, raw.at)) return null;
+    return { source: raw.source, value: null, id: raw.id, rejected: [], reason: null, fromDiskCache: true };
+  } catch { /* لا كاش */ }
+  return null;
+}
+function writeDiskCache(result) {
+  if (!cachePath || !result || !result.id || !CACHE_SOURCES.has(result.source)) return;
+  try {
+    const at = new Date().toISOString();
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(cachePath, JSON.stringify({
+      id: result.id, source: result.source, at, check: cacheCheck(result.id, result.source, at)
+    }), 'utf8');
+  } catch { /* الكاش اختياري */ }
+}
+function collectWindowsAsync() {
+  return new Promise((resolvePromise) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_SCRIPT],
+      { timeout: 3000, encoding: 'utf8', windowsHide: true }, (err, stdout) => {
+        if (err) { resolvePromise(null); return; }
+        try {
+          const parsed = JSON.parse(clean(stdout) || '{}');
+          resolvePromise({ uuid: parsed.uuid, baseboard: parsed.baseboard,
+            disks: Array.isArray(parsed.disks) ? parsed.disks : (parsed.disks ? [parsed.disks] : []), cpu: parsed.cpu });
+        } catch { resolvePromise(null); }
+      });
+  });
+}
+async function resolveAsync(opts) {
+  const o = opts || {};
+  if (!o.collect && !o.fresh) {
+    const disk = readDiskCache();
+    if (disk) { cached = disk; cachedFailureAt = 0; return disk; }
+    if (cached && cached.id) return cached;
+  }
+  if ((o.platform || process.platform) !== 'win32' && !o.collect) return resolve(o);
+  const raw = o.collect ? o.collect() : await collectWindowsAsync();
+  if (!raw) {
+    const failed = { id: null, source: null, value: null, rejected: [], reason: 'collect_failed' };
+    if (!o.collect) { cached = failed; cachedFailureAt = Date.now(); }
+    return failed;
+  }
+  const picked = pickHardwareId(raw);
+  const result = { ...picked, reason: picked.id ? null : 'no_usable_hardware_source' };
+  if (!o.collect) { cached = result; cachedFailureAt = 0; }
+  writeDiskCache(result); // لا يكتب إلا لو cachePath مضبوط صراحة
+  return result;
+}
+module.exports.CACHE_TTL_MS = CACHE_TTL_MS;
+module.exports.writeDiskCache = writeDiskCache;
+module.exports.configureCachePath = configureCachePath;
+module.exports.resolveAsync = resolveAsync;
+module.exports.readDiskCache = readDiskCache;

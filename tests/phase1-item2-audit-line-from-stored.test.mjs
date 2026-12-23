@@ -85,7 +85,7 @@ await test('2د) حفظ مرفوض لا يكتب سطر تدقيق، ولا يُ
       openingInventoryDocs: [], openingInventoryAdjustments: [],
       settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
       license: { activated: false, type: 'trial', machineId: '' },
-      auditLogs: [], trialStart: '2026-12-09T09:00:00.000Z'
+      auditLogs: [], trialStart: new Date().toISOString()
     },
     dbSave: () => ({ success: false, error: 'قاعدة البيانات رفضت الصف' })
   });
@@ -114,7 +114,7 @@ await test('2هـ) الشاشة تكتب في السطر ما أرجعه الح�
       openingInventoryDocs: [], openingInventoryAdjustments: [],
       settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
       license: { activated: false, type: 'trial', machineId: '' },
-      auditLogs: [], trialStart: '2026-12-09T09:00:00.000Z'
+      auditLogs: [], trialStart: new Date().toISOString()
     },
     dbSave: () => ({
       success: true,

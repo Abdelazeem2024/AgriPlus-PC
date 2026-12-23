@@ -49,7 +49,7 @@ async function mountOnRealDb(tag, screenSubtotal) {
       payments: [], stockMovements: [], openingInventoryDocs: [], openingInventoryAdjustments: [],
       settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
       license: { activated: false, type: 'trial', machineId: '' },
-      auditLogs: [], trialStart: '2026-12-09T09:00:00.000Z'
+      auditLogs: [], trialStart: new Date().toISOString()
     },
     dbSave: (payload) => db.saveAllData(payload)
   });
