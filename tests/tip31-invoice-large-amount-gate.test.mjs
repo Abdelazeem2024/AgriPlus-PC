@@ -37,7 +37,13 @@ globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const store = new Map();
 globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) };
+const alerts = [];
+const confirms = [];
 window.electronAPI = {
+  // حوارات مقيسة مش stubs المتصفح: `window.confirm` في jsdom بيرجّع undefined، فأي سؤال
+  // تأكيد في الطريق (تاريخ مستقبلي مثلاً) كان بيوقف الحفظ بصمت ويقع تأكيد واحد في CI.
+  showMessageSync: (m) => { alerts.push(String(m && m.message ? m.message : m)); return true; },
+  showConfirmSync: (m) => { confirms.push(String(m && m.message ? m.message : m)); return true; },
   getMachineId: async () => ({ success: true, machineId: 'T' }),
   dbInitStatus: async () => ({ ok: true }),
   dbLoad: async () => ({ success: true, data: db.loadAllData() }),
@@ -59,8 +65,13 @@ async function mount() {
   api = null;
   const root = createRoot(document.body.appendChild(document.createElement('div')));
   await act(async () => { root.render(React.createElement(AppProvider, null, React.createElement(Probe, null))); });
-  for (let i = 0; i < 40 && !api; i++) await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
-  assert.ok(api, 'المزوّد ما اتركّبش');
+  // التركيب مش التحميل: `api` بيظهر قبل رجوع `dbLoad`، والنداء قبله بيشتغل على حالة
+  // فاضية (مفيش عميل) فيرجع فشل — تحت حمل CI ده تأكيد واحد أحمر والمنتج سليم.
+  for (let i = 0; i < 600; i++) {
+    if (api && api.storageReady && (api.data?.customers || []).some((c) => c.id === 'c1') && (api.data?.products || []).some((x) => x.id === 'p1')) break;
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+  }
+  assert.ok(api && api.storageReady, 'المزوّد ما اتركّبش أو التحميل ما اكتملش');
   return root;
 }
 await mount();
@@ -89,12 +100,17 @@ assert.equal(emptyBig && emptyBig.kind, 'alert', 'فاتورة فاضية بمب
 const { DatabaseSync } = await import('node:sqlite');
 const disk = (sql) => { const d = new DatabaseSync(path.join(b.userData, 'data', 'agri-plus.db')); try { return d.prepare(sql).get(); } finally { d.close(); } };
 const before = Number(disk('SELECT COUNT(*) AS n FROM invoices').n);
+alerts.length = 0; confirms.length = 0;
+const localToday = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
 const ok = await act(async () => api.addInvoice({
-  customerId: 'c1', customerName: 'عميل', date: now.slice(0, 10),
+  customerId: 'c1', customerName: 'عميل', date: localToday,
   items: [{ productId: 'p1', productName: 'مانكوزيب', quantity: 1, unitPrice: 52000, total: 52000, unitCost: 10 }],
   subtotal: 52000, discount: 0, total: 52000, paidAmount: 0, notes: ''
 }));
-assert.equal(ok, true, 'الفاتورة الكبيرة اترفضت في طبقة البيانات — القرار تحذير واستمرار');
+assert.equal(ok, true, 'الفاتورة الكبيرة اترفضت في طبقة البيانات — القرار تحذير واستمرار — التنبيهات: ' + alerts.join(' | '));
+// التحذير وصل فعلاً لمسار المستخدم (إشعار الستور بلا بوابة شاشة)، وبلا أي سؤال تأكيد إضافي.
+assert.ok(alerts.some((m) => /52,000/.test(m) && /أكبر من 50,000/.test(m)), 'تحذير المبلغ الكبير ما وصلش: ' + alerts.join(' | '));
+assert.equal(confirms.length, 0, 'سؤال تأكيد غير متوقع في طريق الحفظ: ' + confirms.join(' | '));
 const after = Number(disk('SELECT COUNT(*) AS n FROM invoices').n);
 assert.equal(after, before + 1, 'الفاتورة الكبيرة ما اتكتبتش على القرص بعد الموافقة');
 
@@ -104,5 +120,5 @@ const back = invoiceSaveGate({ itemCount: 1, paidNow: 0, total: 60000, currency:
 if (back && back.kind === 'confirm') { /* المستخدم رفض: مفيش نداء addInvoice */ }
 assert.equal(Number(disk('SELECT COUNT(*) AS n FROM invoices').n), rowsBefore, 'الرجوع للتعديل كتب صف');
 
-console.log('\nالنتيجة: نجح (13 فحص)');
+console.log('\nالنتيجة: نجح (15 فحص)');
 process.exit(0);

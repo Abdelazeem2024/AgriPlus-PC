@@ -28,6 +28,12 @@ assert.doesNotMatch(hw, /timeout: 8000/);
 // Startup timings persisted + in diagnostics report.
 assert.match(main, /startup-timings\.json/);
 assert.match(main, /startupTimingsMs/);
-// Version
-assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version, '1.7.49');
+// Version: derived from package.json (never a stale hardcoded release);
+// this guard's fixes landed in 1.7.47, so the tree must be at least that.
+const pkgVersion = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+assert.match(pkgVersion, /^\d+\.\d+\.\d+$/, `package.json version is semver: ${pkgVersion}`);
+const verParts = (v) => v.split('.').map(Number);
+const [pa, pb, pc] = verParts(pkgVersion);
+assert.ok(pa > 1 || (pa === 1 && (pb > 7 || (pb === 7 && pc >= 47))),
+  `package.json version ${pkgVersion} >= 1.7.47 (guard floor)`);
 console.log('guard-1.7.47-startup-clipboard: PASS');

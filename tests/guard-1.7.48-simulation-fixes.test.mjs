@@ -16,6 +16,8 @@ const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
 let checks = 0;
 const eq = (a, b, msg) => { checks += 1; assert.equal(a, b, `${msg}: ${JSON.stringify(a)} !== ${JSON.stringify(b)}`); };
 const ok = (v, msg) => { checks += 1; assert.ok(v, msg); };
+// Current version is derived from package.json, never hardcoded per release.
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 
 const esbuild = require('esbuild');
 const out = path.join(os.tmpdir(), `agri-1748-${process.pid}.mjs`);
@@ -219,7 +221,7 @@ try {
   const pem = generateKeyPairSync('ed25519').publicKey.export({ format: 'pem', type: 'spki' }).toString();
   const states = [];
   const ctrl = createController({
-    appVersion: '1.7.48', pem, statePath: stateFile,
+    appVersion: PKG_VERSION, pem, statePath: stateFile,
     send: (st) => states.push({ ...st }), online: () => true,
     prepareInstall: async () => true, makeUpdater: () => ({}),
     fetch: async () => { await fetchGate; throw new Error('HTTP_404'); }
@@ -242,7 +244,11 @@ const controllerSrc = fs.readFileSync(path.join(ROOT, 'electron/updates/controll
 ok(controllerSrc.includes('checkingManual'), 'المتحكم يحمل علم اليدوي المنضم');
 try { fs.unlinkSync(stateFile); } catch { /* */ }
 
-// نسخة
-eq(JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version, '1.7.49', 'الإصدار 1.7.49');
+// نسخة: مشتقة من package.json، وحدّها الأدنى إصدار الحارس نفسه (1.7.48)
+{
+  const [pa, pb, pc] = PKG_VERSION.split('.').map(Number);
+  ok(/^\d+\.\d+\.\d+$/.test(PKG_VERSION) && (pa > 1 || (pa === 1 && (pb > 7 || (pb === 7 && pc >= 48)))),
+    `الإصدار ${PKG_VERSION} >= 1.7.48`);
+}
 
 console.log(`guard-1.7.48-simulation-fixes: PASS (${checks} checks)`);

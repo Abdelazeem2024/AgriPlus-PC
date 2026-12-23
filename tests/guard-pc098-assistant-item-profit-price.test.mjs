@@ -7,9 +7,13 @@
  * الحارس بيقيس الرد نفسه (نفس الدالة اللي الشاشة بتنادي عليها) في تلات حالات.
  */
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { importTs } from './helpers/repro/_harness.mjs';
 
-const ROOT = process.cwd();
+// Root from this file's location, not cwd — measuring another tree (or
+// dying NOT-RUN) when the runner's cwd differs is a false result.
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const Q = await importTs(ROOT, 'src/lib/ai/queryExecutor.ts');
 let pass = 0, fail = 0;
 const eq = (name, got, want) => {
@@ -33,7 +37,9 @@ const mk = (over = {}) => ({
   license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true }, trialStart: D,
   ...over
 });
-const ask = (q, data) => Q.runAssistantQuerySync(q, data, { now: new Date('2026-12-14T10:00:00Z') }).result;
+// 1.7.48 (B8): ربح الصنف وسعر الشراء محميان بكلمة سر الأرباح — الحارس ده
+// بيقيس الإجابة بعد الفتح؛ الحماية نفسها في guard-1.7.48.
+const ask = (q, data) => Q.runAssistantQuerySync(q, data, { now: new Date('2026-12-14T10:00:00Z'), profitUnlocked: true }).result;
 
 const data = mk();
 const profit = ask('ربح سماد ب', data);
@@ -70,6 +76,12 @@ const unknownData = mk({
 const profitUnknown = ask('ربح سماد ب', unknownData);
 eq('٩) تكلفة غير معروفة ⇒ «مش قادر أحسب» صريحة', /مش قادر أحسب/.test(String(profitUnknown.summary)), true);
 eq('١٠) ومش بيرد برقم مخزون', profitUnknown.intent === 'product_stock', false);
+
+// مقفول (بلا فتح): ربح الصنف ما يتسربش — من غير الفحص ده حذف قفل الأرباح
+// كله كان هيعدّي الحارس ده أخضر لأن كل اللي فوق بيفتح القفل صراحةً.
+const locked = Q.runAssistantQuerySync('ربح سماد ب', data, { now: new Date('2026-12-14T10:00:00Z') }).result;
+eq('١١) مقفول ⇒ يطلب فتح الأرباح', Boolean(locked.requiresProfitUnlock || locked.profitSetupRequired), true);
+eq('١٢) ومفيش رقم ربح متسرب وهو مقفول', /100\.00/.test(JSON.stringify(locked.summary || '')), false);
 
 if (fail > 0) { console.log(`PC-098 guard: ${pass} passed, ${fail} failed`); process.exit(1); }
 console.log(`PC-098 guard: ${pass} passed, ${fail} failed`);

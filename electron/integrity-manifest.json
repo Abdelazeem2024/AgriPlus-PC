@@ -50,5 +50,5 @@
   "res:whisper-bin/whisper.dll": "0a29e5824c7495185b833ad07df7ab9cadf130a9be848f967c6b88aeca971566",
   "res:whisper-bin/ggml.dll": "4e77ead4ecc32324f9432acb06ee71444708880ca6780c918baa6903389ba257",
   "res:whisper-bin/ggml-base.dll": "cb1dfa532b8bf14c3cd54d8bd7ef12b8d07d3f7d85dbef01c135c1475e08ed38",
-  "_buildId": "1.7.49-518934afb1c5"
+  "_buildId": "1.7.50-d39b2c60f457"
 }

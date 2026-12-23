@@ -12,6 +12,8 @@
  *   ٢٠.٨ المرتجع بتكلفة معروفة 200 ⇒ الربح 0 زي ما هو (ما اتغيّرش)
  *   ٢٠.٩ الشكل اللي بتبعت به الشاشة (بنود موسومة) ⇒ knownNetProfit = 40 والعدّاد = 1 (ما اتغيّرش)
  *
+ * 1.7.49 (A1): `getReturnCost` بيرجّع كمان `unknownAmount/estimatedAmount/estimatedCost`،
+ * والتوقعات تحت بالشكل الكامل (المجهول مبلغه 240 = إجمالي المرتجع، والمقدَّر صفر).
  * التشغيل: node tests/phase4-return-zero-cost.test.mjs
  */
 import assert from 'node:assert/strict';
@@ -82,7 +84,7 @@ console.log('\n=== §٢٠: الصفر الصامت في تكلفة مرتجع ب
 test('٢٠.١ مرتجع بلا بنود وتكلفته 0 بلا وسم ⇒ مجهولة (صف حقيقي من القاعدة)', () => {
   const r = zeroNoMarkFromDb();
   assert.equal(r.costUnknown, true, 'القارئ ما وسّمش الصف: ' + JSON.stringify(r));
-  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 0, unknown: true });
+  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 0, unknown: true, unknownAmount: 240, estimatedAmount: 0, estimatedCost: 0 });
 });
 
 test('٢٠.٢ الأرباح: الربح المعروف 40 (مش -200) والمرتجع معدود ومسمّى', () => {
@@ -103,30 +105,30 @@ test('٢٠.٢ الأرباح: الربح المعروف 40 (مش -200) والم�
 test('٢٠.١-ضابط: كائن مبني بإيد بلا حقل تكلفة ⇒ يفضل معروفاً (الحكم للوسم)', () => {
   const r = mkReturn([], {});
   delete r.totalCost;
-  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 0, unknown: false });
+  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 0, unknown: false, unknownAmount: 0, estimatedAmount: 0, estimatedCost: 0 });
 });
 
 test('٢٠.٣ بلا بنود وتكلفة null ⇒ مجهولة (ما اتغيّرش)', () => {
-  assert.deepEqual(acc.getReturnCost(mkReturn([], { totalCost: null }), [product]), { cost: 0, unknown: true });
+  assert.deepEqual(acc.getReturnCost(mkReturn([], { totalCost: null }), [product]), { cost: 0, unknown: true, unknownAmount: 240, estimatedAmount: 0, estimatedCost: 0 });
 });
 
 test('٢٠.٤ بلا بنود وتكلفة 500 معروفة ⇒ 500 (ما اتغيّرش)', () => {
-  assert.deepEqual(acc.getReturnCost(mkReturn([], { totalCost: 500 }), [product]), { cost: 500, unknown: false });
+  assert.deepEqual(acc.getReturnCost(mkReturn([], { totalCost: 500 }), [product]), { cost: 500, unknown: false, unknownAmount: 0, estimatedAmount: 0, estimatedCost: 0 });
 });
 
 test('٢٠.٥ بلا بنود وموسوم totalCostUnreadable ⇒ مجهولة (ما اتغيّرش)', () => {
   const r = mkReturn([], { totalCost: 300, totalCostUnreadable: true });
-  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 0, unknown: true });
+  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 0, unknown: true, unknownAmount: 240, estimatedAmount: 0, estimatedCost: 0 });
 });
 
 test('٢٠.٦ بنودها كلها مجهولة ⇒ مجهولة (ما اتغيّرش)', () => {
   const r = mkReturn([{ productId: 'p1', productName: 'صنف أ', quantity: 2, unitPrice: 120, total: 240, costUnknown: true }], { costUnknown: true });
-  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 0, unknown: true });
+  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 0, unknown: true, unknownAmount: 240, estimatedAmount: 0, estimatedCost: 0 });
 });
 
 test('٢٠.٧ بنود بتكلفة معروفة 100 × 2 ⇒ 200 (ما اتغيّرش)', () => {
   const r = mkReturn([{ productId: 'p1', productName: 'صنف أ', quantity: 2, unitPrice: 120, total: 240, costAtSale: 100 }], { totalCost: 200 });
-  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 200, unknown: false });
+  assert.deepEqual(acc.getReturnCost(r, [product]), { cost: 200, unknown: false, unknownAmount: 0, estimatedAmount: 0, estimatedCost: 0 });
 });
 
 test('٢٠.٨ مرتجع بتكلفة معروفة 200 ⇒ الربح 0 زي ما هو', () => {

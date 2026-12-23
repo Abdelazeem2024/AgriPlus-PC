@@ -21,7 +21,9 @@ const b = boot();
 const db = b.load('db.cjs');
 db.initDatabase();
 const now = new Date().toISOString();
-const today = now.slice(0, 10);
+// النهارده محلياً زي ما المنتج بيقارن (`futureDateWarning`): قصّ UTC بيبقى بكره غرب UTC بالليل،
+// فيطلع سؤال «تاريخ في المستقبل» يلوّث عدّ الأسئلة أو يوقف الحفظ حسب المنطقة الزمنية.
+const today = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
 const seed = () => db.saveAllData({
   customers: [{ id: 'c1', name: 'عميل', phone: '', address: '', region: '', notes: '', status: 'active', openingBalance: 0, createdAt: now, updatedAt: now }],
   representatives: [], products: [{ id: 'p1', name: 'مانكوزيب', unit: 'عبوة', purchasePrice: 100, salePrice: 1000, minStock: 0, currentStock: 500, createdAt: now, updatedAt: now }],
@@ -71,6 +73,14 @@ const root = createRoot(document.createElement('div'));
 await act(async () => { root.render(React.createElement(AppProvider, null, React.createElement(Probe))); });
 for (let i = 0; i < 200 && !api; i++) await new Promise((r) => setTimeout(r, 25));
 assert.ok(api, 'store did not mount');
+// التركيب مش التحميل: `api` بيظهر من أول رندر قبل ما `dbLoad` يرجع، والنداء قبل اكتماله
+// بيشتغل على حالة فاضية (مفيش عميل/صنف) فيقع إنشاء الفاتورة — تحت حمل CI التحميل بيبطأ
+// فبيقع تأكيد واحد والملف يبان أحمر وهو سليم. نستنى الجاهزية والبذرة فعلاً، بمهلة سخية.
+const waitFor = async (cond, label) => {
+  for (let i = 0; i < 600; i++) { if (cond()) return true; await new Promise((r) => setTimeout(r, 25)); }
+  assert.ok(cond(), 'انتهت مهلة الانتظار: ' + label);
+};
+await waitFor(() => api.storageReady && (api.data?.customers || []).some((c) => c.id === 'c1') && (api.data?.products || []).some((x) => x.id === 'p1'), 'تحميل القاعدة الأولي');
 
 const line = (price) => [{ productId: 'p1', productName: 'مانكوزيب', quantity: 1, unitPrice: price, total: price }];
 const disk = (invId) => {
@@ -82,8 +92,10 @@ const disk = (invId) => {
 };
 const freshInvoice = async (price, paid) => {
   const before = new Set((db.loadAllData().invoices || []).map((i) => i.id));
-  await act(async () => { await api.addInvoice({ customerId: 'c1', customerName: 'عميل', items: line(price), subtotal: price, discount: 0, total: price, notes: '', date: today }, paid, { paidAmount: String(paid) }); });
-  await new Promise((r) => setTimeout(r, 200));
+  let createdOk = null;
+  await act(async () => { createdOk = await api.addInvoice({ customerId: 'c1', customerName: 'عميل', items: line(price), subtotal: price, discount: 0, total: price, notes: '', date: today }, paid, { paidAmount: String(paid) }); });
+  assert.equal(createdOk, true, 'addInvoice رجّع فشل لحالة تبدأ بـ' + price + ' — التنبيهات: ' + alerts.join(' | '));
+  await waitFor(() => (db.loadAllData().invoices || []).some((i) => !before.has(i.id)), 'ظهور الفاتورة على القرص');
   const created = (db.loadAllData().invoices || []).find((i) => !before.has(i.id));
   assert.ok(created, 'invoice was not created for case starting at ' + price);
   return created.id;
@@ -97,21 +109,21 @@ const before1 = disk(invId);
 confirms.length = 0; confirmAnswer = false;
 let ok = null;
 await act(async () => { ok = await api.updateInvoice(invId, { items: line(1400), subtotal: 1400, discount: 0, total: 1400 }); });
-await new Promise((r) => setTimeout(r, 150));
+await waitFor(() => confirms.length >= 1, 'سؤال زيادة الدين');
 const confirm1 = confirms[0] || '';
 rows.push({ case: 'زيادة بلا تسديد + رفض', confirm: confirm1.replace(/\n+/g, ' | '), saved: ok, before: before1, after: disk(invId) });
 
 // ١ب) نفس الحالة مع موافقة ⇒ الدين يزيد والسؤال اسمه الأرقام
 confirmAnswer = true;
 await act(async () => { ok = await api.updateInvoice(invId, { items: line(1400), subtotal: 1400, discount: 0, total: 1400 }); });
-await new Promise((r) => setTimeout(r, 150));
+await waitFor(() => disk(invId).total === 1400 && disk(invId).debt === 400, 'حفظ الزيادة بعد الموافقة');
 rows.push({ case: 'زيادة بلا تسديد + موافقة', confirm: confirms[1] ? confirms[1].split('\n')[0] : '(مافيش)', saved: ok, after: disk(invId) });
 
 // ٢) زيادة مع «مسدد الآن» = الفرق ⇒ تحصيل جديد والدين 0
 invId = await freshInvoice(1000, 1000);
 confirms.length = 0; saves.length = 0;
 await act(async () => { ok = await api.updateInvoice(invId, { items: line(1400), subtotal: 1400, discount: 0, total: 1400 }, { items: [], paidAmount: '400' }); });
-await new Promise((r) => setTimeout(r, 150));
+await waitFor(() => disk(invId).total === 1400 && disk(invId).debt === 0 && disk(invId).collections === 2, 'حفظ التعديل وتحصيل الفرق');
 
 const savesForCase2 = saves.slice();
 rows.push({ case: 'زيادة مع تسديد الفرق 400', confirm: confirms.length, saved: ok, after: disk(invId), saves: savesForCase2.length, lastSave: savesForCase2[savesForCase2.length - 1] });
@@ -120,7 +132,7 @@ rows.push({ case: 'زيادة مع تسديد الفرق 400', confirm: confirms
 invId = await freshInvoice(1400, 1400);
 confirms.length = 0;
 await act(async () => { ok = await api.updateInvoice(invId, { items: line(600), subtotal: 600, discount: 0, total: 600 }); });
-await new Promise((r) => setTimeout(r, 150));
+await waitFor(() => disk(invId).total === 600, 'حفظ التخفيض');
 rows.push({ case: 'تخفيض 1400 ← 600', confirm: confirms.length, saved: ok, after: disk(invId) });
 
 console.log(JSON.stringify(rows, null, 1));

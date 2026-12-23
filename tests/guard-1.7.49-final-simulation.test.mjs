@@ -7,13 +7,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const ROOT = process.cwd();
+// Root from this file's location, not cwd — the guard must measure its own
+// tree however the runner invokes it.
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
 const fails = [];
 let checks = 0;
-const ok = (cond, label) => { checks += 1; if (!cond) fails.push(label); };
+// Every check registers with the exec-count gate (__agriCheck, honest
+// pass+fail) and prints an ASSERT line, so no runner counts this guard as
+// zero assertions. Outside the gate __agriCheck is absent (no-op).
+const ok = (cond, label) => {
+  checks += 1;
+  globalThis.__agriCheck?.(cond ? 1 : 0, cond ? 0 : 1);
+  console.log(`ASSERT ${checks}: ${label} => ${cond ? 'PASS' : 'FAIL'}`);
+  if (!cond) fails.push(label);
+};
 const eq = (got, want, label) => ok(got === want, `${label}: got ${got} want ${want}`);
 
 // ---------- تجميع الوحدات الحقيقية ----------
@@ -190,8 +200,13 @@ const saleSplit = {
   const db = src('electron/db.cjs');
   ok(db.includes("DELETE FROM meta WHERE key = 'invoice_migration_renames'"), 'B6 wipe clears renames');
   ok(db.includes('إعداد النسخ الاحتياطي برّه القاعدة'), 'B6 backup-config owner decision noted in code');
-  ok(src('README.md').includes('1.7.49'), 'B7 README version 1.7.49');
-  eq(JSON.parse(src('package.json')).version, '1.7.49', 'version package.json');
+  // Version derived from package.json (no stale hardcoded release):
+  // README must carry that exact version, and it must be >= this guard's 1.7.49.
+  const pkgVersion = JSON.parse(src('package.json')).version;
+  ok(src('README.md').includes(pkgVersion), `B7 README version matches package.json (${pkgVersion})`);
+  const [pa, pb, pc] = String(pkgVersion).split('.').map(Number);
+  ok(/^\d+\.\d+\.\d+$/.test(pkgVersion) && (pa > 1 || (pa === 1 && (pb > 7 || (pb === 7 && pc >= 49)))),
+    `version package.json ${pkgVersion} >= 1.7.49`);
 }
 
 // ================= C: المساعد =================
