@@ -10,7 +10,6 @@ import { exportToJSONAsync, flushToSqlite, importFromJSONAsync, absentTablesInIm
 import { todayLocalDate } from '../lib/utils';
 import { hasUnsavedWork } from '../lib/unsavedWork';
 import { appAlert, appConfirm } from '../lib/dialogs';
-import { inspectRestoreDates } from '../db/storage';
 import { futureDatesWarning, invalidDatesMessage, ancientDatesWarning } from '../lib/importDates';
 import { restoreSuccessMessage, restoreWarningLines, restoreUnsavedWorkQuestion, 
   restoreDateWarning,
@@ -144,13 +143,25 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
     };
   }, [refreshConfigAndFiles]);
 
-  const uiPreferencesPayload = () => ({
-    darkMode,
-    darkDefaultFlag: localStorage.getItem('agri-dark-default-v175') || '1',
-    // D3: كود دعوة المكافآت مخزَّن في localStorage بس — من غيره النسخة الكاملة
-    // بتفقد كود المحل، والجهاز الجديد بيولّد كوداً تانياً وتضيع دعواته.
-    inviteCode: localStorage.getItem('agp_reward_invite_code_v2') || undefined
-  });
+  const uiPreferencesPayload = () => {
+    const readList = (key: string) => {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(key) || '[]');
+        return Array.isArray(parsed) ? parsed.map(String) : undefined;
+      } catch { return undefined; }
+    };
+    return {
+      darkMode,
+      darkDefaultFlag: localStorage.getItem('agri-dark-default-v175') || '1',
+      // D3: كود دعوة المكافآت مخزَّن في localStorage بس — من غيره النسخة الكاملة
+      // بتفقد كود المحل، والجهاز الجديد بيولّد كوداً تانياً وتضيع دعواته.
+      inviteCode: localStorage.getItem('agp_reward_invite_code_v2') || undefined,
+      // A9: فئات المصروفات المخصصة وحالة الإشعارات جزء من النسخة الكاملة.
+      expenseCustomCategories: readList('agri-expense-custom-categories'),
+      readNotificationIds: readList('agri-read-notifications-v1'),
+      seenNotificationIds: readList('agri-seen-notifications-v1')
+    };
+  };
 
   // ── التصدير الآمن (.agpbackup) ──
   const handleStartArchiveExport = async () => {
@@ -194,7 +205,9 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
       // والتفضية كانت بتترمي هنا — فالمحل يستلم «تم بنجاح» وما يعرفش إن مستنداته بقت بلا مندوب.
       const exportWarnings = restoreWarningsNotice(res.warnings);
       appAlert(
-        `تم إنشاء النسخة الاحتياطية والتحقق من سلامتها وبصمات SHA-256 بنجاح ✓\n\n` +
+        `تم إنشاء النسخة الاحتياطية ونجح فحص التلف (بصمات SHA-256) ✓\n` +
+        (res.manifest?.encrypted ? '' : 'تنبيه: النسخة غير مشفّرة — SHA-256 يكشف التلف بس ومش إثبات مصدر (أي حد يقدر يعيد حسابه). يُنصح بالتشفير بكلمة مرور.\n') +
+        `\n` +
         (exportWarnings ? `${exportWarnings}\n\n` : '') +
         `المسار: ${res.filePath}\n` +
         `الحجم: ${formatBytesAr(res.fileSize)}${res.manifest?.encrypted ? ' (مشفّرة AES-256)' : ''}\n` +
@@ -313,6 +326,20 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
       const proceed = appConfirm(restoreUnsavedWorkQuestion());
       if (!proceed) return;
     }
+    // A2: فحص التواريخ وقرار المحل **قبل** استبدال القاعدة — الرفض هنا يسيب
+    // البيانات الحالية زي ما هي بالحرف (كان السؤال بعد الاستبدال بلا معنى).
+    const preDateReport = inspectPreview.dateReport || { future: [], ancient: [], invalid: [] };
+    let acceptFutureDates = false;
+    if (preDateReport.invalid.length > 0) {
+      const proceed = appConfirm(`${invalidDatesMessage(preDateReport)}\n\nأكمل الاستعادة بدون الصفوف دي؟ (بياناتك الحالية لسه ما اتلمستش)`);
+      if (!proceed) return;
+    }
+    if (preDateReport.future.length > 0) {
+      const ok = appConfirm(`${futureDatesWarning(preDateReport)}\n\n(بياناتك الحالية لسه ما اتلمستش — الإلغاء يسيبها زي ما هي)`);
+      if (!ok) return;
+      acceptFutureDates = true;
+    }
+    if (preDateReport.ancient.length > 0) appAlert(ancientDatesWarning(preDateReport));
     setBusy(true);
     setProgressInfo({ progress: 10, message: 'جارٍ بدء الاستعادة الذرية الآمنة...' });
     try {
@@ -321,7 +348,8 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
         password: inspectPasswordUsed,
         ownArchiveConfirmed: !!inspectPreview.ownArchiveConfirmed,
         backupBeforeRestore: confirmSafetyBackup,
-        currentUiPreferences: uiPreferencesPayload()
+        currentUiPreferences: uiPreferencesPayload(),
+        dateDecisions: { acceptFuture: acceptFutureDates, dropInvalid: true }
       });
       if (!res?.success) {
         // البند ١٨:٢٠ — نص V8 الخام (Expected ',' … position 27) ما يوصلش للشاشة. الرسالة عربي
@@ -351,22 +379,16 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
         if (typeof darkFlag === 'string' && darkFlag) {
           localStorage.setItem('agri-dark-default-v175', darkFlag);
         }
+        // A9: فئات المصروفات وحالة الإشعارات ترجع لمكانها في localStorage.
+        const putList = (key: string, value: any) => {
+          if (Array.isArray(value)) localStorage.setItem(key, JSON.stringify(value.map(String).slice(-500))); // B4: حد ٥٠٠ الموحّد
+        };
+        putList('agri-expense-custom-categories', res.restoredUiPreferences?.expenseCustomCategories);
+        putList('agri-read-notifications-v1', res.restoredUiPreferences?.readNotificationIds);
+        putList('agri-seen-notifications-v1', res.restoredUiPreferences?.seenNotificationIds);
       } catch { /* التخزين المحلي غير متاح — الاستعادة نفسها نجحت */ }
-      // قرار ١٤ ديسمبر: تواريخ النسخة المستوردة بتتفحص قبل ما تدخل الذاكرة — المستحيل ما يتخزنش،
-      // والمستقبلي بتأكيد صريح، والقديم جدًا بتحذير. كل ده قبل الاستعادة مش بعدها.
-      const dateReport = inspectRestoreDates(res.restoredData);
-      let acceptFuture = false;
-      if (dateReport.invalid.length > 0) {
-        const proceed = appConfirm(`${invalidDatesMessage(dateReport)}\n\nأكمل الاستعادة بدون الصفوف دي؟`);
-        if (!proceed) { setBusy(false); setProgressInfo(null); return; }
-      }
-      if (dateReport.future.length > 0) {
-        const ok = appConfirm(futureDatesWarning(dateReport));
-        if (!ok) { setBusy(false); setProgressInfo(null); return; }
-        acceptFuture = true;
-      }
-      if (dateReport.ancient.length > 0) appAlert(ancientDatesWarning(dateReport));
-      applyRestoredState(res.restoredData, restoredDark, { acceptFuture });
+      // A2: قرار التواريخ اتاخد قبل الاستبدال؛ هنا التطبيق بس.
+      applyRestoredState(res.restoredData, restoredDark, { acceptFuture: true });
       await refreshConfigAndFiles();
 
       const tc = res.restoredStats?.tableCounts || {};
@@ -423,7 +445,10 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
       const preview = importPreview(text, data);
       if (preview.length > 0) {
         const lines = preview.map((r) => `${r.table}: الحالي ${r.current} ← الوارد ${r.incoming} (${r.action === 'keep' ? 'يبقى كما هو' : 'يُستبدل'})`).join('\n');
-        if (!appConfirm(`معاينة الاستيراد:\n${lines}\n\nنكمل الاستيراد؟`)) return;
+        const settingsNote = absent.includes('settings')
+          ? '\n\nالملف مش حامل إعدادات المحل — الاسم والشعار الحاليين هيفضلوا زي ما هم.'
+          : '';
+        if (!appConfirm(`معاينة الاستيراد:\n${lines}${settingsNote}\n\nنكمل الاستيراد؟`)) return;
       } else if (absent.length > 0) {
         const labels: Record<string, string> = {
           representatives: 'المناديب', collections: 'التحصيلات', returns: 'مرتجعات العملاء',
@@ -529,7 +554,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
       return;
     }
     setBusy(true);
-    setProgressInfo({ progress: 5, message: 'جارٍ حفظ أحدث البيانات وتنفيذ نسخة موثقة...' });
+    setProgressInfo({ progress: 5, message: 'جارٍ حفظ أحدث البيانات وتنفيذ نسخة بفحص تلف SHA-256...' });
     try {
       await flushToSqlite();
       const res = await api.backupRunNow(uiPreferencesPayload());
@@ -537,7 +562,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
       await refreshConfigAndFiles();
       if (res?.success) {
         appAlert(
-          `تم أخذ نسخة احتياطية تلقائية موثّقة الآن ✓\n` +
+          `تم أخذ نسخة احتياطية تلقائية الآن (فحص تلف SHA-256) ✓\n` +
           `الملف: ${res.config?.lastBackupFile || ''}\n` +
           `الحجم: ${formatBytesAr(res.fileSize || 0)}`
         );
@@ -701,7 +726,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
           </div>
 
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            يأخذ البرنامج نسخة احتياطية كاملة موثقة (.agpbackup) وفق الجدول المحدد، ولا يحذف النسخ الأقدم من الحد المختار إلا بعد التحقق التام من نجاح وسلامة النسخة الجديدة.
+            يأخذ البرنامج نسخة احتياطية كاملة (.agpbackup) وفق الجدول المحدد، ولا يحذف النسخ الأقدم من الحد المختار إلا بعد نجاح فحص تلف النسخة الجديدة (SHA-256 يكشف التلف، ولا يثبت مصدر الملف — التشفير بكلمة مرور هو الحماية).
           </p>
           {/* 41: المفتاح مُفعَّل بلا مجلد حالة تالتة — الشاشة بتقول الناقص بدل «مُفعَّل» اللي مش صحيح. */}
           {(config as any)?.autoBackupState === 'enabled-no-path' && (
@@ -894,7 +919,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
                           <span>•</span>
                           <span>{formatBytesAr(item.sizeBytes)}</span>
                           <span className={`px-1.5 py-0.5 rounded text-[10px] ${item.format === 'agpbackup' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300' : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-300'}`}>
-                            {item.format === 'agpbackup' ? 'أرشيف موثّق' : 'JSON قديم'}
+                            {item.format === 'agpbackup' ? 'أرشيف بفحص تلف' : 'JSON قديم'}
                           </span>
                         </div>
                         {Array.isArray(item.notes?.warnings) && item.notes!.warnings.length > 0 && (
@@ -984,6 +1009,11 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
               </div>
             </label>
 
+            {!useEncryption && (
+              <p className="text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                بدون تشفير: فحص SHA-256 يكشف تلف الملف بس، ومش إثبات مصدر — أي حد يقدر يعدّل الملف ويعيد حساب البصمة. يُنصح بالتشفير بكلمة مرور.
+              </p>
+            )}
             {useEncryption && (
               <div className="space-y-2.5">
                 <div className="relative">
@@ -1110,8 +1140,8 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs bg-slate-50 dark:bg-slate-800/70 p-3 rounded-xl border border-slate-200/70 dark:border-slate-700">
               <div><span className="text-slate-400 block">الشركة</span><strong className="text-slate-800 dark:text-slate-100">{inspectPreview.companyName || 'غير مسمى'}</strong></div>
               <div><span className="text-slate-400 block">تاريخ النسخة</span><strong className="text-slate-800 dark:text-slate-100">{formatDateTimeAr(inspectPreview.createdAt)}</strong></div>
-              <div><span className="text-slate-400 block">الحجم / الصيغة</span><strong className="text-slate-800 dark:text-slate-100">{formatBytesAr(inspectPreview.fileSize)} • {inspectPreview.encrypted ? 'مشفّرة' : inspectPreview.format === 'legacy-json' ? 'JSON' : 'موثّقة'}</strong></div>
-              <div><span className="text-slate-400 block">فحص السلامة</span><strong className="text-emerald-600 dark:text-emerald-400">SHA-256 + SQLite ✓</strong></div>
+              <div><span className="text-slate-400 block">الحجم / الصيغة</span><strong className="text-slate-800 dark:text-slate-100">{formatBytesAr(inspectPreview.fileSize)} • {inspectPreview.encrypted ? 'مشفّرة' : inspectPreview.format === 'legacy-json' ? 'JSON' : 'غير مشفّرة'}</strong></div>
+              <div><span className="text-slate-400 block">فحص السلامة</span><strong className="text-emerald-600 dark:text-emerald-400">{inspectPreview.format === 'legacy-json' ? 'بدون فحص سلامة' : inspectPreview.encrypted ? 'مشفّرة + فحص تلف SHA-256 ✓' : 'فحص تلف SHA-256 (مش إثبات مصدر)'}</strong></div>
             </div>
 
             {/* بند 14: جملة الترخيص قبل التأكيد. كانت بتتحسب في الخلفية وبتتحط في التحذيرات
@@ -1122,6 +1152,14 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
                 <p className="text-xs text-sky-900 dark:text-sky-200 leading-relaxed flex items-start gap-1.5">
                   <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{inspectPreview.licenseNotice}</span>
+                </p>
+              </div>
+            )}
+
+            {inspectPreview.settingsAbsent && (
+              <div className="tint-amber bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800 rounded-xl p-3">
+                <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                  الملف مش حامل إعدادات المحل — الاسم والشعار الحاليين هيفضلوا زي ما هم بعد الاستعادة.
                 </p>
               </div>
             )}
@@ -1169,9 +1207,10 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
                     ['التحصيلات', inspectPreview.tableCounts?.collections, inspectPreview.currentStats?.tableCounts?.collections],
                     ['فواتير المشتريات', inspectPreview.tableCounts?.stockReceipts, inspectPreview.currentStats?.tableCounts?.stockReceipts],
                     ['بضاعة أول المدة', inspectPreview.tableCounts?.openingInventoryDocs, inspectPreview.currentStats?.tableCounts?.openingInventoryDocs],
+                    ['المصروفات', inspectPreview.tableCounts?.expenses, inspectPreview.currentStats?.tableCounts?.expenses],
                     ['حركات المخزون والتدقيق', (inspectPreview.tableCounts?.stockMovements || 0) + (inspectPreview.tableCounts?.auditLogs || 0), (inspectPreview.currentStats?.tableCounts?.stockMovements || 0) + (inspectPreview.currentStats?.tableCounts?.auditLogs || 0)],
                     ['إجمالي المبيعات', `${Number(inspectPreview.financialSummary?.totalInvoicesSales || 0).toLocaleString()} ج.م`, `${Number(inspectPreview.currentStats?.financialSummary?.totalInvoicesSales || 0).toLocaleString()} ج.م`],
-                    ['شعار الشركة', inspectPreview.hasLogo ? 'موجود ومتحقق ✓' : 'غير موجود', inspectPreview.currentStats?.hasLogo ? 'موجود' : 'غير موجود']
+                    ['شعار الشركة', inspectPreview.hasLogo ? 'موجود في النسخة' : (inspectPreview.currentStats?.hasLogo ? 'غير موجود — الشعار الحالي هيتمسح' : 'غير موجود'), inspectPreview.currentStats?.hasLogo ? 'موجود' : 'غير موجود']
                   ].map(([label, incomingVal, currentVal], idx) => (
                     <tr key={idx}>
                       <td className="px-3 py-1.5 font-medium text-slate-700 dark:text-slate-200">{label}</td>

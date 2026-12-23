@@ -22,7 +22,8 @@ import {
   getStockReceiptValueBreakdown,
   getRepresentativeReturnValue,
   getInventoryValuation,
-  isLineCostUnknown
+  isLineCostUnknown,
+  splitLineCostParts
 } from '../accounting';
 import { totalExpenses } from '../expenses';
 import { countPhrase, type CountForms } from '../arabicCount';
@@ -75,10 +76,16 @@ function describeThreshold(filter: ThresholdFilter, unit: string): string {
   if (filter.operator === 'between' && filter.min !== undefined && filter.max !== undefined) {
     return `من ${money(filter.min)} إلى ${money(filter.max)} ${unit}`;
   }
-  if ((filter.operator === 'gt' || filter.operator === 'gte') && filter.min !== undefined) {
+  if (filter.operator === 'gte' && filter.min !== undefined) {
+    return `أكبر من أو يساوي ${money(filter.min)} ${unit}`;
+  }
+  if (filter.operator === 'gt' && filter.min !== undefined) {
     return `أكبر من ${money(filter.min)} ${unit}`;
   }
-  if ((filter.operator === 'lt' || filter.operator === 'lte') && filter.max !== undefined) {
+  if (filter.operator === 'lte' && filter.max !== undefined) {
+    return `أقل من أو يساوي ${money(filter.max)} ${unit}`;
+  }
+  if (filter.operator === 'lt' && filter.max !== undefined) {
     return `أقل من ${money(filter.max)} ${unit}`;
   }
   return '';
@@ -96,8 +103,15 @@ const PROFIT_PROTECTED_INTENTS = new Set<IntentType>([
   'profit_summary',
   'profit_comparison',
   'profit_by_customer',
-  'top_profitable_products'
+  'top_profitable_products',
+  // B8: ربح صنف واحد وتقييم المخزون بالتكلفة أرقام تكلفة زي صافي الربح.
+  'product_profit',
+  'inventory_valuation'
 ]);
+
+function profitLocked(data: AppData, options: AIExecutionOptions): boolean {
+  return !(options.bypassProfitLock || options.profitUnlocked);
+}
 
 const DEFAULT_CURRENCY = 'ج.م';
 
@@ -603,13 +617,13 @@ export function executeParsedClause(
           const cur = prodStats.get(item.productId) || { name: item.productName, qty: 0, revenue: 0, cost: 0, unknownQty: 0, unknownRevenue: 0 };
           const lineRevenue = item.total * discountFactor;
           cur.qty += item.quantity;
-          if (isLineCostUnknown(item, p)) {
-            cur.unknownQty += item.quantity;
-            cur.unknownRevenue += lineRevenue;
-          } else {
-            cur.revenue += lineRevenue;
-            cur.cost += toAmount(item.costAtSale) * item.quantity;
-          }
+          // A1: سطر مختلط — الجزء المعروف/المقدَّر في الربح، والمجهول وحده برّه.
+          const split = splitLineCostParts(item, 'sale');
+          const valuedQty = split.knownQty + split.estimatedQty;
+          cur.unknownQty += split.unknownQty;
+          cur.unknownRevenue += split.quantity > 0 ? lineRevenue * (split.unknownQty / split.quantity) : 0;
+          cur.revenue += split.quantity > 0 ? lineRevenue * (valuedQty / split.quantity) : 0;
+          cur.cost += split.valuedCost;
           prodStats.set(item.productId, cur);
         }
       }
@@ -633,13 +647,13 @@ export function executeParsedClause(
             prodStats.set(item.productId, cur);
           }
           cur.qty -= item.quantity;
-          if (isLineCostUnknown(item, p)) {
-            cur.unknownQty -= item.quantity;
-            cur.unknownRevenue -= toAmount(item.total) * retDiscountFactor;
-          } else {
-            cur.revenue -= toAmount(item.total) * retDiscountFactor;
-            cur.cost -= toAmount(item.costAtSale) * item.quantity;
-          }
+          const split = splitLineCostParts(item, 'return');
+          const valuedQty = split.knownQty + split.estimatedQty;
+          const lineRevenue = toAmount(item.total) * retDiscountFactor;
+          cur.unknownQty -= split.unknownQty;
+          cur.unknownRevenue -= split.quantity > 0 ? lineRevenue * (split.unknownQty / split.quantity) : 0;
+          cur.revenue -= split.quantity > 0 ? lineRevenue * (valuedQty / split.quantity) : 0;
+          cur.cost -= split.valuedCost;
         }
       }
 
@@ -802,9 +816,9 @@ export function executeParsedClause(
         result: {
           understood: true,
           intent,
-          title: `تعاملات العميل — ${cust.name}`,
+          title: `كشف حساب العميل — ${cust.name} — ${periodLabel}`,
           periodLabel,
-          summary: `يوجد ${cnt(txs.length, CNT.movement)} (${cnt(invs.length, CNT.invoiceGen)}، ${cnt(cols.length, CNT.collection)}، ${cnt(rets.length, CNT.retGen)}) للعميل ${cust.name}. الرصيد الحالي الكلي: ${money(balance)} ${currency}.`,
+          summary: `كشف حساب ${cust.name} عن فترة (${periodLabel}): يوجد ${cnt(txs.length, CNT.movement)} (${cnt(invs.length, CNT.invoiceGen)}، ${cnt(cols.length, CNT.collection)}، ${cnt(rets.length, CNT.retGen)}). الرصيد الحالي الكلي: ${money(balance)} ${currency}.`,
           stats: [
             { label: 'فواتير الفترة', value: `${money(sumAmounts(invs, (i: any) => i.total))} ${currency}` },
             { label: 'تحصيلات الفترة', value: `${money(sumAmounts(cols, (c: any) => c.amount))} ${currency}`, tone: 'good' },
@@ -945,9 +959,32 @@ export function executeParsedClause(
       const unreadableNote = unreadableBalances.length
         ? `ملحوظة: ${cnt(unreadableBalances.length, CNT.customerGen)} رصيده غير مقروء (${unreadableBalances.slice(0, 5).map(r => r.name).join(' · ')}${unreadableBalances.length > 5 ? ' وغيرهم' : ''}) — مش داخلين في العدّ ولا في الإجمالي.`
         : '';
+      const negated = (entities as any).negatedDebt === true;
       const rows = withBalance
-        .filter(r => !r.unreadable && !isUnreadableAmount(r.balance) && r.balance > 0 && matchesThreshold(r.balance, thresh))
-        .sort((a, b) => b.balance - a.balance);
+        .filter(r => !r.unreadable && !isUnreadableAmount(r.balance)
+          && (negated ? r.balance <= 0 : r.balance > 0 && matchesThreshold(r.balance, thresh)))
+        .sort((a, b) => negated ? a.balance - b.balance : b.balance - a.balance);
+      if (negated) {
+        const shownNeg = rows.slice(0, entities.topK || 20);
+        return {
+          result: {
+            understood: true,
+            intent,
+            title: 'العملاء اللي مش عليهم فلوس',
+            periodLabel: 'الرصيد التراكمي الحالي',
+            summary: (rows.length
+              ? `يوجد ${cnt(rows.length, CNT.customer)} مش عليهم مديونية حالياً (رصيدهم صفر أو دائن).`
+              : 'كل العملاء عليهم مديونية حالياً.') + (unreadableNote ? ' ' + unreadableNote : ''),
+            warning: unreadableNote || undefined,
+            stats: [{ label: 'عدد العملاء بلا مديونية', value: String(rows.length) }],
+            table: rows.length ? {
+              headers: ['العميل', 'الهاتف', 'المنطقة', 'الرصيد'],
+              rows: shownNeg.map(r => [r.name, r.phone || '—', r.region || '—', money(r.balance)])
+            } : undefined,
+            actionLinks: [{ label: 'فتح شاشة العملاء', to: '/customers' }]
+          }
+        };
+      }
 
       const filterNote = thresh ? ` (${describeThreshold(thresh, currency)})` : '';
       if (rows.length === 0) {
@@ -988,6 +1025,41 @@ export function executeParsedClause(
       };
     }
 
+    case 'inactive_customers': {
+      // C: اللي ما اشتروش في الفترة — بلا فاتورة بيع في المدى، والفترة
+      // متسمّية. بلا فترة صريحة: آخر 30 يوم.
+      const range = dateRange || (() => {
+        const to = todayYmd(now);
+        const fromDate = new Date(now); fromDate.setDate(fromDate.getDate() - 29);
+        return { from: todayYmd(fromDate), to, label: 'آخر 30 يوم' };
+      })();
+      const boughtIds = new Set(data.invoices.filter(i => inRange(i.date, range)).map(i => i.customerId));
+      const rows = data.customers
+        .filter(c => !excludedIds.has(c.id) && !boughtIds.has(c.id))
+        .map(c => ({
+          name: c.name, phone: c.phone, region: c.region,
+          balance: getIndexedCustomerBalance(c),
+          lastInv: index.customerLastInvoiceDate.get(c.id) || 'لم يشترِ أبداً'
+        }))
+        .sort((a, b) => String(a.lastInv).localeCompare(String(b.lastInv)));
+      return {
+        result: {
+          understood: true,
+          intent,
+          title: `العملاء اللي ما اشتروش — ${range.label}`,
+          periodLabel: range.label,
+          summary: rows.length
+            ? `يوجد ${cnt(rows.length, CNT.customer)} ما اشتروش في فترة (${range.label}) — بلا فاتورة بيع مسجلة فيها.`
+            : `كل العملاء اشتروا في فترة (${range.label}).`,
+          table: rows.length ? {
+            headers: ['العميل', 'الهاتف', 'المنطقة', 'المديونية الحالية', 'آخر فاتورة'],
+            rows: rows.slice(0, entities.topK || 25).map(r => [r.name, r.phone || '—', r.region || '—', money(r.balance), r.lastInv])
+          } : undefined,
+          actionLinks: [{ label: 'فتح شاشة العملاء', to: '/customers' }]
+        }
+      };
+    }
+
     case 'late_customers': {
       const today = todayYmd(now);
       const rows = data.customers
@@ -1006,19 +1078,29 @@ export function executeParsedClause(
             daysSince: daysSince ?? 9999
           };
         })
-        .filter(r => r.balance > 0)
-        .sort((a, b) => b.daysSince - a.daysSince || b.balance - a.balance)
+        // C: «مش متأخرين» عكس القائمة: رصيدهم مش مديون، أو آخر حركة
+        // (تحصيل/فاتورة) في آخر 30 يوم — المعيار متقال في الرد.
+        .filter(r => entities.negatedLate
+          ? (r.balance <= 0 || r.daysSince <= 30)
+          : r.balance > 0)
+        .sort((a, b) => entities.negatedLate
+          ? a.daysSince - b.daysSince || b.balance - a.balance
+          : b.daysSince - a.daysSince || b.balance - a.balance)
         .slice(0, entities.topK || 15);
 
       return {
         result: {
           understood: true,
           intent,
-          title: 'العملاء الأكثر تأخراً عن السداد',
+          title: entities.negatedLate ? 'العملاء اللي مش متأخرين' : 'العملاء الأكثر تأخراً عن السداد',
           periodLabel: `حتى تاريخ ${today}`,
-          summary: rows.length
-            ? `يوجد ${cnt(rows.length, { zero: 'لا عملاء لديهم مديونية مفتوحة', one: 'عميل واحد لديه مديونية مفتوحة', two: 'عميلان لديهما مديونية مفتوحة', few: 'عملاء لديهم مديونية مفتوحة', many: 'عميلاً لديهم مديونية مفتوحة' })}، مرتبين حسب أقدم تاريخ آخر تحصيل/فاتورة.`
-            : 'لا توجد مديونيات مفتوحة حالياً.',
+          summary: entities.negatedLate
+            ? (rows.length
+              ? `يوجد ${cnt(rows.length, CNT.customer)} مش متأخرين: رصيدهم صفر/دائن، أو آخر تحصيل/فاتورة لهم في آخر 30 يوم.`
+              : 'كل العملاء المديونين متأخرين حسب آخر تحصيل/فاتورة.')
+            : rows.length
+              ? `يوجد ${cnt(rows.length, { zero: 'لا عملاء لديهم مديونية مفتوحة', one: 'عميل واحد لديه مديونية مفتوحة', two: 'عميلان لديهما مديونية مفتوحة', few: 'عملاء لديهم مديونية مفتوحة', many: 'عميلاً لديهم مديونية مفتوحة' })}، مرتبين حسب أقدم تاريخ آخر تحصيل/فاتورة.`
+              : 'لا توجد مديونيات مفتوحة حالياً.',
           warning: 'لا يوجد حقل تاريخ استحقاق (Due Date) في البرنامج؛ تم الترتيب بناءً على المدة منذ آخر تحصيل مسجل أو آخر فاتورة.',
           table: rows.length
             ? {
@@ -1350,18 +1432,30 @@ export function executeParsedClause(
       };
       const saleTxt = priceText((prodPrice as any).salePrice);
       const buyTxt = priceText((prodPrice as any).purchasePrice);
+      // B8: سعر الشراء رقم تكلفة — محمي بكلمة سر الأرباح زي الربح نفسه.
+      // سؤال صريح عن الشراء/التكلفة وهو مقفول ⇒ بوابة كلمة السر؛ سؤال سعر
+      // عام يعرض البيع بس ويسمّي إن الشراء محمي.
+      const asksPurchase = /(شراء|تكلفه|تكلفة|جاي بكام|واخدينه بكام|سعر الجمله)/.test(clause.normalized || '');
+      if (profitLocked(data, options) && asksPurchase) {
+        const gate = checkProfitGate('product_profit', data, options);
+        if (gate) return { result: { ...gate, intent } };
+      }
+      const buyLocked = profitLocked(data, options);
       return {
         trackedEntity: { type: 'product', id: prodPrice.id, name: prodPrice.name },
         result: {
           understood: true,
           intent,
           title: `سعر الصنف — ${productDisplayName(prodPrice)}`,
-          summary: `سعر ${prodPrice.name}: البيع ${saleTxt} · الشراء ${buyTxt} (للـ${prodPrice.unit || 'وحدة'}). الرصيد الحالي ${qtyFmt(prodPrice.currentStock)} ${prodPrice.unit || 'وحدة'}.`,
+          summary: buyLocked
+            ? `سعر بيع ${prodPrice.name}: ${saleTxt} (للـ${prodPrice.unit || 'وحدة'}). سعر الشراء محمي بكلمة سر الأرباح. الرصيد الحالي ${qtyFmt(prodPrice.currentStock)} ${prodPrice.unit || 'وحدة'}.`
+            : `سعر ${prodPrice.name}: البيع ${saleTxt} · الشراء ${buyTxt} (للـ${prodPrice.unit || 'وحدة'}). الرصيد الحالي ${qtyFmt(prodPrice.currentStock)} ${prodPrice.unit || 'وحدة'}.`,
           stats: [
             { label: 'سعر البيع', value: saleTxt },
-            { label: 'آخر سعر شراء', value: buyTxt },
+            ...(buyLocked ? [] : [{ label: 'آخر سعر شراء', value: buyTxt }]),
             { label: 'الرصيد الحالي', value: `${qtyFmt(prodPrice.currentStock)} ${prodPrice.unit || 'وحدة'}` }
           ],
+          ...(buyLocked ? { requiresProfitUnlock: true } : {}),
           actionLinks: [{ label: 'صفحة المنتجات', to: '/products' }]
         }
       };
@@ -2000,17 +2094,21 @@ export function executeParsedClause(
       const rows = data.products
         .filter(p => {
           if (entities.categoryFilter && p.category !== entities.categoryFilter) return false;
+          // C: «مش ناقصة» = فوق الحد الأدنى، عكس قائمة النواقص.
+          if (entities.negatedLowStock) return p.currentStock > p.minStock;
           if (zeroOnly) return p.currentStock <= 0;
           if (thresh) return matchesThreshold(p.currentStock, thresh);
           return p.currentStock <= p.minStock;
         })
         .sort((a, b) => a.currentStock - b.currentStock);
 
-      const title = zeroOnly
-        ? 'الأصناف التي نفدت من المخزون (رصيدها صفر)'
-        : thresh
-          ? `أصناف مخزونها ${describeThreshold(thresh, 'وحدة')}`
-          : 'نواقص المخزون والأصناف التي قاربت على النفاد';
+      const title = entities.negatedLowStock
+        ? 'الأصناف اللي مش ناقصة (فوق الحد الأدنى)'
+        : zeroOnly
+          ? 'الأصناف التي نفدت من المخزون (رصيدها صفر)'
+          : thresh
+            ? `أصناف مخزونها ${describeThreshold(thresh, 'وحدة')}`
+            : 'نواقص المخزون والأصناف التي قاربت على النفاد';
 
       return {
         result: {
@@ -2022,9 +2120,11 @@ export function executeParsedClause(
             ? zeroOnly
               ? `يوجد ${cnt(rows.length, { zero: 'لا أصناف نفدت', one: 'صنف واحد نفد تماماً', two: 'صنفان نفدا تماماً', few: 'أصناف نفدت تماماً', many: 'صنفاً نفد تماماً' })} (رصيدها صفر في المخزون).`
               : `يوجد ${cnt(rows.length, { zero: 'لا أصناف مطابقة', one: 'صنف واحد مطابق', two: 'صنفان مطابقان', few: 'أصناف مطابقة', many: 'صنفاً مطابقاً' })} لمعيار النواقص.`
-            : zeroOnly
-              ? 'لا توجد أصناف برصيد صفر حالياً.'
-              : 'كل الأصناف في مستوى آمن — لا توجد نواقص حالياً.',
+            : entities.negatedLowStock
+              ? 'مفيش صنف فوق الحد الأدنى حالياً — كل الأصناف ناقصة أو عند الحد.'
+              : zeroOnly
+                ? 'لا توجد أصناف برصيد صفر حالياً.'
+                : 'كل الأصناف في مستوى آمن — لا توجد نواقص حالياً.',
           stats: [{ label: zeroOnly ? 'أصناف نفدت' : 'عدد الأصناف المطابقة', value: String(rows.length), tone: rows.length > 0 ? 'bad' : 'good' }],
           table: rows.length
             ? {
@@ -2206,19 +2306,26 @@ export function executeParsedClause(
         }
       }
 
+      // C: «مش راكدة» = اتباعت في الفترة، عكس قائمة الراكد.
       const stagnant = data.products
-        .filter(p => p.currentStock > 0 && !soldSinceCutoff.has(p.id) && (!entities.categoryFilter || p.category === entities.categoryFilter))
+        .filter(p => p.currentStock > 0
+          && (entities.negatedStagnant ? soldSinceCutoff.has(p.id) : !soldSinceCutoff.has(p.id))
+          && (!entities.categoryFilter || p.category === entities.categoryFilter))
         .sort((a, b) => b.currentStock * b.salePrice - a.currentStock * a.salePrice);
 
       return {
         result: {
           understood: true,
           intent,
-          title: `الأصناف الراكدة (لم تُبع منذ ${cutoffStr} — آخر ${windowDays} يوم)`,
+          title: entities.negatedStagnant ? `الأصناف اللي مش راكدة (اتباعت منذ ${cutoffStr} — آخر ${windowDays} يوم)` : `الأصناف الراكدة (لم تُبع منذ ${cutoffStr} — آخر ${windowDays} يوم)`,
           periodLabel: `منذ ${cutoffStr} حتى الآن`,
-          summary: stagnant.length
-            ? `يوجد ${cnt(stagnant.length, { zero: 'لا أصناف متوفرة', one: 'صنف واحد متوفر', two: 'صنفان متوفران', few: 'أصناف متوفرة', many: 'صنفاً متوفراً' })} بالمخزون ولم يسجل أي فاتورة بيع منذ ${cutoffStr}.`
-            : `جميع الأصناف المتوفرة بالمخزون تحركت بالبيع منذ ${cutoffStr}.`,
+          summary: entities.negatedStagnant
+            ? (stagnant.length
+              ? `يوجد ${cnt(stagnant.length, CNT.product)} مش راكدة — اتباعت منذ ${cutoffStr}.`
+              : `مفيش صنف متوفر اتباع منذ ${cutoffStr}.`)
+            : stagnant.length
+              ? `يوجد ${cnt(stagnant.length, { zero: 'لا أصناف متوفرة', one: 'صنف واحد متوفر', two: 'صنفان متوفران', few: 'أصناف متوفرة', many: 'صنفاً متوفراً' })} بالمخزون ولم يسجل أي فاتورة بيع منذ ${cutoffStr}.`
+              : `جميع الأصناف المتوفرة بالمخزون تحركت بالبيع منذ ${cutoffStr}.`,
           table: stagnant.length
             ? {
                 headers: ['الصنف', 'الرصيد الحالي', 'آخر بيع مسجل', 'قيمة بسعر البيع'],
@@ -2531,18 +2638,22 @@ function mergeCompoundOutcomes(
 /**
  * التنفيذ المتزامن الكامل (يدعم الأسئلة المركبة والسياق)
  */
+const VOCATIVE = '( يا (صاحبي|غالي|معلم|باشا|حبيبي|صديقي|استاذ|دكتور|هندسه|جماعه|رجاله|كابتن|حاج|حجه|مدير|ريس|زعيم|برنس))?';
 const GREETING_PATTERNS: Array<{ re: RegExp; reply: string }> = [
-  { re: /^(السلام عليكم|سلام عليكم|وعليكم السلام|السلام عليكم ورحمه الله( وبركاته)?|سلام)$/, reply: 'وعليكم السلام ورحمة الله وبركاته 🌿 أهلاً بيك، أقدر أساعدك في إيه النهارده؟' },
-  { re: /^(صباح الخير|صباح النور|صباح الفل|صباح الورد|صباحو)$/, reply: 'صباح النور 🌞 يومك سعيد إن شاء الله. تحب تعرف مبيعات أو تحصيلات النهارده؟' },
-  { re: /^(مساء الخير|مساء النور|مساء الفل|مساء الورد)$/, reply: 'مساء النور 🌙 أهلاً بيك. تحب ألخص لك شغل النهارده؟' },
+  // C: النداء («يا أستاذ/يا حاج/يا باشا») جزء من التحية مش سؤال بعدها.
+  { re: new RegExp('^(السلام عليكم|سلام عليكم|وعليكم السلام|السلام عليكم ورحمه الله( وبركاته)?|سلام)' + VOCATIVE + '$'), reply: 'وعليكم السلام ورحمة الله وبركاته 🌿 أهلاً بيك، أقدر أساعدك في إيه النهارده؟' },
+  { re: new RegExp('^(صباح الخير|صباح النور|صباح الفل|صباح الورد|صباحو)' + VOCATIVE + '$'), reply: 'صباح النور 🌞 يومك سعيد إن شاء الله. تحب تعرف مبيعات أو تحصيلات النهارده؟' },
+  { re: new RegExp('^(مساء الخير|مساء النور|مساء الفل|مساء الورد)' + VOCATIVE + '$'), reply: 'مساء النور 🌙 أهلاً بيك. تحب ألخص لك شغل النهارده؟' },
   { re: /^(اهلا|اهلا بيك|اهلا وسهلا|هلا|يا هلا|مرحبا|مرحب|هاي|hello( there)?|hi( there)?|hey|good (morning|evening|afternoon))$/, reply: 'أهلاً وسهلاً بيك 👋 اسألني عن المبيعات أو الأرباح أو المخزون أو أي عميل.' },
   { re: /^(نهارك سعيد|يومك سعيد|مساك الله بالخير|صبحك الله بالخير|اسعد الله صباحك|اسعد الله مساءك)$/, reply: 'أهلاً بيك 🌿 يومك سعيد إن شاء الله. أقدر أساعدك في إيه النهارده؟' },
   { re: /^(السلام عليكم|صباح الخير|مساء الخير|اهلا|مرحبا) (ازيك|عامل ايه|اخبارك ايه|اخبارك)$/, reply: 'وعليكم السلام، الحمد لله تمام 😊 إنت عامل إيه؟ لو محتاج أي رقم من المحل أنا جاهز.' },
   { re: /^(ازيك|ازي حضرتك|عامل ايه|عامله ايه|اخبارك( ايه)?|ايه الاخبار|كيفك|شلونك|عاملين ايه)( يا (صاحبي|غالي|معلم|باشا|حبيبي|صديقي|استاذ|دكتور|هندسه))?$/, reply: 'الحمد لله تمام، شكراً لسؤالك 😊 إنت عامل إيه؟ لو محتاج أي رقم من المحل أنا جاهز.' },
-  { re: /^(شكرا|شكرا ليك|متشكر|تسلم|بارك الله فيك|جزاك الله خيرا|الف شكر)$/, reply: 'العفو، تحت أمرك في أي وقت 🌿' },
-  { re: /^(تمام|كويس|الحمد لله|بخير|تمام الحمد لله)$/, reply: 'الحمد لله دايماً 🌿 لو محتاج أي حاجة من البرنامج قولي.' },
+  { re: new RegExp('^(شكرا|شكرا ليك|متشكر|متشكرين|تسلم|تسلم ايدك|تسلم ايديك|بارك الله فيك|جزاك الله خيرا|الف شكر|شكرا جزيلا)' + VOCATIVE + '$'), reply: 'العفو، تحت أمرك في أي وقت 🌿' },
+  { re: new RegExp('^(انا تمام|انا كويس|انا بخير|تمام|كويس|الحمد لله|بخير|تمام الحمد لله|كويس الحمد لله|بخير الحمد لله|انا تمام الحمد لله|انا كويس الحمد لله)' + VOCATIVE + '$'), reply: 'الحمد لله دايماً 🌿 لو محتاج أي حاجة من البرنامج قولي.' },
   { re: /^(كل سنه وانت طيب|كل سنه وانتي طيبه|كل عام وانت بخير|رمضان كريم|عيد سعيد|عيد مبارك)$/, reply: 'وانت طيب وبخير دايماً 🌿 أقدر أساعدك في إيه النهارده؟' },
-  { re: /^(مع السلامه|سلامات|تصبح على خير|الى اللقاء|باي)$/, reply: 'مع السلامة 👋 يومك سعيد، وأنا موجود وقت ما تحتاجني.' }
+  { re: new RegExp('^(يا صباح الخير|يا مساء الخير|صباح الخير|مساء الخير|صباح الفل|مساء الفل|صباح الورد|مساء الورد|سلام عليكم ورحمه الله( وبركاته)?|السلام عليكم ورحمه الله وبركاته|اهلا بيك|اهلا وسهلا بيك|منور|نورت|نورتنا|حمد الله علي السلامه|حمدلله علي السلامه)' + VOCATIVE + '$'), reply: 'أهلاً بيك، منوّر 🌿 أقدر أساعدك في إيه النهارده؟' },
+  { re: new RegExp('^(ازيك|عامل ايه|اخبارك ايه|اخبار الشغل ايه|ايه الدنيا|الدنيا عامله ايه|عامل ايه النهارده|اخبارك النهارده)' + VOCATIVE + '$'), reply: 'الحمد لله تمام، الشغل ماشي 😊 إنت عامل إيه؟ لو محتاج أي رقم من المحل أنا جاهز.' },
+  { re: new RegExp('^(مع السلامه|سلامات|تصبح علي خير|تصبح على خير|الي اللقاء|الى اللقاء|باي|اشوفك علي خير)' + VOCATIVE + '$'), reply: 'مع السلامة 👋 يومك سعيد، وأنا موجود وقت ما تحتاجني.' }
 ];
 
 function greetingReply(rawText: string, now: Date): AIResult | null {
@@ -2555,7 +2666,8 @@ function greetingReply(rawText: string, now: Date): AIResult | null {
     if (g.re.test(norm)) {
       return {
         understood: true,
-        intent: 'unknown',
+        // C: نوع الرد تحية صريح، مش unknown مفهوم.
+        intent: 'greeting',
         title: 'أهلاً بيك',
         summary: g.reply,
         quickReplies: [
@@ -2569,6 +2681,40 @@ function greetingReply(rawText: string, now: Date): AIResult | null {
   }
   void now;
   return null;
+}
+
+const GREETING_PREFIXES: Array<{ re: RegExp; reply: string }> = [
+  { re: /^(السلام عليكم ورحمه الله وبركاته|السلام عليكم ورحمه الله|السلام عليكم|سلام عليكم ورحمه الله|سلام عليكم|وعليكم السلام)( يا \S+)?\s+/, reply: 'وعليكم السلام ورحمة الله وبركاته 🌿' },
+  { re: /^(يا صباح الخير|صباح الخير|صباح النور|صباح الفل|صباح الورد)( يا \S+)?\s+/, reply: 'صباح النور 🌞' },
+  { re: /^(يا مساء الخير|مساء الخير|مساء النور|مساء الفل|مساء الورد)( يا \S+)?\s+/, reply: 'مساء النور 🌙' },
+  { re: /^(اهلا وسهلا|اهلا بيك|اهلا|مرحبا|يا هلا|هلا)( يا \S+)?\s+/, reply: 'أهلاً وسهلاً بيك 👋' },
+  { re: /^(ازيك|عامل ايه|اخبارك ايه)( يا \S+)?\s+/, reply: 'الحمد لله تمام 😊' }
+];
+
+/** B3: تحية + سؤال — التحية تُرد والسؤال يُجاب، لا واحد يلغي التاني. */
+function splitGreetingPrefix(rawText: string): { reply: string; rest: string } | null {
+  const norm = deepNormalizeArabic(rawText || '')
+    .replace(/[؟?!.,،؛:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  for (const g of GREETING_PREFIXES) {
+    const m = g.re.exec(norm);
+    if (m) {
+      const rest = norm.slice(m[0].length).trim();
+      // باقي كلام حقيقي (مش مجرد نداء) = سؤال بعد التحية
+      if (/^يا\s+\S+$/.test(rest)) return null;
+      if (rest.split(/\s+/).filter(Boolean).length >= 2) return { reply: g.reply, rest };
+      return null;
+    }
+  }
+  return null;
+}
+
+function pendingReAsk(state: ConversationState): string {
+  const pc = state.pendingClarification;
+  if (!pc) return '';
+  const names = pc.candidates.map((c, i) => `${i + 1}. ${c.name}${c.sub ? ` (${c.sub})` : ''}`).join(' — ');
+  return ` ولسه محتاج أعرف قصدك مين: ${names}؟`;
 }
 
 export function runAssistantQuerySync(
@@ -2593,11 +2739,27 @@ export function runAssistantQuerySync(
 
   const greeting = greetingReply(text, now);
   if (greeting) {
+    // B4: التحية ما تمسحش سؤال توضيحي معلّق.
     return {
-      result: greeting,
+      result: { ...greeting, summary: (greeting.summary || '') + pendingReAsk(prevState) },
       nextState: updateConversationState(prevState, {
-        query: text, intent: 'unknown', dateRange: null, entity: undefined, pendingClarification: null
+        query: text, intent: 'greeting', dateRange: null, entity: undefined,
+        pendingClarification: prevState.pendingClarification ?? null
       })
+    };
+  }
+  const greetingPrefix = splitGreetingPrefix(text);
+  if (greetingPrefix) {
+    const inner = runAssistantQuerySync(greetingPrefix.rest, data, options);
+    return {
+      result: {
+        ...inner.result,
+        summary: greetingPrefix.reply + (inner.result.summary ? ` ${inner.result.summary}` : ''),
+        needsClarification: inner.result.needsClarification
+          ? greetingPrefix.reply + ' ' + inner.result.needsClarification
+          : inner.result.needsClarification
+      },
+      nextState: inner.nextState
     };
   }
 
@@ -2653,13 +2815,19 @@ export function runAssistantQuerySync(
   const { finalResult, lastOutcome } = mergeCompoundOutcomes(outcomes, text);
 
   const lastParsed = parsedClauses[parsedClauses.length - 1];
+  // B4: رد غير مفهوم ما يمسحش توضيحًا معلّقًا — يفضل ويتعاد سؤاله.
+  const keepPending = !lastOutcome.pendingClarification && !finalResult.understood
+    && prevState.pendingClarification ? prevState.pendingClarification : null;
   const nextState = updateConversationState(prevState, {
     query: text,
     intent: lastOutcome.result.intent,
     dateRange: lastParsed.dateRange,
     entity: lastOutcome.trackedEntity,
-    pendingClarification: lastOutcome.pendingClarification || null
+    pendingClarification: lastOutcome.pendingClarification || keepPending
   });
+  if (keepPending) {
+    finalResult.needsClarification = ((finalResult.needsClarification || 'مش فاهم قصدك.') + pendingReAsk(prevState)).trim();
+  }
 
   return { result: finalResult, nextState };
 }
@@ -2676,6 +2844,10 @@ export async function runAssistantQueryAsync(
   const prevState = options.state || { recentTurns: [] };
   const text = (rawText || '').trim();
   if (!text) {
+    return runAssistantQuerySync(rawText, data, options);
+  }
+  // B1: مسار الواجهة غير المتزامن يرد على التحيات زي المتزامن بالحرف.
+  if (greetingReply(text, now) || splitGreetingPrefix(text)) {
     return runAssistantQuerySync(rawText, data, options);
   }
 
@@ -2742,13 +2914,18 @@ export async function runAssistantQueryAsync(
 
   const { finalResult, lastOutcome } = mergeCompoundOutcomes(outcomes, text);
   const lastParsed = parsedClauses[parsedClauses.length - 1];
+  const keepPending = !lastOutcome.pendingClarification && !finalResult.understood
+    && prevState.pendingClarification ? prevState.pendingClarification : null;
   const nextState = updateConversationState(prevState, {
     query: text,
     intent: lastOutcome.result.intent,
     dateRange: lastParsed.dateRange,
     entity: lastOutcome.trackedEntity,
-    pendingClarification: lastOutcome.pendingClarification || null
+    pendingClarification: lastOutcome.pendingClarification || keepPending
   });
+  if (keepPending) {
+    finalResult.needsClarification = ((finalResult.needsClarification || 'مش فاهم قصدك.') + pendingReAsk(prevState)).trim();
+  }
 
   // مساعدة TypeScript للتأكد من مطابقة deepNormalizeArabic المصدّرة
   void deepNormalizeArabic;

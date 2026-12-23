@@ -82,13 +82,19 @@ const payload = basePayload();
 let res = db.saveAllData(payload, { internal: true });
 check('حفظ أساسي', res.success === true, JSON.stringify(res));
 
-// R-001/N2-09: قسم فارغ صراحة لا يمسح
+// A3 (1.7.48): [] الصريحة تستبدل بفارغ وتدور كما هي؛ الغياب وحده يُبقي الحالي.
 {
   const p2 = basePayload({ collections: [], returns: [] });
-  const r2 = db.saveAllData(p2, { internal: true, intent: 'import' });
+  const r2 = db.importJson(JSON.stringify(p2), []);
   const loaded = db.loadAllData();
-  check('R-001 قسم [] في الاستيراد يبقي الحالي', (loaded.collections || []).length >= 1,
+  check('A3 قسم [] صريح في الاستيراد يستبدل بفارغ', (loaded.collections || []).length === 0,
     `collections=${(loaded.collections || []).length} res=${JSON.stringify(r2).slice(0, 200)}`);
+  const p3 = basePayload(); delete p3.collections; delete p3.returns;
+  db.importJson(JSON.stringify(basePayload()), []);
+  const before = (db.loadAllData().collections || []).length;
+  db.importJson(JSON.stringify(p3), ['collections', 'returns']);
+  check('A3 قسم غائب في الاستيراد يبقي الحالي', before >= 1 && (db.loadAllData().collections || []).length === before,
+    `before=${before} after=${(db.loadAllData().collections || []).length}`);
 }
 
 // R-031: تاريخ فاسد يُرفض قبل الكتابة
@@ -163,9 +169,9 @@ const backup = require(path.join(ROOT, 'electron/backup.cjs'));
 // ── الإصدار ──
 {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  eq('الإصدار 1.7.46', pkg.version, '1.7.46');
+  eq('الإصدار 1.7.49', pkg.version, '1.7.49');
   const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
-  eq('قفل الإصدار 1.7.46', lock.version, '1.7.46');
+  eq('قفل الإصدار 1.7.49', lock.version, '1.7.49');
 }
 
 console.log(`\nbatch1-acceptance: ${pass} ناجح، ${fail} فاشل`);

@@ -52,14 +52,36 @@ function expandQueryTokensForName(keywords: string[]): string[] {
   return Array.from(out);
 }
 
+// B7: أسماء مركبة تُكتب ملزوقة أو مفصولة (عبدالسلام/عبد السلام، نور الدين/
+// نورالدين، أبو بكر/أبوبكر) — تتوحّد قبل المطابقة في الاتجاهين.
+function mergeCompoundWords(words: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const next = words[i + 1];
+    if (next && (w === 'عبد' || w === 'ابو' || w === 'ابن' || w === 'نور' || w === 'صلاح' || w === 'علاء' || w === 'بهاء' || w === 'ضياء')) {
+      out.push(w + next);
+      i++;
+    } else {
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+const COMMON_NAME_TOKENS = new Set(['عبد', 'محمد', 'احمد', 'علي', 'حسن', 'حسين', 'ابراهيم', 'محمود', 'مصطفي', 'خالد', 'عمر', 'يوسف', 'كريم', 'سامي', 'طارق', 'وليد', 'عمرو', 'اسلام', 'نور', 'الدين', 'ابو', 'ابن', 'سيد', 'رضا', 'حامد', 'عادل', 'اشرف', 'ايمن', 'هاني', 'شريف', 'ماجد', 'نبيل', 'فادي', 'رامي']);
+
 function tokenMatchesCandidateWord(qw: string, cw: string): boolean {
   const qStripped = stripArabicPrefixToken(qw);
   const cStripped = stripArabicPrefixToken(cw);
   if (qw === cw || qStripped === cw || qw === cStripped || qStripped === cStripped) {
     return true;
   }
-  if (qStripped.length >= 3 && cw.startsWith(qStripped)) return true;
-  if (qw.length >= 3 && cw.startsWith(qw)) return true;
+  // بادئة جزئية: ٤ حروف على الأقل، مش اسم كامل شائع (عبد ≠ عبدالسلام)،
+  // ونسبة معقولة من الكلمة (توبس ≈ توبسين، مش أي بداية قصيرة).
+  const prefixOk = (q: string, c: string) =>
+    q.length >= 4 && !COMMON_NAME_TOKENS.has(q) && c.startsWith(q) && q.length / c.length >= 0.55;
+  if (prefixOk(qStripped, cw) || prefixOk(qw, cw) || prefixOk(qStripped, cStripped)) return true;
   return false;
 }
 
@@ -81,6 +103,9 @@ function scoreNamedMatch(
     return { score: 0.99, kind: 'exact' };
   }
 
+  candidateWords = mergeCompoundWords(candidateWords);
+  queryKeywords = mergeCompoundWords(queryKeywords);
+  expandedKeywords = mergeCompoundWords(expandedKeywords);
   const candWithoutAl = candidateWords.map(stripArabicPrefixToken);
   const queryWithoutNums = queryKeywords.filter(k => !/^\d+(?:\.\d+)?$/.test(k));
 
@@ -146,6 +171,12 @@ function scoreNamedMatch(
     }
   }
   if (matchedWords === 0) return null;
+  // C: غلطة إملائية في اسم واحد («احممد») — كلمة السؤال الوحيدة طابقت
+  // كلمة من الاسم بقوة، فده مرشح توضيح مش «كل المديونين». المقام كان
+  // بيقسم على كلمات الاسم كلها فيسقط التطابق.
+  if (queryWithoutNums.length === 1 && matchedWords === 1 && totalSim >= 0.78) {
+    return { score: 0.72 + totalSim * 0.1, kind: 'fuzzy' };
+  }
   const avg = totalSim / Math.max(queryWithoutNums.length || 1, candidateWords.length);
   if (avg >= 0.62) {
     return { score: avg * 0.85, kind: 'fuzzy' };
@@ -167,7 +198,9 @@ function resolveCandidateList<T extends { id: string; name: string }>(
     }
   }
 
-  const closeCompetitors = sorted.filter(m => top.score - m.score <= 0.08 && m.score >= 0.65);
+  // مطابقة تقريبية/جزئية بفارق صغير = توضيح، مش تخمين شخص غلط (B7).
+  const windowSize = top.matchedBy === 'fuzzy' || top.matchedBy === 'partial' ? 0.15 : 0.08;
+  const closeCompetitors = sorted.filter(m => top.score - m.score <= windowSize && m.score >= 0.6);
   if (closeCompetitors.length >= 2) {
     return {
       winner: undefined,
@@ -179,32 +212,88 @@ function resolveCandidateList<T extends { id: string; name: string }>(
   return { winner: top, candidates: sorted.slice(0, 6), ambiguous: false };
 }
 
+const WORD_NUMBERS: Record<string, number> = {
+  صفر: 0, واحد: 1, واحده: 1, اتنين: 2, اثنين: 2, تلاته: 3, ثلاثه: 3, اربعه: 4, اربع: 4,
+  خمسه: 5, خمس: 5, سته: 6, ست: 6, سبعه: 7, سبع: 7, تمانيه: 8, ثمانيه: 8, تمان: 8,
+  تسعه: 9, تسع: 9, عشره: 10, عشر: 10, حداشر: 11, اتناشر: 12, تلتاشر: 13, اربعتاشر: 14,
+  خمستاشر: 15, ستاشر: 16, سبعتاشر: 17, تمنتاشر: 18, تسعتاشر: 19,
+  عشرين: 20, تلاتين: 30, ثلاثين: 30, اربعين: 40, خمسين: 50, ستين: 60, سبعين: 70, تمانين: 80, تسعين: 90,
+  ميه: 100, مائه: 100, ميتين: 200, مائتين: 200, تلتميه: 300, ثلاثمائه: 300, اربعمية: 400, اربعميه: 400, اربعمائه: 400,
+  خمسميه: 500, خمسمائه: 500, ستميه: 600, سبعميه: 700, تمنميه: 800, تسعميه: 900
+};
+
+/** يقرا رقمًا مكتوبًا بالكلمات من بداية النص: «خمسة آلاف وخمسمية» = 5500. */
+function parseWordNumber(text: string): number | null {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  let total = 0;
+  let group = 0;
+  let consumed = false;
+  for (const rawTok of tokens) {
+    // C (1.7.49): «الألف» و«الخمسمية» و«بالألف» — الـ/بال مش جزء من الرقم.
+    const tok = rawTok.replace(/^و/, '').replace(/^(?:بال|كال|ال)(?=\S{2,})/, '');
+    if (tok === '' || rawTok === 'و') continue;
+    if (/^\d+(?:\.\d+)?$/.test(tok)) { group += Number(tok); consumed = true; continue; }
+    if (tok === 'الف' || tok === 'الاف' || tok === 'ألف') {
+      total += (group || 1) * 1000; group = 0; consumed = true; continue;
+    }
+    if (tok === 'الفين') { total += 2000; consumed = true; continue; }
+    if (tok === 'مليون') { total += (group || 1) * 1000000; group = 0; consumed = true; continue; }
+    if (tok === 'مليونين') { total += 2000000; consumed = true; continue; }
+    if (tok in WORD_NUMBERS) { group += WORD_NUMBERS[tok]; consumed = true; continue; }
+    break;
+  }
+  return consumed ? total + group : null;
+}
+
 function extractThresholdFilter(n: string): EntityExtractionResult['thresholdAmount'] {
-  // تجنب تفسير التواريخ أو ساعات محددة كحدود مالية
   const sanitized = n
     .replace(/\b\d{4}-\d{1,2}-\d{1,2}\b/g, ' ')
     .replace(/\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b/g, ' ');
 
-  const betweenMatch = /من\s+(\d+(?:\.\d+)?)\s+(?:الي|ل|لحد|حتي)\s+(\d+(?:\.\d+)?)(?:\s*(?:جنيه|ج|وحده|عبوه))?/.exec(sanitized);
-  if (betweenMatch) {
-    const a = Number(betweenMatch[1]);
-    const b = Number(betweenMatch[2]);
-    if (Number.isFinite(a) && Number.isFinite(b)) {
+  const numAfter = (re: RegExp): number | null => {
+    const m = re.exec(sanitized);
+    if (!m) return null;
+    return parseWordNumber(sanitized.slice(m.index + m[0].length));
+  };
+
+  // بين رقمين (أرقام أو كلمات)
+  const betweenMatch = /من\s+(.+?)\s+(?:الي|لحد|حتي|ل)\s+(.+?)(?:\s*(?:جنيه|ج|وحده|عبوه))?(?:\s|$)/.exec(sanitized);
+  if (betweenMatch && !/من غير/.test(sanitized.slice(Math.max(0, betweenMatch.index - 2), betweenMatch.index + 6))) {
+    const a = parseWordNumber(betweenMatch[1]);
+    const b = parseWordNumber(betweenMatch[2]);
+    if (a !== null && b !== null && a !== b) {
       return { operator: 'between', min: Math.min(a, b), max: Math.max(a, b) };
     }
   }
 
-  const gtMatch = /(?:اكتر|اكثر|اكبر|اعلي|ازيد|فوق)\s*(?:من)?\s*(\d+(?:\.\d+)?)/.exec(sanitized);
-  if (gtMatch) {
-    const v = Number(gtMatch[1]);
-    if (Number.isFinite(v)) return { operator: 'gt', min: v };
+  // ≥ قبل > («مش أقل من» و«ألف أو أكتر» حدود شاملة)
+  let v = numAfter(/(?:مش اقل من|لا يقل عن|علي الاقل|اكتر من او يساوي|اكبر من او يساوي|اعلي من او يساوي|>=)\s*/);
+  if (v !== null) return { operator: 'gte', min: v };
+  v = numAfter(/(?:مش اكتر من|لا يزيد عن|علي الاكثر|اقل من او يساوي|اصغر من او يساوي|<=)\s*/);
+  if (v !== null) return { operator: 'lte', max: v };
+
+  // صيغة لاحقة: «عليه ألف جنيه أو أكتر» / «٥٠٠ أو أقل»
+  const suffix = /(.+?)\s+(?:جنيه\s+)?او\s+(اكتر|اكثر|ازيد|اقل)(?:\s|$)/.exec(sanitized);
+  if (suffix) {
+    const words = suffix[1].trim().split(/\s+/);
+    for (let start = Math.max(0, words.length - 5); start < words.length; start++) {
+      const parsed = parseWordNumber(words.slice(start).join(' '));
+      if (parsed !== null && parsed > 0) {
+        return suffix[2] === 'اقل' ? { operator: 'lte', max: parsed } : { operator: 'gte', min: parsed };
+      }
+    }
   }
 
-  const ltMatch = /(?:اقل|تحت|اصغر)\s*(?:من)?\s*(\d+(?:\.\d+)?)/.exec(sanitized);
-  if (ltMatch) {
-    const v = Number(ltMatch[1]);
-    if (Number.isFinite(v)) return { operator: 'lt', max: v };
+  // C: «أكتر 3 عملاء» ترتيب (Top-K) مش حد مالي أكبر من 3 — الرقم اللي
+  // بعده اسم جمع معدود (عملاء/أصناف/عميل/صنف) من غير «من» مش threshold.
+  v = numAfter(/(?:اكتر|اكثر|اكبر|اعلي|ازيد|فوق)\s+من\s*/);
+  if (v !== null) return { operator: 'gt', min: v };
+  if (!/(?:اكتر|اكثر|اكبر|اعلي|ازيد)\s+\d{1,2}\s+(?:عملاء|زباين|اصناف|منتجات|عميل|صنف|منتج|زبون|مندوبين)(?=\s|$)/.test(sanitized)) {
+    v = numAfter(/(?:اكتر|اكثر|اكبر|اعلي|ازيد|فوق)\s*/);
+    if (v !== null) return { operator: 'gt', min: v };
   }
+  v = numAfter(/(?:اقل|تحت|اصغر)\s*(?:من)?\s*/);
+  if (v !== null) return { operator: 'lt', max: v };
 
   return undefined;
 }
@@ -212,15 +301,31 @@ function extractThresholdFilter(n: string): EntityExtractionResult['thresholdAmo
 export function extractEntities(rawText: string, index: AIIndex): EntityExtractionResult {
   const n = deepNormalizeArabic(rawText);
 
+  // نفي المديونية قبل الاستثناء: «من غير مديونية» مش استثناء عميل.
+  const negatedDebt = /(مش عليهم فلوس|مش عليه فلوس|مش عليها فلوس|من غير مديونيه|بدون مديونيه|مش مديونين|مش مديون|مفيش عليهم فلوس|مفيش عليهم مديونيه|اللي مش عليهم|عملاء بلا مديونيه|بلا ديون|من غير ديون)/.test(n);
+
   let mainText = n;
   let exclusionText = '';
   const exclMatch = /(?:^|\s)(ما عدا|ماعدا|باستثناء|بدون|من غير|غير)\s+(.+)$/.exec(n);
-  if (exclMatch) {
+  if (exclMatch && !/^(مديونيه|ديون|فلوس|خصم|رصيد|مخزون)/.test(exclMatch[2].trim())) {
     mainText = n.slice(0, exclMatch.index).trim();
     exclusionText = exclMatch[2].trim();
   }
 
   const rawKeywords = extractContentKeywords(mainText);
+  // C: «علي» كلمة وقف (حرف جر) فبتتشال من الكلمات المفتاحية، وهي نص
+  // اسم «أحمد علي» — الاسم الكامل كان بيبقى غامض. أي كلمة من النص هي
+  // كلمة في اسم مسجل (عميل/مندوب/صنف) ترجع للبحث.
+  {
+    const nameWords = new Set<string>();
+    for (const e of [...index.customers, ...index.representatives, ...index.products]) {
+      for (const w of e.words) nameWords.add(w);
+    }
+    for (const tok of mainText.split(/\s+/)) {
+      const bare = tok.replace(/^و/, '');
+      if (bare && nameWords.has(bare) && !rawKeywords.includes(bare)) rawKeywords.push(bare);
+    }
+  }
   const contentKeywords = rawKeywords.filter(k => !/^\d+(?:\.\d+)?$/.test(k));
   const expandedKeywords = expandQueryTokensForName(contentKeywords);
   const phoneTokens = mainText.match(/\b0\d{7,11}\b/g) || [];
@@ -231,7 +336,10 @@ export function extractEntities(rawText: string, index: AIIndex): EntityExtracti
   for (const c of index.customers) {
     for (const rw of c.regionWords) knownRegionWords.add(rw);
   }
-  const personNameKeywords = contentKeywords.filter(k => !knownRegionWords.has(stripArabicPrefixToken(k)) && !knownRegionWords.has(k));
+  // C: «عميل اسمه أحمد» و«طب وأحمد علي» — كلمات التقديم والمتابعة مش
+  // جزء من الاسم، وكانت بتمنع المطابقة فالسؤال يقع على كل المديونين.
+  const NAME_FILLER = new Set(['عميل', 'العميل', 'زبون', 'الزبون', 'اسمه', 'اسمها', 'اسم', 'طب', 'طيب', 'طاب', 'قصدي', 'اقصد', 'يعني']);
+  const personNameKeywords = contentKeywords.filter(k => !NAME_FILLER.has(k) && !knownRegionWords.has(stripArabicPrefixToken(k)) && !knownRegionWords.has(k));
   const personSearchKeywords = personNameKeywords.length > 0 ? personNameKeywords : contentKeywords;
   const personExpanded = expandQueryTokensForName(personSearchKeywords);
 
@@ -288,7 +396,7 @@ export function extractEntities(rawText: string, index: AIIndex): EntityExtracti
       let score = res.score;
       // تمييز المنطقة إذا ذُكرت في السؤال ("أحمد اللي في بنها")
       if (entry.regionWords.length > 0 && contentKeywords.some(k => entry.regionWords.includes(stripArabicPrefixToken(k)) || entry.regionWords.includes(k))) {
-        score = Math.min(0.99, score + 0.16);
+        score = Math.min(1.02, score + 0.28); // المنطقة حسم صريح: فوق سقف الاسم وحده وبفارق أكبر من نافذة الغموض
       }
       customerMatches.push({ item: entry.raw, score, matchedBy: res.kind });
     }
@@ -299,7 +407,7 @@ export function extractEntities(rawText: string, index: AIIndex): EntityExtracti
       if (res) {
         let score = res.score;
         if (entry.regionWords.length > 0 && contentKeywords.some(k => entry.regionWords.includes(stripArabicPrefixToken(k)) || entry.regionWords.includes(k))) {
-          score = Math.min(0.96, score + 0.16);
+          score = Math.min(1.0, score + 0.28);
         }
         customerMatches.push({ item: entry.raw, score, matchedBy: res.kind });
       }
@@ -414,6 +522,12 @@ export function extractEntities(rawText: string, index: AIIndex): EntityExtracti
   let topK: number | undefined;
   const topMatch = /(?:اكتر|اكثر|اعلي|افضل|اول|اهم|اقل)\s+(\d{1,2})\b(?!\s*(?:يوم|ايام|اسبوع|اسابيع|شهر|شهور))/.exec(n);
   if (topMatch) topK = Math.min(50, Math.max(1, Number(topMatch[1])));
+  // C: المثنى ترتيب برضه — «أكتر عميلين/صنفين» يعني 2.
+  if (topK === undefined && /(?:اكتر|اكثر|اعلي|افضل|اكبر)\s+(?:عميلين|زبونين|صنفين|منتجين|مندوبين)(?=\s|$)/.test(n)) topK = 2;
+  if (topK === undefined) {
+    const wordTop = /(?:اكتر|اكثر|اعلي|افضل|اول)\s+(اتنين|تلاته|اربعه|خمسه|سته|سبعه|تمانيه|تسعه|عشره)\s+(?:عملاء|زباين|اصناف|منتجات)/.exec(n);
+    if (wordTop) topK = WORD_NUMBERS[wordTop[1]] || undefined;
+  }
 
   const thresholdAmount = extractThresholdFilter(n);
   const zeroStockOnly = /(رصيده صفر|رصيدها صفر|رصيدهم صفر|خلصت|نفدت|صفر في المخزن|متبقي 0|اللي خلص|بدون رصيد|من غير رصيد|مفيش رصيد|بدون مخزون|رصيد صفر|مفيش عندي بضاعه|مفيش بضاعه|مفيش عندي حاجه|مفيش حاجه في المخزن)/.test(n);
@@ -469,6 +583,10 @@ export function extractEntities(rawText: string, index: AIIndex): EntityExtracti
     excludedRep,
     excludedTextHints,
     negatedDiscount,
+    negatedDebt,
+    negatedStagnant: /(?:مش|غير|ليست|ليس)\s+(?:راكد|راكده|راكدين)/.test(n),
+    negatedLate: /(?:مش|غير)\s+(?:متاخر|متاخرين|متاخره)/.test(n),
+    negatedLowStock: /(?:مش|غير)\s+(?:ناقص|ناقصه|نواقص)/.test(n),
     topK,
     thresholdAmount,
     categoryFilter,

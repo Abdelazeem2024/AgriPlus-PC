@@ -27,10 +27,12 @@ export function createEmptyConversationState(): ConversationState {
 const FOLLOWUP_PREFIX_RE = /^(طب|طيب|طيب و|طب و|و|اوك|طاب|وكمان|طب وال|وال|امال|ايه رايك|نفس)(?=\s|$)/;
 
 function pickOrdinalCandidate(normalized: string, count: number): number | null {
-  if (/^(الاول|الاولاني|رقم 1|1)$/.test(normalized)) return 0;
-  if (count >= 2 && /^(التاني|الثاني|رقم 2|2)$/.test(normalized)) return 1;
-  if (count >= 3 && /^(التالت|الثالث|رقم 3|3)$/.test(normalized)) return 2;
-  if (count >= 4 && /^(الرابع|رقم 4|4)$/.test(normalized)) return 3;
+  // C: «لا التاني» و«قصدي التاني» اختيار برضه — النفي/التصحيح قبل الرقم.
+  const n = normalized.replace(/^(?:لا|لأ|مش|قصدي|اقصد|يعني|طب|طيب)\s+/, '').trim();
+  if (/^(الاول|الاولاني|رقم 1|1)$/.test(n)) return 0;
+  if (count >= 2 && /^(التاني|الثاني|رقم 2|2)$/.test(n)) return 1;
+  if (count >= 3 && /^(التالت|الثالث|رقم 3|3)$/.test(n)) return 2;
+  if (count >= 4 && /^(الرابع|رقم 4|4)$/.test(n)) return 3;
   return null;
 }
 
@@ -68,15 +70,18 @@ export function resolveContextualFollowUp(
     }
 
     // أو هل كتب/اختار جزءاً يطابق اسم المرشح أو منطقته/شركته (sub) بوضوح؟
-    const kws = extractContentKeywords(rawText);
+    // C: تصحيح الاسم («لا قصدي أحمد علي») — مقدمة التصحيح مش جزء من الاسم.
+    const correctedText = rawText.replace(/^(?:لا|لأ|مش|قصدي|اقصد|يعني|طب|طيب)[\s،,]+/i, '').trim() || rawText;
+    const kws = extractContentKeywords(correctedText);
     const matching = pc.candidates.filter(cand => {
       const cn = deepNormalizeArabic(cand.name);
       const cs = deepNormalizeArabic(cand.sub || '');
       const fullCand = `${cn} ${cs}`.trim();
+      const cnText = deepNormalizeArabic(correctedText);
       return (
-        cn === n ||
-        (cs && cs === n) ||
-        fullCand.includes(n) ||
+        cn === cnText ||
+        (cs && cs === cnText) ||
+        (cnText.length >= 3 && fullCand.includes(cnText)) ||
         (kws.length > 0 && kws.every(k => fullCand.includes(k)))
       );
     });
@@ -87,6 +92,32 @@ export function resolveContextualFollowUp(
         forcedDateRange: pc.dateRange,
         clearPending: true
       };
+    }
+
+    // C: تصحيح بغلطة إملائية («أحمد محمود» قصدها أحمد محمد) — أقرب
+    // مرشح بوضوح وحده، وإلا يفضل السؤال معلّق.
+    if (matching.length === 0 && kws.length > 0) {
+      const scored = pc.candidates.map(cand => {
+        const candWords = deepNormalizeArabic(cand.name).split(' ');
+        let sim = 0;
+        for (const kw of kws) {
+          let best = 0;
+          for (const cw of candWords) {
+            const common = [...kw].filter((ch, i) => cw[i] === ch).length;
+            best = Math.max(best, common / Math.max(kw.length, cw.length));
+          }
+          sim += best;
+        }
+        return { cand, sim: sim / kws.length };
+      }).sort((a, b) => b.sim - a.sim);
+      if (scored[0] && scored[0].sim >= 0.75 && (!scored[1] || scored[0].sim - scored[1].sim >= 0.12)) {
+        return {
+          rewrittenQuery: `${pc.originalQuery} ${scored[0].cand.name}`.trim(),
+          forcedIntent: pc.intent,
+          forcedDateRange: pc.dateRange,
+          clearPending: true
+        };
+      }
     }
 
     // لو السؤال الجديد واضح ومستقل تماماً ولا يحاول اختيار مرشح، نتجاوزه ولا نُقحم المرشح القديم
@@ -141,7 +172,7 @@ export function resolveContextualFollowUp(
   if (
     temporalOnly.dateRange &&
     looksShortFollowUp &&
-    (parsed.intent === 'unknown' || parsed.confidence < 0.55) &&
+    (parsed.intent === 'unknown' || parsed.confidence < 0.8 || parsed.intent === state.lastIntent) &&
     !parsed.entities.customer &&
     !parsed.entities.product &&
     !parsed.entities.representative
@@ -152,6 +183,38 @@ export function resolveContextualFollowUp(
       forcedIntent: state.lastIntent,
       forcedDateRange: temporalOnly.dateRange
     };
+  }
+
+  // C: متابعة متسلسلة بلا ضمير — «وآخر تحصيل؟» بعد سؤال عن عميل
+  // ترث العميل، وضمائر الصنف («سعره/ربحه/حركته») ترث آخر صنف.
+  if (state.lastEntity && tokens.length <= 6
+    && !parsed.entities.customer && !parsed.entities.representative && !parsed.entities.product) {
+    const last = state.lastEntity;
+    if (last.type === 'customer') {
+      if (/(اخر تحصيل|اخر سداد|اخر دفع)/.test(n)) {
+        return { rewrittenQuery: `آخر تحصيل ${last.name}`, forcedIntent: 'customer_last_collection', forcedDateRange: null };
+      }
+      if (/(اخر فاتوره)/.test(n)) {
+        return { rewrittenQuery: `آخر فاتورة ${last.name}`, forcedIntent: 'customer_last_invoice', forcedDateRange: null };
+      }
+      if (/(كشف حساب|كشف حسابه|تعاملاته)/.test(n)) {
+        return { rewrittenQuery: `كشف حساب ${last.name}`, forcedIntent: 'customer_transactions', forcedDateRange: parsed.dateRange ?? state.lastDateRange ?? null };
+      }
+    }
+    if (last.type === 'product') {
+      if (/(سعره|سعرها|تمنه|ثمنه|بكام)/.test(n)) {
+        return { rewrittenQuery: `سعر ${last.name} كام؟`, forcedIntent: 'product_price', forcedDateRange: null };
+      }
+      if (/(ربحه|ربحها|مكسبه|بيكسب كام)/.test(n)) {
+        return { rewrittenQuery: `ربح ${last.name}`, forcedIntent: 'product_profit', forcedDateRange: parsed.dateRange ?? state.lastDateRange ?? null };
+      }
+      if (/(حركته|حركتها|حركه)/.test(n)) {
+        return { rewrittenQuery: `حركة صنف ${last.name}`, forcedIntent: 'product_movements', forcedDateRange: parsed.dateRange ?? state.lastDateRange ?? null };
+      }
+      if (/(رصيده|رصيدها|مخزونه|عندنا منه كام)/.test(n)) {
+        return { rewrittenQuery: `رصيد ${last.name}`, forcedIntent: 'product_stock', forcedDateRange: null };
+      }
+    }
   }
 
   // 4) متابعة مقياس آخر على نفس الكيان ("طب آخر فاتورة له؟"، "طب كشف حسابه؟"، "طب مديونيته؟")
@@ -168,8 +231,18 @@ export function resolveContextualFollowUp(
     };
   }
 
+  // 3ب) فترة + كيان جديد في متابعة قصيرة: النية تفضل، الفترة والكيان يتبدلوا.
+  if (temporalOnly.dateRange && looksShortFollowUp
+    && (parsed.entities.customer || parsed.entities.product || parsed.entities.representative)) {
+    return {
+      rewrittenQuery: rawText,
+      forcedIntent: state.lastIntent,
+      forcedDateRange: temporalOnly.dateRange
+    };
+  }
+
   // 5) تبديل الكيان على نفس نوع السؤال ("طب ومحمد؟"، "طب وسوبر كاب؟")
-  if (looksShortFollowUp && parsed.intent === 'unknown') {
+  if (looksShortFollowUp && (parsed.intent === 'unknown' || parsed.confidence < 0.7 || parsed.intent === state.lastIntent)) {
     const ent = extractEntities(rawText, index);
     if (ent.customer || ent.representative || ent.product) {
       return {
@@ -204,10 +277,10 @@ export function updateConversationState(
   ];
 
   return {
-    lastIntent: update.intent !== 'unknown' ? update.intent : prev.lastIntent,
+    lastIntent: update.intent !== 'unknown' && update.intent !== 'greeting' ? update.intent : prev.lastIntent,
     lastDateRange: update.dateRange ?? prev.lastDateRange ?? null,
     lastEntity: update.entity ?? prev.lastEntity,
-    pendingClarification: update.pendingClarification ?? null,
+    pendingClarification: 'pendingClarification' in update ? (update.pendingClarification ?? null) : (prev.pendingClarification ?? null),
     recentTurns
   };
 }

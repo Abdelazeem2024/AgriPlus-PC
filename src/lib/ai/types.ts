@@ -39,6 +39,8 @@ export type IntentType =
   | 'product_movements'
   | 'inventory_valuation'
   | 'operational_help'
+  | 'inactive_customers'
+  | 'greeting'
   | 'unsupported_feature'
   | 'unknown';
 
@@ -88,6 +90,10 @@ export interface EntityExtractionResult {
   excludedRep?: Representative;
   excludedTextHints: string[];
   negatedDiscount?: 'before_discount' | 'after_discount';
+  negatedDebt?: boolean;
+  negatedStagnant?: boolean;
+  negatedLate?: boolean;
+  negatedLowStock?: boolean;
   topK?: number;
   thresholdAmount?: ThresholdFilter;
   categoryFilter?: string;

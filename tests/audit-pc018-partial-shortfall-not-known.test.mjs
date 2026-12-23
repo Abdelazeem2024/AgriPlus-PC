@@ -6,6 +6,9 @@
  * الصواب: سطر الفاتورة `stockShortfall = 3` · `costEstimated = true` · `costUnknown = true` ·
  * `unknownQty = 3` — يعني السطر مش معروف، والربح ما يتعرضش كرقم مؤكد.
  * قبل الإصلاح: `costAtSale = 100` و`costEstimated = false` و`costUnknown = false` — «ربح مؤكد» وهمي.
+ * 1.7.49 (A1): السطر بيتقسم — الجزء المعروف ٢ ربحه المؤكد ٢٠٠ (٢×١٠٠) يفضل،
+ * والجزء المجهول ٣ وحده يتعدّ مجهولاً بمبيعات ٦٠٠، مش تقديراً مخترعاً من
+ * باقي متوسط الجزء المعروف، ومش السطر كله مجهولاً زي قبل A1.
  */
 process.env.AGRI_SRC = process.env.AGRI_SRC || new URL('..', import.meta.url).pathname;
 const { boot } = await import('./helpers/repro/_harness.mjs');
@@ -80,7 +83,7 @@ const line = ((data.invoices || [])[0]?.items || [])[0] || {};
 const summary = getProfitSummary(data.invoices || [], data.returns || [], data.products || []);
 console.log(JSON.stringify({
   'السطر': { costAtSale: line.costAtSale, costEstimated: line.costEstimated, costUnknown: line.costUnknown, stockShortfall: line.stockShortfall, unknownQty: line.unknownQty },
-  'الربح': { sales: summary.sales, cost: summary.cost, unknownCostLines: summary.unknownCostLines, knownNetProfit: summary.knownNetProfit }
+  'الربح': { sales: summary.sales, cost: summary.cost, unknownCostLines: summary.unknownCostLines, unknownCostSales: summary.unknownCostSales, estimatedCostLines: summary.estimatedCostLines, knownNetProfit: summary.knownNetProfit }
 }, null, 1));
 
 let pass = 0, fail = 0;
@@ -91,6 +94,10 @@ eq('٣) وموسوم «تكلفة غير معروفة»', line.costUnknown === t
 eq('٤) وكمية المجهول ٣', Number(line.unknownQty || 0), 3);
 eq('٥) والقارئ بيقرأه مجهول', isLineCostUnknown(line), true);
 eq('٦) والربح ما بيعرضش رقم مؤكد للسطر ده', Number(summary.unknownCostLines || 0) >= 1, true);
+eq('٧) A1: مبيعات الجزء المجهول وحده ٦٠٠ (٣×٢٠٠)', Number(summary.unknownCostSales || 0), 600);
+eq('٨) A1: ربح الجزء المعروف المؤكد ٢٠٠ (٢×١٠٠)', Number(summary.knownNetProfit || 0), 200);
+eq('٩) A1: مافيش تقدير مخترع للجزء المجهول', Number(summary.estimatedCostLines || 0), 0);
+eq('١٠) A1: التكلفة المقيَّمة هي المعروفة بس ٢٠٠', Number(summary.cost || 0), 200);
 assert.equal(fail, 0, 'في فحوصات فاشلة');
 console.log(`\nالنتيجة: ${pass} ناجح · ${fail} فاشل`);
 process.exit(fail ? 1 : 0);

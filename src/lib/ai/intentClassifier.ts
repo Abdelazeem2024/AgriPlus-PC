@@ -120,7 +120,12 @@ export function classifyClause(rawClause: string, index: AIIndex, now: Date = ne
     };
   }
 
-  for (const u of UNSUPPORTED_PATTERNS) {
+  // الخزنة قبل المصروفات («الخزنة فيها كام بعد المصروفات» سؤال خزنة)،
+  // والمصروفات ما تخطفش سؤال ربح («صافي الربح بعد المصروفات» سؤال ربح).
+  const orderedUnsupported = [...UNSUPPORTED_PATTERNS].sort((a, b) =>
+    (a.topic === 'treasury' ? -1 : 0) - (b.topic === 'treasury' ? -1 : 0));
+  for (const u of orderedUnsupported) {
+    if (u.topic === 'expenses' && /(ربح|ارباح|مكسب|كسبنا|كسبت)/.test(normalized)) continue;
     if (u.regex.test(normalized)) {
       return {
         raw: rawClause,
@@ -202,7 +207,8 @@ export function classifyClause(rawClause: string, index: AIIndex, now: Date = ne
   const isTemporalLastPhrase = /(?:^|\s)اخر\s+(?:\d+|يوم|يومين|ايام|اسبوع|اسبوعين|اسابيع|شهر|شهرين|شهور|اشهر|سنه|سنين|اعوام)(?=\s|$)/.test(normalized);
   const hasRealLastItem = !isTemporalLastPhrase && (has('last_item') || /(اخر فاتوره|اخر تحصيل|اخر معامله|اخر دفع|اخر سداد)/.test(normalized));
 
-  const isPurchaseReceiptPhrase = has('purchases') && /(مشتريات|شراء|مورد|موردين|استلام|استلمت|توريد)/.test(normalized);
+  // C: «اشترينا بكام» مشتريات المحل من الموردين، مش مبيعات للعملاء.
+  const isPurchaseReceiptPhrase = has('purchases') && /(مشتريات|شراء|مورد|موردين|استلام|استلمت|توريد|اشترينا|اشتريت|مشترياتنا)/.test(normalized);
 
   // --- الفواتير المحددة ---
   if (entities.invoice || entities.invoiceNumberQuery) {
@@ -214,6 +220,25 @@ export function classifyClause(rawClause: string, index: AIIndex, now: Date = ne
     } else if (!hasRepSignal) {
       add('last_invoice', 17 + hit('sales'));
     }
+  }
+
+  // C: نفي صريح مع بديل مطلوب — «مش عايز الأرباح عايز المبيعات»:
+  // البديل اللي بعد «عايز» التانية هو النية، والمنفي بيخرج خالص.
+  const negatedWanted = /(?:مش عايز|مش عاوز|لا اريد|مش محتاج|مش عايزه)\s+[^؟?]*?(?:عايز|عاوز|محتاج|اريد)\s+(المبيعات|مبيعات|الارباح|ارباح|التحصيلات|تحصيلات|المشتريات|مشتريات|المرتجعات|مرتجعات)/.exec(normalized);
+  if (negatedWanted) {
+    const wanted = negatedWanted[1];
+    if (/مبيعات/.test(wanted)) add('sales_summary', 30);
+    else if (/ارباح/.test(wanted)) add('profit_summary', 30);
+    else if (/تحصيلات/.test(wanted)) add('collections_summary', 30);
+    else if (/مشتريات/.test(wanted)) add('purchases_summary', 30);
+    else if (/مرتجعات/.test(wanted)) add('returns_summary', 30);
+  }
+
+  // C: «مين العملاء اللي ما اشتروش الشهر ده؟» — اللي ما اشتراش في
+  // الفترة، مش ملخص مبيعات ومش متأخرين سداد.
+  if (/(ما اشتروش|ماشتروش|مش بيشتروا|ما اشتراش|لم يشتروا|ما اشترتش|مشتراش|ما جابش بضاعه)/.test(normalized)
+    && (has('customers') || /^مين/.test(normalized) || pluralCustomers)) {
+    add('inactive_customers', 30);
   }
 
   // --- الأرباح ---
@@ -230,7 +255,7 @@ export function classifyClause(rawClause: string, index: AIIndex, now: Date = ne
   if (hasProductSignal && /(?:^|\s)(خصم|خصومات|الخصم|الخصومات)(?=\s|$)/.test(normalized)) {
     add('product_discount', 21);
   }
-  if (has('profit')) {
+  if (has('profit') && !negatedWanted) {
     if (comparisonPair || has('comparison')) {
       add('profit_comparison', 14 + hit('profit'));
     } else if (has('ranking_top') && (has('stock') || /(?:^|\s)(منتج|منتجات|صنف|اصناف)(?=\s|$)/.test(normalized))) {
@@ -367,6 +392,9 @@ export function classifyClause(rawClause: string, index: AIIndex, now: Date = ne
     }
   }
 
+  // نفي المديونية: «اللي مش عليهم فلوس» قائمة عملاء بلا دين، مش مديونين.
+  if ((entities as any).negatedDebt) add('customers_with_debt', 18);
+
   // --- العملاء والمديونيات (A2 & A7) ---
   if (has('ranking_top') && has('customers') && !has('debt') && !has('profit') && !/(عليه|عليهم|فلوس|مديون|مديونيه)/.test(normalized)) {
     add('top_customers', 14);
@@ -374,11 +402,16 @@ export function classifyClause(rawClause: string, index: AIIndex, now: Date = ne
   if ((has('ranking_top') && (has('debt') || /(عليه|فلوس|مديون|مديونيه)/.test(normalized))) && !hasCustomerSignal) {
     add('customers_with_debt', 17);
   }
+  // C: جمع صريح + حد/مديونية = قائمة، حتى لو اسم عميل اتطابق بالغلط
+  // («العملاء اللي عليهم أكتر من ألف» كانت بتجاوب بعميل واحد).
+  const pluralDebtList = pluralCustomers && (Boolean(entities.thresholdAmount) || has('debt')
+    || /(عليهم|مديون|مديونيه|فلوس)/.test(normalized));
+  if (pluralDebtList) add('customers_with_debt', 24);
 
   if (hasCustomerSignal) {
     if (/(كشف حساب|تعاملات|سجل|فواتير وتحصلات|تاريخ تعامل)/.test(normalized)) {
       add('customer_transactions', 15);
-    } else if (!hasRealLastItem && (has('debt') || DEBT_STYLE_RE.test(normalized) || BALANCE_QUESTION_RE.test(normalized) || tokens.length <= 4)) {
+    } else if (!pluralDebtList && !hasRealLastItem && (has('debt') || DEBT_STYLE_RE.test(normalized) || BALANCE_QUESTION_RE.test(normalized) || tokens.length <= 4)) {
       add('customer_debt', 13);
     }
     // قرار ١١ ديسمبر (تودو المساعد): **مفيش سقوط على نية قريبة**. كان هنا فرع افتراضي

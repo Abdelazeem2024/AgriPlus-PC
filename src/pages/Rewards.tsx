@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Gift, Copy, Check, MessageCircle, Users, UserPlus, Trophy, Sparkles } from 'lucide-react';
 import { useApp } from '../store/AppContext';
+import { notifyUiPreferencesChanged } from '../lib/uiPreferencesSync';
 
 const CONTACT_PHONE = '01037235921';
 
@@ -33,7 +34,7 @@ function storedInviteCode(): string {
     if (saved && /^AGP-[A-Z0-9]{5}-[A-Z0-9]{5}$/.test(saved)) return saved;
   } catch { /* التخزين مش متاح — بنولّد كوداً للعرض */ }
   const fresh = randomInviteCode();
-  try { if (typeof localStorage !== 'undefined') localStorage.setItem(INVITE_STORAGE_KEY, fresh); } catch { /* ignore */ }
+  try { if (typeof localStorage !== 'undefined') { localStorage.setItem(INVITE_STORAGE_KEY, fresh); notifyUiPreferencesChanged(); } } catch { /* ignore */ }
   return fresh;
 }
 

@@ -15,6 +15,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const zipUtil = require('./zipUtil.cjs');
+const importDates = require('./importDates.cjs');
 
 const ARCHIVE_FORMAT = 'agpbackup';
 const ARCHIVE_FORMAT_VERSION = 1;
@@ -641,10 +642,23 @@ function buildSanitizedPreferences(uiPreferences, backupConfig, opts = {}) {
     && /^AGP-[A-Z0-9]{5}-[A-Z0-9]{5}$/.test(uiPreferences.inviteCode)
     ? uiPreferences.inviteCode : undefined;
 
+  // A9: فئات المصروفات المخصصة وحالة الإشعارات جزء من «كل شيء» — كانت
+  // تعيش في localStorage بس، فالنسخة الكاملة ما كانتش كاملة.
+  const cleanStrings = (v, max, cap) => Array.isArray(v)
+    ? Array.from(new Set(v.map((x) => String(x || '').trim()).filter(Boolean).map((x) => x.slice(0, cap)))).slice(-max)
+    : undefined;
+  // B4: حد واحد في كل سطح (واجهة/كاش/أرشيف/استعادة): ٥٠٠ عنصر، ١٢٠ حرف.
+  const expenseCustomCategories = cleanStrings(uiPreferences?.expenseCustomCategories, 500, 120);
+  const readNotificationIds = cleanStrings(uiPreferences?.readNotificationIds, 500, 120);
+  const seenNotificationIds = cleanStrings(uiPreferences?.seenNotificationIds, 500, 120);
+
   return {
     darkMode: uiPreferences?.darkMode !== undefined ? !!uiPreferences.darkMode : true,
     darkDefaultFlag: uiPreferences?.darkDefaultFlag || '1',
     ...(inviteCode ? { inviteCode } : {}),
+    ...(expenseCustomCategories ? { expenseCustomCategories } : {}),
+    ...(readNotificationIds ? { readNotificationIds } : {}),
+    ...(seenNotificationIds ? { seenNotificationIds } : {}),
     ...(typeof opts.autoUpdate === 'boolean' ? { autoUpdate: opts.autoUpdate } : {}),
     backupConfig: safeBackupCfg
   };
@@ -1839,6 +1853,20 @@ function resolveArchivePassword(ctx, filePath, password) {
  * فحص ومعاينة ملف نسخة احتياطية (.agpbackup أو .json قديم) في بيئة staging معزولة
  * دون أي مساس بقاعدة البيانات الحية.
  */
+/** مرساة الجهاز تؤكد البصمة الحالية؟ نفس حكم الاستعادة — المعاينة ما توعدش بغيره (A6). */
+function anchorCorroboratesCurrentMachine(currentMachineId) {
+  try {
+    const sharedMod = require('./sharedStateDir.cjs');
+    let packaged = false;
+    try { const el = require('electron'); packaged = !!(el && el.app && el.app.isPackaged); } catch { packaged = false; }
+    const dir = sharedMod.sharedStateDir({ packaged });
+    if (!dir) return false;
+    const anchor = require('./deviceAnchor.cjs').readAnchor(dir);
+    const anchorId = String((anchor && anchor.machineId) || '').trim();
+    return !!anchorId && anchorId === String(currentMachineId || '').trim();
+  } catch { return false; }
+}
+
 async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConfirmed = false) {
   password = resolveArchivePassword(ctx, filePath, password);
   const { dbMod, licenseMod, userDataDir } = ctx;
@@ -1896,7 +1924,8 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
         inventoryLayers: parsed.inventoryLayers?.length || 0,
         auditLogs: parsed.auditLogs?.length || 0,
         openingInventoryDocs: parsed.openingInventoryDocs?.length || 0,
-        openingInventoryAdjustments: parsed.openingInventoryAdjustments?.length || 0
+        openingInventoryAdjustments: parsed.openingInventoryAdjustments?.length || 0,
+        expenses: parsed.expenses?.length || 0
       };
       const warnings = [
         'هذه نسخة بصيغة JSON قديمة — سيتم اختبارها وعزلها أولاً مع حفظ نسخة أمان تلقائية قبل الاستعادة.'
@@ -1919,14 +1948,27 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
         schemaVersion: '1',
         companyName: parsed.settings?.name || '',
         hasLogo: !!(parsed.settings?.logo),
+        currentHasLogo: !!currentStats.hasLogo,
+        settingsAbsent: !parsed.settings || typeof parsed.settings !== 'object',
+        dateReport: importDates.dateReportFromJson(parsed),
         attachmentsVerified: false,
         integrityVerified: false,
         sameMachine: false,
-        // الاستعادة من JSON بتحفظ الترخيص بكوده: لو الملف فيه كود بيتفحص لهذا الجهاز بعد الاستعادة، ولو
-        // مش لهذا الجهاز أو مفيش كود التفعيل بيتمسح. النص بيقول اللي فعلاً هيحصل حسب الملف.
-        licenseNotice: (parsed.license && String(parsed.license.licenseCode || '').trim())
-          ? 'الملف فيه كود ترخيص: هيتفحص لهذا الجهاز بعد الاستعادة، ولو مش لهذا الجهاز هيتمسح التفعيل ويلزم كود تفعيل.'
-          : 'الملف مفيهوش كود ترخيص: بعد الاستعادة هيتمسح التفعيل ويلزم كود تفعيل لهذا الجهاز.',
+        // A6: الحقيقة كما تنفّذها الاستعادة — صف ترخيص الملف لا يُطبَّق إلا لو
+        // كوده اتحقق لهذا الجهاز؛ غير كده صف الجهاز الحالي يفضل زي ما هو
+        // (مش «هيتمسح التفعيل» كما كان النص القديم بيقول غلط).
+        licenseNotice: (() => {
+          const code = String((parsed.license && parsed.license.licenseCode) || '').trim();
+          if (!code) return 'الملف مفيهوش كود ترخيص: تفعيل الجهاز الحالي هيفضل زي ما هو بعد الاستعادة.';
+          let ok = false;
+          try {
+            ok = !!(licenseMod && typeof licenseMod.verifyLicenseCode === 'function'
+              && licenseMod.verifyLicenseCode(code, licenseMod.getMachineId()).valid === true);
+          } catch { ok = false; }
+          return ok
+            ? 'الملف فيه كود ترخيص صالح لهذا الجهاز: هيتطبّق بعد الاستعادة.'
+            : 'الملف فيه كود ترخيص مش صالح لهذا الجهاز: مش هيتطبّق، وتفعيل الجهاز الحالي هيفضل زي ما هو.';
+        })(),
         tableCounts: counts,
         financialSummary: {
           totalInvoicesSales: (parsed.invoices || []).reduce((s, i) => s + Number(i.total || 0), 0),
@@ -2005,6 +2047,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
     let stagedStats;
     let stagedLogo = '';
     let stagedLicenseRow = null;
+    let stagedDateReport = null;
     const stagedDb = new dbMod.Database(stagedDbPath);
     // tip25 (الجولة الثانية): نفس حساب الترحيل الذي تستخدمه الاستعادة. الفحص المسبق كان يقارن
     // المانيفست الخام بعد الترحيل، فيقول لمحل عنده رقم فاتورة مكرّر إن نسخته لا تطابق سجل
@@ -2036,6 +2079,8 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
           : afterWarning;
       } catch { stagedDocWarning = preDocWarning; }
       stagedLogo = stagedDb.prepare('SELECT logo FROM settings WHERE id = 1').get()?.logo || '';
+      // A2: تقرير التواريخ من القاعدة المرحلية قبل أي استبدال.
+      try { stagedDateReport = importDates.dateReportFromDb(stagedDb); } catch { stagedDateReport = null; }
       // صف ترخيص النسخة يُقرأ هنا (قبل إغلاق القاعدة) عشان الفحص المسبق يقول أي صف هيكسب.
       stagedLicenseRow = readLicenseRow(stagedDb);
     } finally {
@@ -2107,19 +2152,42 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
     const sourceHash = manifest.sourceMachineIdHash || '';
     const sameMachine = !manifest.noManifestDigest && !!sourceHash && !!currentMachineHash && sourceHash === currentMachineHash;
     let licenseNotice;
-    if (manifest.noManifestDigest) {
-      licenseNotice = 'النسخة دي أقدم من بصمة البيان، فبيانها مفتوح للتعديل — صف الترخيص اللي فيها مش هيتاخد، والصف الحالي على الجهاز ده بيفضل زي ما هو (هو دليل الدفع). لو مفيش صف حالي، هتكتب صف تجربة وهتحتاج تدخل الكود تاني.';
-    } else if (!sourceHash) {
-      licenseNotice = 'هذه النسخة مفيهاش بصمة جهاز، فمش معروف إن كانت من نفس الجهاز — صف الترخيص اللي في النسخة مش هيتاخد، والصف الحالي على الجهاز ده بيفضل زي ما هو.';
+    // A6: المعاينة تحسب نفس شروط الاستعادة بالحرف — مرساة الجهاز وتدقيق
+    // الكود وصف حي موجود أم لا — فلا توعد بدمج لن يحدث.
+    let previewLiveRow = null;
+    try { previewLiveRow = typeof dbMod.readStoredLicense === 'function' ? dbMod.readStoredLicense() : null; } catch { previewLiveRow = null; }
+    if (manifest.noManifestDigest || !sourceHash) {
+      const why = manifest.noManifestDigest
+        ? 'النسخة دي أقدم من بصمة البيان، فبيانها مفتوح للتعديل'
+        : 'هذه النسخة مفيهاش بصمة جهاز، فمش معروف إن كانت من نفس الجهاز';
+      licenseNotice = why + ' — صف الترخيص اللي فيها مش هيتاخد، '
+        + (previewLiveRow
+          ? 'والصف الحالي على الجهاز ده بيفضل زي ما هو (هو دليل الدفع).'
+          : 'ومفيش صف ترخيص حالي على الجهاز ده، فهيتكتب صف تجربة وهتحتاج تدخل الكود تاني.');
     } else if (!sameMachine) {
-      licenseNotice = 'هذه النسخة من جهاز آخر — البيانات والإعدادات هتُستعاد، لكن تفعيل الترخيص هيتمسح ويلزم كود تفعيل لهذا الجهاز. ولو التفعيل مطلوب، البرنامج بيفتح على شاشة التفعيل اللي بتوجّهك للإعدادات بدل شاشات العمل.';
+      licenseNotice = 'هذه النسخة من جهاز آخر — البيانات والإعدادات هتُستعاد، لكن تفعيل الترخيص هيتمسح ويلزم كود تفعيل لهذا الجهاز. وكود الترخيص المحفوظ في النسخة هيفضل زي ما هو (مش مفعَّل هنا). ولو التفعيل مطلوب، البرنامج بيفتح على شاشة التفعيل اللي بتوجّهك للإعدادات بدل شاشات العمل.';
+    } else if (!anchorCorroboratesCurrentMachine(licenseMod?.getMachineId ? licenseMod.getMachineId() : '')) {
+      licenseNotice = 'النسخة بتقول إنها من نفس الجهاز، لكن مفيش مرساة جهاز على الجهاز ده تطابق بصمته الحالية — صف الترخيص اللي في النسخة مش هيتاخد (البيان مش موقّع، فأي هاش فيه مش دليل). '
+        + (previewLiveRow
+          ? 'صف الترخيص الحالي على الجهاز ده هيفضل زي ما هو.'
+          : 'مفيش صف ترخيص حالي، فهيتكتب صف تجربة — ادخل كود التفعيل اللي في النسخة لو عندك.');
     } else {
-      // النص بيتحسب من mergeLicenseRows نفسها — مش جملة ثابتة زي «هيرجع كما كان وقت أخذ النسخة»،
-      // لأن الصف الحالي بيكسب في أغلب الحالات.
-      let previewLiveRow = null;
-      try { previewLiveRow = typeof dbMod.readStoredLicense === 'function' ? dbMod.readStoredLicense() : null; } catch { previewLiveRow = null; }
-      const previewMerge = mergeLicenseRows(stagedLicenseRow, previewLiveRow);
-      licenseNotice = 'صف الترخيص: ' + licenseMergeNotice(previewMerge);
+      const stagedCode = String((stagedLicenseRow && stagedLicenseRow.licenseCode) || '').trim();
+      const stagedActivated = !!(stagedLicenseRow && stagedLicenseRow.activated);
+      let codeOk = !stagedActivated;
+      if (stagedActivated) {
+        try {
+          codeOk = !!stagedCode && !!licenseMod && typeof licenseMod.verifyLicenseCode === 'function'
+            && licenseMod.verifyLicenseCode(stagedCode, licenseMod.getMachineId()).valid === true;
+        } catch { codeOk = false; }
+      }
+      if (!codeOk) {
+        licenseNotice = 'صف الترخيص اللي في النسخة مفعّل بكود لا يتحقق لهذا الجهاز، فمش هيتاخد — '
+          + (previewLiveRow ? 'صف الترخيص الحالي هيفضل زي ما هو.' : 'هيتكتب صف تجربة وهتحتاج تدخل كود تفعيل صالح.');
+      } else {
+        const previewMerge = mergeLicenseRows(stagedLicenseRow, previewLiveRow);
+        licenseNotice = 'صف الترخيص: ' + licenseMergeNotice(previewMerge);
+      }
     }
     // النص بيتعرض قبل التأكيد من مكان واحد: بلوك licenseNotice في BackupRestoreSection.
     // ما بيتدفعش في warnings كمان — كان بيتعرض مرتين (warnings[0] === licenseNotice في أربع أشكال).
@@ -2152,6 +2220,9 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
       schemaVersion: manifest.schemaVersion || '1',
       companyName: manifest.companyName || stagedStats.companyName || '',
       hasLogo: !!stagedStats.hasLogo,
+      currentHasLogo: !!currentStats.hasLogo,
+      settingsAbsent: false,
+      dateReport: stagedDateReport,
       attachmentsVerified: true,
       integrityVerified: true,
       sameMachine,
@@ -2262,6 +2333,7 @@ async function restoreBackupArchive(ctx, options = {}) {
     liveDbUnreadable = false,
     currentUiPreferences = {},
     currentBackupConfig = null,
+    dateDecisions = {},
     onProgress = () => {}
   } = options;
 
@@ -2308,14 +2380,43 @@ async function restoreBackupArchive(ctx, options = {}) {
       // تجهيز والتحقق من ملف JSON قديم في بيئة معزولة قبل لمس القاعدة الحية
       let parsed;
       try { parsed = JSON.parse(rawBuf.toString('utf8')); } catch { throw new Error('ملف JSON غير صالح'); }
+      // B3 (1.7.49): قرار التواريخ **قبل** المدقّق. المدقّق كان بيرفض
+      // الصف بتاريخ مستحيل قبل ما قرار «احذف الصفوف دي» يوصل، فتأكيد
+      // المحل في المعاينة كان بلا أثر والاستعادة بتفشل دايمًا على الملف ده.
+      // المستقبلي بلا تأكيد يرمي هنا برضه، والقاعدة الحية لم تُمس.
+      let droppedInvalidCount = 0;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const applied = importDates.applyDateDecisionsToJson(parsed, dateDecisions || {});
+        parsed = applied.data;
+        droppedInvalidCount = applied.report.invalid.length;
+      }
       const validated = typeof dbMod.validateAndSanitizeImportPayload === 'function'
         ? dbMod.validateAndSanitizeImportPayload(parsed)
         : (parsed && Array.isArray(parsed.customers) ? { ok: true, data: parsed } : { ok: false, error: 'بنية ملف JSON غير صالحة' });
       if (!validated.ok) throw new Error(validated.error || 'بنية ملف JSON غير صالحة');
       sanitizedJsonPayload = validated.data;
+      if (droppedInvalidCount > 0) {
+        jsonWarnings.push(`اتحذف ${droppedInvalidCount} مستند بتاريخ غير صالح من الملف قبل الاستعادة (بقرارك في المعاينة).`);
+      }
+      // A6: إشعار ترخيص JSON يطابق التنفيذ — الكود لا يُطبَّق إلا لو تحقق لهذا الجهاز.
+      {
+        const code = String((sanitizedJsonPayload.license && sanitizedJsonPayload.license.licenseCode) || '').trim();
+        let ok = false;
+        if (code) {
+          try {
+            ok = !!(licenseMod && typeof licenseMod.verifyLicenseCode === 'function'
+              && licenseMod.verifyLicenseCode(code, licenseMod.getMachineId()).valid === true);
+          } catch { ok = false; }
+        }
+        licenseNotice = !code
+          ? 'تمت استعادة البيانات. الملف مفيهوش كود ترخيص، فتفعيل الجهاز الحالي فضل زي ما هو.'
+          : ok
+            ? 'تمت استعادة البيانات. كود الترخيص اللي في الملف صالح لهذا الجهاز واتطبّق.'
+            : 'تمت استعادة البيانات. كود الترخيص اللي في الملف مش صالح لهذا الجهاز فما اتطبّقش، وتفعيل الجهاز الحالي فضل زي ما هو.';
+      }
       sanitizedJsonAbsentTables = Array.isArray(validated.absentTables) ? validated.absentTables : [];
       // tip25: تحذيرات الملف تُقال للمحل مع نتيجة الاستعادة، لا تُرمى
-      jsonWarnings = Array.isArray(validated.warnings) ? validated.warnings.slice() : [];
+      jsonWarnings = [...jsonWarnings, ...(Array.isArray(validated.warnings) ? validated.warnings : [])];
 
       // AG-P1-11/A2: ملف يحمل صفوفاً بمعرّف مكرر لا يمكن كتابته كما يعلن (الكتابة بمفتاح المعرّف
       // تطوي المكرر)، فلا يُنفَّذ شيء أصلاً — رفض قبل أي كتابة، بالجدول وبالعددين.
@@ -2374,17 +2475,27 @@ async function restoreBackupArchive(ctx, options = {}) {
           inventoryLayers: expectedCount('inventoryLayers', sanitizedJsonPayload.inventoryLayers),
           auditLogs: expectedCount('auditLogs', sanitizedJsonPayload.auditLogs),
           openingInventoryDocs: expectedCount('openingInventoryDocs', sanitizedJsonPayload.openingInventoryDocs),
-          openingInventoryAdjustments: expectedCount('openingInventoryAdjustments', sanitizedJsonPayload.openingInventoryAdjustments)
+          openingInventoryAdjustments: expectedCount('openingInventoryAdjustments', sanitizedJsonPayload.openingInventoryAdjustments),
+          expenses: expectedCount('expenses', sanitizedJsonPayload.expenses)
         },
-        financialSummary: {
-          totalCustomersOpeningBalance: Number((sanitizedJsonPayload.customers || []).reduce((s, c) => s + Number(c.openingBalance || 0), 0).toFixed(4)),
-          totalInvoicesSales: Number((sanitizedJsonPayload.invoices || []).reduce((s, i) => s + Number(i.total || 0), 0).toFixed(4)),
-          totalCollections: Number((sanitizedJsonPayload.collections || []).reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(4)),
-          totalReturns: Number((sanitizedJsonPayload.returns || []).reduce((s, r) => s + Number(r.total || 0), 0).toFixed(4)),
-          totalStockReceiptsValue: Number((sanitizedJsonPayload.stockReceipts || []).reduce((s, r) => s + Number(r.totalValue || 0), 0).toFixed(4)),
-          totalPayments: Number((sanitizedJsonPayload.payments || []).reduce((s, p) => s + Number(p.amount || 0), 0).toFixed(4)),
-          totalProductsStock: Number((sanitizedJsonPayload.products || []).reduce((s, p) => s + Number(p.currentStock || 0), 0).toFixed(4))
-        }
+        // B2 (1.7.49): جدول غايب عن الملف بيبقى بفلوسه الحية — التوقّع
+        // المالي لازم يقول كده زي عدّ الصفوف فوق، وإلا استعادة ملف قديم
+        // بلا جدول تحصيلات (مثلًا) بتفشل «متوقع 0، الفعلي فلوس المحل».
+        financialSummary: (() => {
+          const liveSummary = (preWriteStats && preWriteStats.financialSummary) || {};
+          const expectedMoney = (table, field, rows, pick) => sanitizedJsonAbsentTables.includes(table)
+            ? Number(liveSummary[field] || 0)
+            : Number((rows || []).reduce((sum, r) => sum + Number(pick(r) || 0), 0).toFixed(4));
+          return {
+            totalCustomersOpeningBalance: expectedMoney('customers', 'totalCustomersOpeningBalance', sanitizedJsonPayload.customers, (c) => c.openingBalance),
+            totalInvoicesSales: expectedMoney('invoices', 'totalInvoicesSales', sanitizedJsonPayload.invoices, (i) => i.total),
+            totalCollections: expectedMoney('collections', 'totalCollections', sanitizedJsonPayload.collections, (c) => c.amount),
+            totalReturns: expectedMoney('returns', 'totalReturns', sanitizedJsonPayload.returns, (r) => r.total),
+            totalStockReceiptsValue: expectedMoney('stockReceipts', 'totalStockReceiptsValue', sanitizedJsonPayload.stockReceipts, (r) => r.totalValue),
+            totalPayments: expectedMoney('payments', 'totalPayments', sanitizedJsonPayload.payments, (pay) => pay.amount),
+            totalProductsStock: expectedMoney('products', 'totalProductsStock', sanitizedJsonPayload.products, (pr) => pr.currentStock)
+          };
+        })()
       };
       backupId = `json-${sha256Buffer(rawBuf).slice(0, 16)}`;
     } else {
@@ -2501,20 +2612,7 @@ async function restoreBackupArchive(ctx, options = {}) {
         // مش كده. القرار: الهاش لوحده ما يمنحش ترخيص؛ لازم **مرساة جهاز** موجودة على الجهاز ده
         // ومطابقة للبصمة الحالية (نفس مبدأ PC-005). جهاز نضيف يستعيد بياناته، والترخيص ما ينتقلش،
         // والكود محفوظ في النسخة فيدخله تاني.
-        const anchorCorroborates = (() => {
-          try {
-            const sharedMod = require('./sharedStateDir.cjs');
-            // في النسخة المسلّمة `app.isPackaged` بيتقرأ من إلكترون وبيتقفل تجاوز المتغير؛
-            // في الاختبار/التشخيص إلكترون مش محمّل فبنجيب المجلد من المتغير.
-            let packaged = false;
-            try { const el = require('electron'); packaged = !!(el && el.app && el.app.isPackaged); } catch { packaged = false; }
-            const dir = sharedMod.sharedStateDir({ packaged });
-            if (!dir) return false;
-            const anchor = require('./deviceAnchor.cjs').readAnchor(dir);
-            const anchorId = String((anchor && anchor.machineId) || '').trim();
-            return !!anchorId && anchorId === String(currentMachineId || '').trim();
-          } catch { return false; }
-        })();
+        const anchorCorroborates = anchorCorroboratesCurrentMachine(currentMachineId);
         sameMachine = hashSaysSameMachine && anchorCorroborates;
         const liveRowForUnknown = () => {
           try { return typeof dbMod.readStoredLicense === 'function' ? dbMod.readStoredLicense() : null; } catch { return null; }
@@ -2568,8 +2666,31 @@ async function restoreBackupArchive(ctx, options = {}) {
             writeLicenseRow(stagedDb, liveRow || {
               activated: false, type: 'trial', machineId: currentMachineId || '', expiresAt: null, activatedAt: null, licenseCode: ''
             });
-          } else if (licenseMerge.apply) writeLicenseRow(stagedDb, licenseMerge.row);
-          licenseNotice = 'تمت استعادة البيانات. ' + licenseMergeNotice(licenseMerge);
+            licenseNotice = 'تمت استعادة البيانات. صف الترخيص اللي في النسخة مفعّل بكود لا يتحقق لهذا الجهاز فما اتاخدش — '
+              + (liveRow ? 'صف الترخيص الحالي فضل زي ما هو.' : 'اتكتب صف تجربة، ادخل كود تفعيل صالح.');
+          } else {
+            if (licenseMerge.apply) writeLicenseRow(stagedDb, licenseMerge.row);
+            licenseNotice = 'تمت استعادة البيانات. ' + licenseMergeNotice(licenseMerge);
+          }
+        }
+        // A2: قرار التواريخ على القاعدة المرحلية قبل التبديل — مستقبلي بلا
+        // تأكيد يرمي هنا، ومستحيل يُحذف من المرحلية ويُخصم من توقّع البيان.
+        {
+          const applied = importDates.applyDateDecisionsToDb(stagedDb, dateDecisions || {});
+          const dropped = applied.droppedByCollection || {};
+          if (Object.keys(dropped).length > 0) {
+            const counts = { ...((migrationAdjustedManifest && migrationAdjustedManifest.tableCounts) || {}) };
+            for (const [collection, n] of Object.entries(dropped)) {
+              if (collection in counts) counts[collection] = Math.max(0, Number(counts[collection] || 0) - n);
+            }
+            // B1: المجاميع المالية تتخصم بنفس فلوس الصفوف المحذوفة — العدد
+            // لوحده كان بيخلي المقارنة ترفض استعادة أكّدها المحل.
+            const summary = { ...((migrationAdjustedManifest && migrationAdjustedManifest.financialSummary) || {}) };
+            for (const [field, value] of Object.entries(applied.droppedMoney || {})) {
+              if (field in summary) summary[field] = Number((Number(summary[field] || 0) - Number(value || 0)).toFixed(4));
+            }
+            migrationAdjustedManifest = { ...migrationAdjustedManifest, tableCounts: counts, financialSummary: summary };
+          }
         }
         expectedStats = dbMod.inspectDatabaseIntegrityAndStats(stagedDb);
       } finally {
@@ -2611,7 +2732,7 @@ async function restoreBackupArchive(ctx, options = {}) {
       const safetyDir = path.join(userDataDir, 'safety-backups');
       ensureDir(safetyDir);
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      safetyBackupPath = path.join(safetyDir, `pre-restore-${stamp}.agpbackup`);
+      safetyBackupPath = path.join(safetyDir, `pre-restore-${stamp}-${crypto.randomBytes(3).toString('hex')}.agpbackup`);
       // AG-P1-M07: نسخة الأمان تُبنى والقفل ممسوك — لا نافذة تُفلت فيها عملية أخرى
       // AG-P2-M12: النسخة مشفّرة بمفتاح الجهاز المحلي (0600). كانت تُكتب خامًا، فقاعدة المحل
       // كلها تبقى مقروءة لأي حد يوصل للمجلد. الاستعادة بتحقن المفتاح من `main` لما الملف جوه

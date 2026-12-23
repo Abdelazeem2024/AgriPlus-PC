@@ -123,6 +123,10 @@ function itemsFingerprint(items: unknown): string {
     h = hashChunk(h, rawText(item.discountSharePi));
     h = hashChunk(h, rawText(item.stockShortfall));
     h = hashChunk(h, item.priceUnreadable === true ? '1' : '0');
+    // C/A1: أجزاء التكلفة المخزَّنة بتغيّر الربح — تغييرها يجدّد الفهرس.
+    for (const part of [...(Array.isArray(item.consumedLayers) ? item.consumedLayers : []), ...(Array.isArray((item as any).returnCostParts) ? (item as any).returnCostParts : [])]) {
+      h = hashChunk(h, [rawText(part?.quantity), rawText(part?.unitCost), part?.unknown === true ? '1' : '0', part?.costUnknown === true ? '1' : '0', part?.estimated === true ? '1' : '0', part?.shortfall === true ? '1' : '0'].join('\u0001'));
+    }
     h = hashChunk(h, '\u0003');
   }
   return list.length + '#' + (h >>> 0).toString(16);
@@ -146,7 +150,9 @@ function computeFingerprint(data: AppData): string {
   // من نسخة قديمة — بنقراه زي ما هو عشان تغيّره يجدّد الفهرس (زي باقي الحقول غير المُعرَّفة هنا).
   for (const i of invoices) push([i.id, i.number, i.customerId, i.customerName, i.date, i.total, i.subtotal, i.discount, (i as any).paidAmount, (i as any).dataDamaged === true, itemsFingerprint(i.items)]);
   for (const c of data.collections || []) push([c.id, c.customerId, c.date, c.amount, c.invoiceId]);
-  for (const r of data.returns || []) push([r.id, r.invoiceId, r.customerId, r.date, r.total, (r as any).refundAmount, (r as any).totalCost, (r as any).costUnknown === true, (r as any).dataDamaged === true, itemsFingerprint((r as any).items)]);
+  // C: إلغاء المرتجع والكاش اللي ما رجعش بيغيّروا الرصيد والربح —
+  // كانوا برّه البصمة فالفهرس القديم يفضل يجاوب برقم قبل الإلغاء.
+  for (const r of data.returns || []) push([r.id, r.invoiceId, r.customerId, r.date, r.total, (r as any).refundAmount, (r as any).totalCost, (r as any).costUnknown === true, (r as any).dataDamaged === true, (r as any).cancelled === true, (r as any).cancelledAt, (r as any).cancelReason, (r as any).cashNotReturned, itemsFingerprint((r as any).items)]);
   for (const r of data.stockReceipts || []) push([r.id, r.representativeId, r.date, (r as any).totalValue, (r as any).paidAmount, (r as any).dataDamaged === true, itemsFingerprint((r as any).items)]);
   for (const p of data.payments || []) push([p.id, p.representativeId, p.date, p.amount]);
   // قيمة مرتجع المندوب بتتدخل البصمة **من التعريف الواحد** اللي المساعد بيقرا منه (tip25)،

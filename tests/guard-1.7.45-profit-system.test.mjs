@@ -131,11 +131,12 @@ eq((data().representativeReturns || []).slice(-1)[0].totalValue, 400, 'قيمة 
 await act(async () => { await api.deleteInvoice(invC.id); });
 await settle(); net(2150, 'بعد حذف فاتورة الخصم');
 
-// بيع بعجز: المخزون 4×200 بعد مرتجع المندوب. بيع 10×300:
-// السطر فيه عجز تقديري ⇒ السطر كله خارج الربح المؤكد ومسمّى (قاعدة AG-P2-M75) ⇒ المؤكد ثابت 2150
+// بيع بعجز: المخزون 6×200 (حذف فاتورة الخصم رجّع 2). بيع 10×300:
+// 1.7.49 (A1): الجزء المعروف 6×(300-200)=600 يدخل المؤكد، والجزء
+// التقديري 4 وحده خارج المؤكد ومسمّى ⇒ 2150+600=2750 (كان السطر كله برّه).
 await sale(10, 300);
 const pDef = profit();
-net(2150, 'بيع بعجز: السطر التقديري خارج المؤكد');
+net(2750, 'بيع بعجز: المعروف داخل المؤكد والتقديري برّه');
 ok(pDef.estimatedCostLines >= 1, 'سطر العجز التقديري مسمّى');
 
 // تكلفة مجهولة (وحدة): فاتورة بلا costAtSale لا تدخل المؤكد وتُسمّى
@@ -149,14 +150,14 @@ eq(unknownSummary.unknownCostLines, 1, 'المجهول معدود ومسمّى')
 // فترات: فلترة بتاريخ اليوم تعطي نفس الرقم، وفترة فارغة صفر
 const d = data();
 const exp = (d.expenses || []).reduce((s, e) => s + (Number(e.amount) || 0), 0);
-eq(getProfitSummary((d.invoices || []).filter((i) => String(i.date).slice(0, 10) === today), (d.returns || []).filter((r) => String(r.date).slice(0, 10) === today), d.products, exp).netProfit, 2150, 'فترة اليوم');
+eq(getProfitSummary((d.invoices || []).filter((i) => String(i.date).slice(0, 10) === today), (d.returns || []).filter((r) => String(r.date).slice(0, 10) === today), d.products, exp).netProfit, 2750, 'فترة اليوم');
 eq(getProfitSummary([], [], d.products, 0).netProfit, 0, 'فترة فارغة');
 
 // تصدير/استيراد: إعادة قراءة البيانات المحفوظة تعطي نفس الربح
-eq(getProfitSummary(data().invoices, data().returns, data().products, exp).netProfit, 2150, 'إعادة قراءة البيانات');
+eq(getProfitSummary(data().invoices, data().returns, data().products, exp).netProfit, 2750, 'إعادة قراءة البيانات');
 
 // مرتجع كامل لباقي فاتورة A (باع 5 ورجع 3، باقي 2) ⇒ ربح A صفر، الإجمالي ينقص 400
-await ret(2, invA.id); net(1750, 'مرتجع كامل لباقي الفاتورة الأولى');
+await ret(2, invA.id); net(2350, 'مرتجع كامل لباقي الفاتورة الأولى');
 
 console.log(`guard-1.7.45-profit-system: ${checks} checks passed`);
 process.exit(0);

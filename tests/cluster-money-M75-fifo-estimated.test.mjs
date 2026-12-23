@@ -9,8 +9,11 @@
  * استبدال رقم بصفر — قاعدة المالك)، وبيتوسم «مقدَّر»، وبيخرج من **الربح المؤكد**، وبيتسمّى.
  *
  * الحارس بيقيس الأرقام على سيناريو واحد: ٨ وحدات بسعر ١٥٠، عندنا ٥ طبقات بـ١٠٠ فقط.
- *   قبل: الربح المؤكد 400.00 (تقدير مقروء كأنه مقاس).
- *   بعد: الربح المؤكد 0.00 · التقدير ١ بند بمبيعات 1,200.00 وتكلفة مقدَّرة 800.00.
+ *   قبل M-75: الربح المؤكد 400.00 (تقدير مقروء كأنه مقاس).
+ *   1.7.49 (A1): السطر بيتقسم بأجزائه — ٥ معروف ربحها المؤكد 250.00
+ *   (٥×٥٠) يفضل، والتقدير ١ بند بمبيعات 450.00 (٣×١٥٠) وتكلفة مقدَّرة
+ *   300.00 (٣×١٠٠) وحده برّه المؤكد. التوقع القديم (مؤكد 0 · تقدير
+ *   1,200/800) كان بيقيس حكم السطر كله اللي A1 صلّحه.
  *
  * التشغيل: node tests/cluster-money-M75-fifo-estimated.test.mjs
  */
@@ -103,9 +106,9 @@ test('الربح: المؤكد بيستبعد التقدير، والإجمال�
   assert.equal(s.cost, 800);
   assert.equal(s.netProfitIncludingUnknown, 400, 'الربح الإجمالي (بالرقم المقدَّر) — ما اتمسحش');
   assert.equal(s.estimatedCostLines, 1);
-  assert.equal(s.estimatedCostSales, 1200);
-  assert.equal(s.estimatedCostValue, 800);
-  assert.equal(s.knownNetProfit, 0, 'التقدير لسه بيدخل الربح المؤكد');
+  assert.equal(s.estimatedCostSales, 450, 'A1: مبيعات الجزء المقدَّر وحده (٣×١٥٠)');
+  assert.equal(s.estimatedCostValue, 300, 'A1: تكلفة الجزء المقدَّر وحده (٣×١٠٠)');
+  assert.equal(s.knownNetProfit, 250, 'A1: ربح الجزء المعروف (٥×٥٠) مؤكد، والتقدير برّه');
 });
 
 test('ضابط: بيع كله من طبقات معروفة ⇒ مافيش تقدير والربح المؤكد = الإجمالي', async () => {
@@ -120,7 +123,7 @@ test('ضابط: بيع كله من طبقات معروفة ⇒ مافيش تقد
   assert.equal(s.knownNetProfit, 250);
 });
 
-test('صف العميل بيقرا نفس الحكم: عميل كله تقدير ⇒ «غير معروف» مش رقم مؤكد', async () => {
+test('صف العميل بيقرا نفس الحكم: المعروف مؤكد والتقدير مسمّى لوحده (A1)', async () => {
   const h = await mountAppProvider({ initialData: initialData() });
   await h.ctx().addInvoice(saleOf(8, today), 0);
   await h.settle(40);
@@ -129,7 +132,8 @@ test('صف العميل بيقرا نفس الحكم: عميل كله تقدير
   const row = rows.find(r => r.customerId === 'c1');
   console.log(`      صف العميل: ربح ${row.profit} · مؤكد ${row.knownProfit} · تقدير ${row.estimatedCostLines} بمبيعات ${row.estimatedCostSales}`);
   assert.equal(row.estimatedCostLines, 1);
-  assert.equal(row.knownProfit, 0, 'صف العميل لسه بيعدّ التقدير مؤكداً');
+  assert.equal(row.knownProfit, 250, 'A1: صف العميل — معروف ٢٥٠ مؤكد والتقدير برّه');
+  assert.equal(row.estimatedCostSales, 450, 'A1: مبيعات التقدير على الصف (٣×١٥٠)');
   assert.equal(row.profit, 400);
 });
 

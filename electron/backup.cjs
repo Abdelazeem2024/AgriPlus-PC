@@ -2,7 +2,7 @@
  * Agri Plus — نظام النسخ الاحتياطي التلقائي المجدول وحماية الترقية
  * ==============================================================
  * - يدعم الجدولة اليومية والأسبوعية + وقت مفضل (عند الفتح أو ساعة محددة HH:MM)
- * - يحفظ أرشيف .agpbackup موثق (SQLite Online Backup API + مرفقات + تفضيلات + SHA-256)
+ * - يحفظ أرشيف .agpbackup بفحص تلف SHA-256 (مش إثبات مصدر بلا تشفير) (SQLite Online Backup API + مرفقات + تفضيلات)
  * - يتحقق من سلامة النسخة الجديدة فعلياً قبل حذف أي نسخة قديمة (Verify-before-Prune)
  * - يحتفظ بآخر 7 / 15 / 30 نسخة قابلة للاختيار
  * - يمنع التداخل المتزامن ويمنع الحفظ داخل مجلد تثبيت البرنامج
@@ -517,8 +517,14 @@ async function runAutoBackupNow(ctx, options = {}) {
     }
   }
 
-  const fileName = `${BACKUP_PREFIX}${timestampSlug(now)}.agpbackup`;
-  const destFilePath = path.join(cfg.backupPath, fileName);
+  // A11: اسم فريد حتى لو نسختين في نفس الثانية — مللي ثانية + عشوائي،
+  // ولو الاسم موجود أصلًا يتزود عدّاد بدل الكتابة فوق نسخة سابقة.
+  let fileName = `${BACKUP_PREFIX}${timestampSlug(now)}-${String(now.getMilliseconds()).padStart(3, '0')}-${crypto.randomBytes(3).toString('hex')}.agpbackup`;
+  let destFilePath = path.join(cfg.backupPath, fileName);
+  for (let n = 2; fs.existsSync(destFilePath); n++) {
+    fileName = `${BACKUP_PREFIX}${timestampSlug(now)}-${String(now.getMilliseconds()).padStart(3, '0')}-${n}.agpbackup`;
+    destFilePath = path.join(cfg.backupPath, fileName);
+  }
 
   try {
     const autoPassword = decryptAutoBackupPassword(cfg);
@@ -527,7 +533,7 @@ async function runAutoBackupNow(ctx, options = {}) {
       {
         destFilePath,
         password: autoPassword,
-        uiPreferences: options.uiPreferences || {},
+        uiPreferences: (options.uiPreferences && Object.keys(options.uiPreferences).length ? options.uiPreferences : readCachedUiPreferences(userDataDir)),
         backupConfig: cfg,
         isAuto: true,
         reason: options.manualTrigger ? 'auto_manual_trigger' : 'auto_scheduled',
@@ -674,7 +680,38 @@ function runPreMigrationSafetyCopy(database, dbPath, prevSchema, targetSchema, u
   }
 }
 
+/** A8: آخر تفضيلات واجهة حقيقية من الشاشة — النسخ المجدولة ونسخ الأمان
+ * كانت تحمل افتراضيات (وضع ليلي دائمًا، بلا كود دعوة/فئات/إشعارات). */
+function uiPreferencesCachePath(userDataDir) {
+  return path.join(resolveUserDataDir(userDataDir), 'ui-preferences.json');
+}
+function cacheUiPreferences(userDataDir, prefs) {
+  if (!prefs || typeof prefs !== 'object') return false;
+  try {
+    const cleanList = (v) => Array.isArray(v) ? v.map((x) => String(x || '').slice(0, 120)).filter(Boolean).slice(-500) : undefined; // B4: نفس حد الواجهة والأرشيف
+    const body = {
+      darkMode: typeof prefs.darkMode === 'boolean' ? prefs.darkMode : undefined,
+      darkDefaultFlag: typeof prefs.darkDefaultFlag === 'string' ? prefs.darkDefaultFlag.slice(0, 8) : undefined,
+      inviteCode: typeof prefs.inviteCode === 'string' && /^AGP-[A-Z0-9]{5}-[A-Z0-9]{5}$/.test(prefs.inviteCode) ? prefs.inviteCode : undefined,
+      expenseCustomCategories: cleanList(prefs.expenseCustomCategories),
+      readNotificationIds: cleanList(prefs.readNotificationIds),
+      seenNotificationIds: cleanList(prefs.seenNotificationIds)
+    };
+    fs.mkdirSync(path.dirname(uiPreferencesCachePath(userDataDir)), { recursive: true });
+    fs.writeFileSync(uiPreferencesCachePath(userDataDir), JSON.stringify(body), 'utf8');
+    return true;
+  } catch { return false; }
+}
+function readCachedUiPreferences(userDataDir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(uiPreferencesCachePath(userDataDir), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch { return {}; }
+}
+
 module.exports = {
+  cacheUiPreferences,
+  readCachedUiPreferences,
   BACKUP_PREFIX,
   ALLOWED_RETENTIONS,
   todayStr,

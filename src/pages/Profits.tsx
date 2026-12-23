@@ -6,7 +6,7 @@ import { Lock, KeyRound, Search, X } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { formatCurrency, formatDate, includesArabic } from '../lib/utils';
 import { profitCards, customerRowProfit } from '../lib/profitCards';
-import { getInvoiceCost, getReturnCost, getProfitSummary, getCustomerProfitRows, getDamagedDocumentsValue, isLineCostUnknown, isLineCostEstimated, invoiceHasUnreadableAmount, returnHasUnreadableAmount } from '../lib/accounting';
+import { getInvoiceCost, getReturnCost, getProfitSummary, getCustomerProfitRows, getDamagedDocumentsValue, isLineCostUnknown, isLineCostEstimated, hasUnknownCostPart, invoiceHasUnreadableAmount, returnHasUnreadableAmount } from '../lib/accounting';
 import { totalExpenses } from '../lib/expenses';
 import { toAmount, moneyCellText } from '../lib/amounts';
 import { unreadableFieldLabel } from '../lib/moneyMarks';
@@ -78,8 +78,18 @@ export function returnProfitByInvoice(
       });
       continue;
     }
-    const rProfit = toAmount(r.total) - detail.cost;
+    // A1: مرتجع مختلط — ربح الجزء المعروف بس، والمجهول يتسمّى على الصف.
+    const rProfit = (toAmount(r.total) - (detail.unknownAmount || 0)) - detail.cost;
     map[r.invoiceId] = (map[r.invoiceId] || 0) + rProfit;
+    if ((detail.unknownAmount || 0) > 0.004) {
+      unknownByInvoiceId[r.invoiceId] = (unknownByInvoiceId[r.invoiceId] || 0) + 1;
+      unknownRows.push({
+        id: String(r.id || ''),
+        label: `مرتجع${r.customerName ? ' — ' + r.customerName : ''}${r.date ? ' — ' + formatDate(r.date) : ''} (جزء منه مجهول التكلفة)`,
+        amount: detail.unknownAmount,
+        amountText: formatCurrency(detail.unknownAmount)
+      });
+    }
   }
   return { map, unknownByInvoiceId, unknownRows };
 }
@@ -730,7 +740,7 @@ export default function Profits() {
               const linkedUnknownReturns = returnProfitByInvoiceId.unknownByInvoiceId[inv.id] || 0;
               // AG-P2 (tip24): نفس اختبار البند المجهول اللي البطاقة بتستخدمه — لا نسخة تانية من الشرط
               const unknownLines = (inv.items || []).filter((it: any) =>
-                isLineCostUnknown(it, data.products.find((p: any) => p.id === it.productId))
+                hasUnknownCostPart(it, 'sale')
               ).length;
               // AG-P2-M75: السطر المقدَّر بيمنع رقم مؤكد على الصف زي المجهول بالظبط
               const estimatedLines = (inv.items || []).filter((it: any) => isLineCostEstimated(it)).length;

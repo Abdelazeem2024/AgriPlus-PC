@@ -123,7 +123,8 @@ await sale('c4', 'p4', 5, 300);
 await ret('c4', 'p4', 8, 300);
 const unknownLayer = (data().inventoryLayers || []).find((l) => l.productId === 'p4' && l.quantity === 3);
 ok(unknownLayer && unknownLayer.costUnknown === true, 'طبقة الزائد مش موسومة مجهولة');
-eq(custProfit('c4').netProfit, 1000, 'المؤكد مع مرتجع زائد مسمّى');
+// 1.7.49 (A1): مرتجع 8 = 5 معروف + 3 مجهول في سطر واحد ⇒ المؤكد 0 (كان 1000 بابتلاع المعروف)
+eq(custProfit('c4').netProfit, 0, 'المؤكد مع مرتجع زائد مسمّى');
 
 // 4: تعديل مرتجع سابق فوق لاحق يُرفض
 await sale('c5', 'p5', 5, 300);

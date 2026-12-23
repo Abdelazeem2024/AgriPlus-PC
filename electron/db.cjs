@@ -3824,7 +3824,10 @@ function saveAllData(data, options = {}) {
       .run({ name: s.name || '', phone: s.phone || '', address: s.address || '', logo: s.logo || '', currency: s.currency || 'ج.م', paperSize: paperSizeForWrite });
     const settingsWithPassword = (hash) => database.prepare(`UPDATE settings SET name=@name, phone=@phone, address=@address, logo=@logo, currency=@currency, profit_password=@profitPassword, invoice_paper_size=@paperSize WHERE id=1`)
       .run({ name: s.name || '', phone: s.phone || '', address: s.address || '', logo: s.logo || '', currency: s.currency || 'ج.م', profitPassword: hash, paperSize: paperSizeForWrite });
-    if (preserveSecrets) {
+    if (keepTables.includes('settings')) {
+      // A4: الملف بلا إعدادات — الهوية والشعار وكلمة السر ومقاس الورق الحاليون
+      // يفضلون كما هم؛ لا كتابة إعدادات أصلًا في هذا الحفظ.
+    } else if (preserveSecrets) {
       // استيراد/استعادة: الملف مش مصدر للسر خالص.
       settingsOnly();
     } else if (s.profitPassword && s.profitPassword.trim() !== '') {
@@ -4369,7 +4372,7 @@ async function acknowledgePendingSeal(password) {
     }, {
       destFilePath: snapshotPath,
       password: (keyInfo && keyInfo.key) || '',
-      uiPreferences: {},
+      uiPreferences: (() => { try { return require('./backup.cjs').readCachedUiPreferences(userDataDir); } catch { return {}; } })(),
       backupConfig: null,
       isAuto: false,
       reason: 'pre_seal_ack_safety'
@@ -4456,7 +4459,7 @@ async function clearAllDataVerified(password) {
     // بـ٢٣ جدولاً لأي حد يوصل للمجلد، وما كانش فيه مفتاح أصلاً. بقت **أرشيف .agpbackup مشفّر**
     // بمفتاح الجهاز المحلي، بنفس آلية نسخة ما قبل الاستعادة بالحرف: نفس المجلد، نفس التقليم،
     // ونفس الاسترجاع من شاشة النسخ (المفتاح بيتحقن تلقائياً لملفات مجلد نسخ الأمان).
-    safetyCopyPath = path.join(safetyDir, `pre-clear-all-${stamp}.agpbackup`);
+    safetyCopyPath = path.join(safetyDir, `pre-clear-all-${stamp}-${require('crypto').randomBytes(3).toString('hex')}.agpbackup`);
     const archiveMod = require('./backupArchive.cjs');
     // PC-031 (جولة ب): المفتاح محمي بحماية نظام التشغيل ومخزَّن **بره** مجلد نسخ الأمان.
     // مفيش مفتاح خام جنب النسخة، فحد ياخد المجلد على جهاز تاني ما يقدرش يفكها.
@@ -4471,7 +4474,7 @@ async function clearAllDataVerified(password) {
     }, {
       destFilePath: safetyCopyPath,
       password: keyInfo && keyInfo.key ? keyInfo.key : '',
-      uiPreferences: {},
+      uiPreferences: (() => { try { return require('./backup.cjs').readCachedUiPreferences(userDataDir); } catch { return {}; } })(),
       backupConfig: null,
       isAuto: false,
       reason: 'pre_clear_safety'
@@ -4508,11 +4511,20 @@ async function clearAllDataVerified(password) {
       database.exec(`CREATE TRIGGER IF NOT EXISTS stock_ledger_no_delete BEFORE DELETE ON stock_ledger
         BEGIN SELECT RAISE(ABORT, 'stock_ledger للقراءة فقط: الحذف ممنوع'); END`);
     } catch { /* جدول قديم بلا دفتر */ }
+    // A10: «كل البيانات» تشمل هوية المحل — الاسم/التليفون/العنوان/الشعار/
+    // كلمة سر الأرباح/مقاس الورق يتصفّروا. صف الترخيص وبداية التجربة بس يفضلوا.
+    try {
+      database.exec("UPDATE settings SET name = '', phone = '', address = '', logo = '', currency = 'ج.م', profit_password = '', invoice_paper_size = '' WHERE id = 1");
+    } catch { /* عمود قديم */ }
     try {
       writeMetaValue(database, 'shop_generation', String(Number(readMetaValue(database, 'shop_generation') || 0) + 1));
       writeMetaValue(database, 'stock_ledger_baseline', '');
       writeMetaValue(database, 'ambiguous_money_marks', '[]');
       writeMetaValue(database, 'damaged_json_cells', '[]');
+      // B6 (1.7.49): إعلان إعادة تسمية الترحيل أثر بيانات قديمة — يتمسح
+      // مع المسح الشامل. إعداد النسخ الاحتياطي برّه القاعدة وبيفضل بقرار
+      // المالك (مش بيانات محل)، فمش بيتمسح هنا.
+      try { database.prepare("DELETE FROM meta WHERE key = 'invoice_migration_renames'").run(); } catch { /* meta قديم */ }
       writeMetaValue(database, 'invoice_seq', '0');
       writeMetaValue(database, 'invoice_seq_mob', '0');
       bumpWriteRevision(database, 'clear-all');
@@ -5305,8 +5317,11 @@ function validateAndSanitizeImportPayload(raw) {
     }
   }
 
-  // الجداول التي لا يحملها الملف أصلاً: غيابها ليس أمراً بمسحها (البند 11)
-  const absentTables = optionalArrays.filter((key) => raw[key] === undefined || (Array.isArray(raw[key]) && raw[key].length === 0)); // N2-09
+  // الجداول التي لا يحملها الملف أصلاً: غيابها ليس أمراً بمسحها (البند 11).
+  // 1.7.48 (A3): [] الصريحة أمر استبدال بفارغ وتدور كما هي؛ الغياب وحده يُبقي.
+  const absentTables = optionalArrays.filter((key) => raw[key] === undefined);
+  // A4: إعدادات غائبة تُبقي هوية المحل وشعاره الحاليين (لا اسم فارغ بصمت).
+  if (!raw.settings || typeof raw.settings !== 'object' || Array.isArray(raw.settings)) absentTables.push('settings');
 
   // tip25 (الجولة الثانية، حكم المالك): بنود ممزوقة في ملف JSON لا تُكتب '[]'.
   // '[]' ادّعاء أن الفاتورة ما كانش لها بنود؛ والحقيقة أن بنودها ما اتقريتش. الصف يُرفض
@@ -5364,12 +5379,13 @@ function validateAndSanitizeImportPayload(raw) {
     const productIds = new Set((raw.products || []).map((r) => String(r && r.id)));
     const invoiceById = new Map((raw.invoices || []).map((r) => [String(r && r.id), r]));
     const receiptIds = Array.isArray(raw.stockReceipts) ? new Set(raw.stockReceipts.map((r) => String(r && r.id))) : null;
-    const docTables = [['invoices','فاتورة'],['returns','مرتجع'],['collections','تحصيل'],['stockReceipts','استلام'],['representativeReturns','مرتجع مندوب'],['payments','دفعة'],['expenses','مصروف']];
-    for (const [key, label] of docTables) {
+    // A1: مستند أول المدة حقل تاريخه openingDate لا date، والمصروفات مفحوصة.
+    const docTables = [['invoices','فاتورة','date'],['returns','مرتجع','date'],['collections','تحصيل','date'],['stockReceipts','استلام','date'],['representativeReturns','مرتجع مندوب','date'],['payments','دفعة','date'],['expenses','مصروف','date'],['openingInventoryDocs','مستند أول المدة','openingDate']];
+    for (const [key, label, field] of docTables) {
       for (const row of raw[key] || []) {
         if (!row || typeof row !== 'object') continue;
-        if (row.date !== undefined && row.date !== null && String(row.date).trim() !== '' && !validDate(row.date)) {
-          problems.push(`${label} ${row.number || row.id || ''} تاريخه غير صالح (${row.date})`);
+        if (row[field] !== undefined && row[field] !== null && String(row[field]).trim() !== '' && !validDate(row[field])) {
+          problems.push(`${label} ${row.number || row.id || ''} تاريخه غير صالح (${row[field]})`);
         }
         // صنف تاريخي محذوف في مستند قديم لا يرفض الاستيراد — السطر يفضل باسمه كما هو.
       }
@@ -5431,10 +5447,22 @@ function validateAndSanitizeImportPayload(raw) {
     const logoRaw = typeof rawSettings.logo === 'string' ? rawSettings.logo.trim() : '';
     let logo = '';
     if (logoRaw) {
-      const isImageData = /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(logoRaw);
+      // A12: SVG/BMP اللي الواجهة بتقبلهم ما يضيعوش بصمت في استيراد JSON.
+      // SVG الآمن يتحفظ؛ اللي فيه سكربت/معالج حدث/رابط javascript يُرفض صراحةً.
+      const isImageData = /^data:image\/(png|jpe?g|webp|gif|bmp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/i.test(logoRaw);
       const tooBig = logoRaw.length > 700000; // ~512KB بعد الترميز
-      if (isImageData && !tooBig) logo = logoRaw;
-      else settingsNotes.push(tooBig ? 'شعار الملف أكبر من الحد فتم تجاهله' : 'شعار الملف مش صورة مقروءة فتم تجاهله');
+      let svgUnsafe = false;
+      if (isImageData && /^data:image\/svg\+xml;/i.test(logoRaw)) {
+        try {
+          const svgText = Buffer.from(logoRaw.split(',')[1] || '', 'base64').toString('utf8');
+          svgUnsafe = /<script[\s>]/i.test(svgText) || /\son\w+\s*=/i.test(svgText) || /javascript\s*:/i.test(svgText)
+            || /<foreignObject[\s>]/i.test(svgText);
+        } catch { svgUnsafe = true; }
+      }
+      if (isImageData && !tooBig && !svgUnsafe) logo = logoRaw;
+      else settingsNotes.push(tooBig ? 'شعار الملف أكبر من الحد فتم تجاهله'
+        : svgUnsafe ? 'شعار SVG في الملف فيه محتوى نشط (سكربت/معالج) فتم رفضه صراحةً ولم يُحفظ'
+        : 'شعار الملف مش صورة مقروءة فتم تجاهله');
     }
     if (String(rawSettings.name || '').trim().length > 120) settingsNotes.push('اسم المحل اتقص لـ١٢٠ حرف');
     if (String(rawSettings.phone || '').trim().length > 40) settingsNotes.push('تليفون المحل اتقص لـ٤٠ حرف');

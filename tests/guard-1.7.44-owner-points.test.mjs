@@ -6,7 +6,7 @@ let checks=0, failed=0; const eq=(name,got,want)=>{const ok=JSON.stringify(got)=
 const top=read('src/components/TopBar.tsx'), dash=read('src/pages/Dashboard.tsx'),
   exp=read('src/pages/Expenses.tsx'), banner=read('src/components/DesktopUpdateBanner.tsx'),
   css=read('src/index.css'), pkg=JSON.parse(read('package.json'));
-eq('الإصدار 1.7.46', !!(pkg.version==='1.7.46'), true);
+eq('الإصدار 1.7.49', !!(pkg.version==='1.7.49'), true);
 eq('شارة الترخيص من مصدر واحد licenseBadge', !!(top.includes('licenseBadge(') && top.includes('badge.label')), true);
 eq('رسالة الترخيص مرة واحدة في الشريط العلوي', !!(!dash.includes('licenseBadge(') && !dash.includes('data-trial-countdown')), true);
 eq('بطاقتا المديونية والمستحق محذوفتان من الرئيسية', !!(!dash.includes('> المديونية<') && !dash.includes('المستحق للمندوبين على المحل')), true);

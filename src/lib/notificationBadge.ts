@@ -3,6 +3,8 @@
  * الجديدة غير المقروءة (تحديث/إعلان)، ويختفي بعد فتح الإشعارات.
  * تنبيهات نقص المخزون تظهر داخل القائمة بلا عدد أحمر وبلا صوت.
  */
+import { notifyUiPreferencesChanged } from './uiPreferencesSync.ts';
+
 export const READ_NOTIFICATIONS_KEY = 'agri-read-notifications-v1';
 
 type Store = { getItem: (k: string) => string | null; setItem: (k: string, v: string) => void };
@@ -25,6 +27,6 @@ export function countUnreadNotifications(ids: string[], store: Store | null = de
 export function markNotificationsRead(ids: string[], store: Store | null = defaultStore()): void {
   if (!store) return;
   const clean = Array.from(new Set((ids || []).map(id => String(id || '').trim()).filter(Boolean)));
-  const merged = Array.from(new Set([...readIds(store), ...clean])).slice(-200);
-  try { store.setItem(READ_NOTIFICATIONS_KEY, JSON.stringify(merged)); } catch { /* العدد مش عرض حياة */ }
+  const merged = Array.from(new Set([...readIds(store).filter(id => !clean.includes(id)), ...clean])).slice(-500);
+  try { store.setItem(READ_NOTIFICATIONS_KEY, JSON.stringify(merged)); notifyUiPreferencesChanged(); } catch { /* العدد مش عرض حياة */ }
 }

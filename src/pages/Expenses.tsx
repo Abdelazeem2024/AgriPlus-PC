@@ -14,6 +14,7 @@ import { cashKeptOf } from '../lib/returnCancel';
 import type { Expense } from '../types';
 import { amountProblemMessage } from '../lib/fieldTexts';
 import { countPhrase } from '../lib/arabicCount';
+import { notifyUiPreferencesChanged } from '../lib/uiPreferencesSync';
 
 export default function Expenses() {
   const submitWrite = useWriteForm();
@@ -92,9 +93,9 @@ export default function Expenses() {
         const existing = allCategories.find(c => c.trim().toLowerCase() === finalCategory.toLowerCase());
         if (existing) finalCategory = existing;
         else {
-          const next = [...customCategories, finalCategory];
+          const next = [...customCategories, finalCategory].slice(-500); // B4: نفس حد الأرشيف والكاش
           setCustomCategories(next);
-          try { localStorage.setItem('agri-expense-custom-categories', JSON.stringify(next)); } catch { /* الصنف يبقى في المصروف نفسه */ }
+          try { localStorage.setItem('agri-expense-custom-categories', JSON.stringify(next)); notifyUiPreferencesChanged(); } catch { /* الصنف يبقى في المصروف نفسه */ }
         }
       }
       const rep = data.representatives.find(r => r.id === representativeId);

@@ -4,6 +4,8 @@
  * محلياً، وأول تشغيل بيزرع الموجود بصمت (مش وصول جديد أثناء الاستخدام).
  */
 
+import { notifyUiPreferencesChanged } from './uiPreferencesSync.ts';
+
 export const SEEN_NOTIFICATIONS_KEY = 'agri-seen-notifications-v1';
 
 type SeenStore = {
@@ -35,9 +37,11 @@ export function takeNewNotificationIds(ids: string[], store: SeenStore | null = 
       if (Array.isArray(parsed)) seen = parsed.map(String);
     } catch { seen = null; }
   }
-  const merged = Array.from(new Set([...(seen || []), ...clean])).slice(-200);
-  try { store.setItem(SEEN_NOTIFICATIONS_KEY, JSON.stringify(merged)); } catch { /* الصوت مش عرض حياة */ }
-  if (seen == null) return [];
+  // الحالية في الآخر عشان ما تتطردش من الحد وترجع تصوّت تاني (refire).
+  const merged = Array.from(new Set([...(seen || []).filter(id => !clean.includes(id)), ...clean])).slice(-500);
+  try { store.setItem(SEEN_NOTIFICATIONS_KEY, JSON.stringify(merged)); notifyUiPreferencesChanged(); } catch { /* الصوت مش عرض حياة */ }
+  // مخزن فاضي (بعد مسح/استعادة) زرع صامت زي أول مرة — مش موجة أصوات قديمة.
+  if (seen == null || seen.length === 0) return [];
   const seenSet = new Set(seen);
   return clean.filter(id => !seenSet.has(id));
 }

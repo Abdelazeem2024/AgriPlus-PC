@@ -1,4 +1,5 @@
 import { createWriteGate, writeRequest } from '../lib/writeRequest';
+import { UI_PREFERENCES_CHANGED_EVENT, syncUiPreferencesNow } from '../lib/uiPreferencesSync';
 import { getDesktopUpdates } from '../lib/desktopUpdates';
 import { prepareUpdateFlush } from '../lib/updateFlush';
 import { hasUnsavedWork } from '../lib/unsavedWork';
@@ -98,7 +99,7 @@ import {
 import { appAlert, appConfirm, appConfirmDanger, __setDialogSeamForTest } from '../lib/dialogs';
 import { checkDocumentDate, documentDateCheckIfProvided, futureDateWarning } from '../lib/documentDate';
 import { representativeDeleteLine, parseRepresentativeDeleteLine, repIdFromLine } from '../lib/representativeAudit';
-import { stockShortages, stockShortageWarning } from '../lib/stockShortage';
+import { stockShortages, stockShortageWarning, futureStockShortages, futureStockWarning } from '../lib/stockShortage';
 import { cashKeptOf } from '../lib/returnCancel';
 import { invoiceSaveGate } from '../lib/invoiceSaveGate';
 
@@ -585,6 +586,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     localStorage.setItem('darkMode', String(darkMode));
+    // A8+B5: آخر تفضيلات حقيقية توصل العملية الرئيسية عند أي تغيير
+    // (فئة مصروف/إشعار/كود دعوة/وضع ليلي)، فالنسخة المجدولة ونسخ
+    // الأمان تحملها بدل حالة قديمة.
+    syncUiPreferencesNow(darkMode);
+    const onPrefsChanged = () => syncUiPreferencesNow(darkMode);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState !== 'hidden') syncUiPreferencesNow(darkMode);
+    };
+    window.addEventListener(UI_PREFERENCES_CHANGED_EVENT, onPrefsChanged);
+    window.addEventListener('storage', onPrefsChanged);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener(UI_PREFERENCES_CHANGED_EVENT, onPrefsChanged);
+      window.removeEventListener('storage', onPrefsChanged);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
   }, [darkMode]);
 
   /**
@@ -1496,6 +1515,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // الفرق المقاس في محاكاة يوم العمل: المسار اللي بيمرّر بوابة كان بيرفض، والمسار المباشر بيعدّي.
     // فالتحذير هنا **إبلاغ فقط** — مفيش `return false` منه في أي مسار. البوابة (`shortageGate`)
     // فضلت لبوابة الفاتورة وحدها (بلا أصناف · مدفوع أكبر من الإجمالي · سقف المبلغ).
+    // 1.7.48: بيع بتاريخ قبل طبقة المخزون المستهلكة — تأكيد في المتجر نفسه
+    // (كل المسارات) يسمّي أثر الربح قبل الحفظ، لا في الشاشة فقط.
+    const futureStockWarn = futureStockWarning(
+      futureStockShortages(inv.items || [], current.products, current.inventoryLayers || [], String(inv.date || '')),
+      String(inv.date || '').slice(0, 10));
+    if (futureStockWarn && !appConfirm(futureStockWarn)) return false;
     const shortageWarning = stockShortageWarning(stockShortages(inv.items || [], current.products));
     if (shortageWarning) {
       // إبلاغ فقط في كل المسارات: مفيش بوابة بتتراجع هنا ومفيش return false —
@@ -1856,6 +1881,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         + 'لو محتاج تغيّر الأصناف أو العميل أو الخصم، عدّل المرتجع الأول من «مرتجعات العملاء».'
       );
       return false;
+    }
+    // 1.7.48: تعديل ينقل البيع قبل طبقة مخزونه — نفس تأكيد الإنشاء، والطبقات
+    // المفحوصة تشمل أجزاء الفاتورة القديمة (بترجع للرف قبل الخصم الجديد).
+    {
+      const editDate = String((updates as any).date || oldInv.date || '').slice(0, 10);
+      const restoredParts = (oldInv.items || []).flatMap((it: any) =>
+        (Array.isArray(it.consumedLayers) ? it.consumedLayers : []).map((part: any) => ({
+          productId: it.productId, quantity: part.quantity,
+          date: part.date || oldInv.date, availableFrom: part.availableFrom
+        })));
+      const dateMoved = editDate !== String(oldInv.date || '').slice(0, 10);
+      const editFutureWarn = (dateMoved || itemsReallyChanged) ? futureStockWarning(
+        futureStockShortages((updates.items as any[]) || oldInv.items || [], cur.products,
+          [...(cur.inventoryLayers || []), ...restoredParts], editDate),
+        editDate) : null;
+      if (editFutureWarn && !appConfirm(editFutureWarn)) return false;
     }
 
     // بند ١٧ (مقيس على القرص، ١٣ ديسمبر): فاتورة 1000 مدفوعة بالكامل، تعديل الإجمالي لـ1400 ⇒
@@ -2779,7 +2820,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // سقف سعر غير المرتبط: أعلى سعر بيع للصنف عند العميل نفسه (زي PC-013 للمرتبط).
       for (let i = 0; i < r.items.length; i++) {
         const pid = r.items[i].productId;
-        const maxSale = (cur.invoices || []).filter((inv: any) => inv.customerId === r.customerId && inv.dataDamaged !== true)
+        const maxSale = (cur.invoices || []).filter((inv: any) => inv.customerId === r.customerId && inv.dataDamaged !== true && String(inv.date || '').slice(0, 10) <= String(r.date || '').slice(0, 10))
           .flatMap((inv: any) => inv.items || []).filter((it: any) => String(it.productId) === String(pid))
           .reduce((mx: number, it: any) => Math.max(mx, Number(it.unitPrice) || 0), 0);
         if (maxSale > 0 && priceByIndex[i] > maxSale + 1e-9) {
@@ -2825,7 +2866,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const alloc = allocateCustomerReturnCostParts(
           (cur.invoices || []).filter((i: any) => i.customerId === r.customerId),
           [...liveReturns(cur.returns).filter((ret: any) => ret.customerId === r.customerId && ret.id !== replacing?.id), ...sameReturnPrior],
-          item.productId, unitPrice, qty
+          item.productId, unitPrice, qty, String(r.date || '')
         );
         parts = alloc.parts;
         left = Math.max(0, Math.round((qty - alloc.allocated) * 10000) / 10000);
@@ -5036,8 +5077,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       appAlert('كلمة مرور الأرباح غير صحيحة');
       return false;
     }
-    if (!appConfirm('سيتم حذف جميع البيانات نهائياً — بما فيها سجل التدقيق. مفيش رجوع.\nهل أنت متأكد؟')) return false;
-    if (!appConfirm('تأكيد أخير: لا يمكن التراجع عن حذف جميع البيانات.')) return false;
+    // A10: نص صادق — نسخة أمان باسمها هي طريق الرجوع الوحيد، والتفعيل يفضل.
+    if (!appConfirm('سيتم حذف جميع البيانات — العملاء والأصناف والفواتير وكل الحركات وسجل التدقيق، واسم المحل وشعاره وكلمة سر الأرباح وفئات المصروفات وحالة الإشعارات. التفعيل هيفضل زي ما هو.\nقبل الحذف هتتعمل نسخة أمان كاملة باسم pre-clear-all-…agpbackup في مجلد نسخ الأمان، وهي طريق الرجوع الوحيد.\nهل أنت متأكد؟')) return false;
+    if (!appConfirm('تأكيد أخير: حذف كل البيانات ما عدا التفعيل، والرجوع من نسخة الأمان pre-clear-all-…agpbackup بس.')) return false;
+    const clearLocalState = () => {
+      try {
+        // كل مفاتيح التخزين المحلي تتمسح ما عدا علامة ساعة التجربة (سلامة التجربة).
+        const keep = new Set(['agri-trial-high-water-ms']);
+        const keys: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && !keep.has(k)) keys.push(k);
+        }
+        keys.forEach((k) => localStorage.removeItem(k));
+        localStorage.setItem('darkMode', 'true');
+        localStorage.setItem('agri-dark-default-v175', '1');
+      } catch { /* التخزين غير متاح */ }
+      try { void (window as any).electronAPI?.syncUiPreferences?.({ darkMode: true, darkDefaultFlag: '1', expenseCustomCategories: [], readNotificationIds: [], seenNotificationIds: [] }); } catch { /* */ }
+    };
 
     if (typeof window !== 'undefined' && window.electronAPI?.authClearAllData) {
       const res = await window.electronAPI.authClearAllData(password);
@@ -5045,6 +5102,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         appAlert(res?.error || 'تعذّر حذف البيانات');
         return false;
       }
+      clearLocalState();
       const normalized = setRestoredDataInMemory(res.data);
       dataRef.current = { ...normalized };
       setData(dataRef.current);
@@ -5060,7 +5118,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     const latestCur = dataRef.current;
-    const keepSettings = { ...latestCur.settings };
+    // A10 (ويب): الهوية تتصفّر زي سطح المكتب، والتفعيل والتجربة بس يفضلوا.
+    const keepSettings = { ...latestCur.settings, name: '', phone: '', address: '', logo: '', profitPassword: '', hasProfitPassword: false, invoicePaperSize: '' };
     const keepLicense = { ...latestCur.license };
     const keepTrial = latestCur.trialStart;
     const empty = {
@@ -5083,8 +5142,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       auditLogs: [],
       trialStart: keepTrial
     };
+    clearLocalState();
     persist(empty as any);
-    appAlert('تم حذف جميع البيانات');
+    appAlert('تم حذف جميع البيانات ما عدا التفعيل');
     return true;
   };
 
