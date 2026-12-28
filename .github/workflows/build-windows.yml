@@ -32,6 +32,9 @@ jobs:
           node-version: 24
           cache: npm
 
+      - name: Ensure .gitattributes (hidden-file upload guard)
+        run: node scripts/ensure-gitattributes.cjs
+
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
@@ -100,6 +103,10 @@ jobs:
         with:
           node-version: 24
           cache: npm
+
+      - name: Ensure .gitattributes (hidden-file upload guard)
+        shell: pwsh
+        run: node scripts/ensure-gitattributes.cjs
 
       # Identical injection to the gate job (parity): unset variable warns by
       # name and never stops the build (owner rule, 1.7.53).
