@@ -11,6 +11,8 @@ name: Build Windows (installer)
 # بوابة)، ومفيش نشر تلقائي — المثبّت بيتنزّل كـartifact من التشغيل.
 on:
   workflow_dispatch:
+  push:
+  pull_request:
 
 permissions:
   contents: read
@@ -40,6 +42,34 @@ jobs:
       - name: Install gate system tools (xvfb + poppler)
         run: sudo apt-get update && sudo apt-get install -y xvfb poppler-utils
 
+      # M18: متغيرات إعلانات فارغة = تحذير مسمّى، البناء لا يقف.
+      - name: Warn if announcement vars are empty
+        env:
+          AGRI_ANNOUNCE_URL: ${{ vars.AGRI_ANNOUNCE_URL }}
+          AGRI_ANNOUNCE_PUBKEY_HEX: ${{ vars.AGRI_ANNOUNCE_PUBKEY_HEX }}
+        run: |
+          if [ -z "$AGRI_ANNOUNCE_URL" ] || [ -z "$AGRI_ANNOUNCE_PUBKEY_HEX" ]; then
+            echo "::warning title=Announcements not configured::AGRI_ANNOUNCE_URL/AGRI_ANNOUNCE_PUBKEY_HEX empty — build continues, runtime shows الإعلانات غير مهيأة"
+          fi
+          case "$AGRI_ANNOUNCE_URL" in
+            https://abdelazeem2024.github.io/*|"") ;;
+            *) echo "::warning title=Announcement host outside CSP::AGRI_ANNOUNCE_URL host is not abdelazeem2024.github.io — check CSP/signature host" ;;
+          esac
+
+      # Parity with build job: identical separate public update-key injection.
+      # 1.7.53 (owner rule): unset AGRI_UPDATE_PUBKEY_HEX never stops the build
+      # on any trigger, manual dispatch included — named warning, update
+      # channel disabled in that build, gate and shipped bytes stay identical.
+      - name: Inject separate public update key (variable only, never a secret/private key)
+        env:
+          AGRI_UPDATE_PUBKEY_HEX: ${{ vars.AGRI_UPDATE_PUBKEY_HEX }}
+        run: |
+          if [ -z "$AGRI_UPDATE_PUBKEY_HEX" ]; then
+            echo "::warning title=Update key not configured::AGRI_UPDATE_PUBKEY_HEX empty — build continues, update channel disabled in this build (قناة التحديث غير مهيأة)"
+          fi
+          node scripts/inject-update-pubkey.cjs
+          node scripts/update-key-gate.cjs
+
       - name: Build app for bundle guards
         run: npm run build:app
         env:
@@ -57,6 +87,7 @@ jobs:
   # windows-2022 مثبّتة قصداً: صورة windows-latest بقت VS18، وnode-gyp القديم اللي جاي
   # مع better-sqlite3 مش بيتعرّف عليها فبيقع npm ci. VS2022 على windows-2022 متعرّف عليه.
   build:
+    if: github.event_name == 'workflow_dispatch'
     needs: gate
     runs-on: windows-2022
     timeout-minutes: 45
@@ -70,14 +101,18 @@ jobs:
           node-version: 24
           cache: npm
 
+      # Identical injection to the gate job (parity): unset variable warns by
+      # name and never stops the build (owner rule, 1.7.53).
       - name: Inject separate public update key (variable only, never a secret/private key)
         shell: pwsh
         env:
           AGRI_UPDATE_PUBKEY_HEX: ${{ vars.AGRI_UPDATE_PUBKEY_HEX }}
-          AGRI_REQUIRE_UPDATE_KEY: '1'
         run: |
+          if (-not $env:AGRI_UPDATE_PUBKEY_HEX) {
+            Write-Host "::warning title=Update key not configured::AGRI_UPDATE_PUBKEY_HEX empty — build continues, update channel disabled in this build (قناة التحديث غير مهيأة)"
+          }
           node scripts/inject-update-pubkey.cjs
-          node scripts/update-key-gate.cjs --require
+          node scripts/update-key-gate.cjs
 
       # Python 3.11 مثبّت قصداً: gyp اللي جاي مع node-gyp القديم بيستورد distutils،
       # ودي اتشالت من Python 3.12 فبيقع بناء better-sqlite3 في npm ci.
