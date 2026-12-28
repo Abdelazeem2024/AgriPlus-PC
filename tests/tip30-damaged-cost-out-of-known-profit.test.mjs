@@ -111,7 +111,7 @@ test('ضابط: بمحل نضيف «لا سطور مستبعدة» بتتطبع 
 
 // ── ٣) الشاشة: التقارير الحقيقية (بلا بوابة كلمة سر) ───────────────────────
 {
-  const { buildPagesBundle, textOf } = await import(path.join(ROOT, 'tests/helpers/page-harness.mjs'));
+  const { buildPagesBundle, textOf, unlockProfitGate } = await import(path.join(ROOT, 'tests/helpers/page-harness.mjs'));
   const { mountAppProvider } = await import(path.join(ROOT, 'tests/helpers/app-context-harness.mjs'));
   const bundlePath = await buildPagesBundle(['Reports']);
   const data = {
@@ -119,13 +119,14 @@ test('ضابط: بمحل نضيف «لا سطور مستبعدة» بتتطبع 
     representatives: [], products: [product], invoices: [sound, damaged], collections: [], returns: [],
     stockReceipts: [], inventoryLayers: [], representativeReturns: [], payments: [], stockMovements: [],
     openingInventoryDocs: [], openingInventoryAdjustments: [],
-    settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '', hasProfitPassword: true },
+    settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: 'shop-pass-1', hasProfitPassword: true },
     license: { activated: true, type: 'yearly', machineId: 'M', state: 'valid', canRead: true, canWrite: true },
     auditLogs: [], trialStart: DAY
   };
   const m = await mountAppProvider({ bundlePath, initialData: data, dbSave: async () => ({ success: true }) });
-  m.stub.__beginRender('page:Reports');
-  const txt = textOf(m.mod.ReportsPage({})).replace(/\s+/g, ' ');
+  const renderReports = () => { m.stub.__beginRender('page:Reports'); return m.mod.ReportsPage({}); };
+  await unlockProfitGate(renderReports, m.settle);
+  const txt = textOf(renderReports()).replace(/\s+/g, ' ');
 
   test('شاشة التقارير: صف الورق ٥٠٠٫٠٠ وبلا نفي كاذب على سطر التكلفة', () => {
     assert.match(txt, /تكلفة المبيعات: 500\.00/, 'صف التكلفة على الشاشة: ' + txt.slice(txt.indexOf('ورقة تكلفة'), txt.indexOf('ورقة تكلفة') + 400));

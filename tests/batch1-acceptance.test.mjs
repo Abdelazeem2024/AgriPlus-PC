@@ -109,13 +109,15 @@ check('حفظ أساسي', res.success === true, JSON.stringify(res));
   check('R-031 تاريخ مستند فاسد مرفوض', refused);
 }
 
-// R-026: تصدير نقل بلا تكاليف/ترخيص
+// R-026 (قرار مالك 1.7.52): الكامل حرفيًا بكل شيء، والمنقّح وحده بلا تكاليف/ترخيص
 {
-  const exp = db.exportJson ? db.exportJson() : null;
-  const text = typeof exp === 'string' ? exp : JSON.stringify(exp || {});
-  check('R-026 تصدير النقل بلا purchasePrice', !text.includes('purchasePrice'));
-  check('R-026 تصدير النقل بلا costAtSale', !text.includes('costAtSale'));
-  check('R-026 تصدير النقل بلا licenseCode', !/"licenseCode"\s*:\s*"[^"]+"/.test(text));
+  const full = db.exportJson();
+  const san = db.exportJson({ mode: 'sanitized' });
+  check('R-026 الكامل يحمل purchasePrice', full.includes('purchasePrice'));
+  check('R-026 الكامل يحمل costAtSale', full.includes('costAtSale'));
+  check('R-026 المنقّح بلا purchasePrice', !san.includes('purchasePrice'));
+  check('R-026 المنقّح بلا costAtSale', !san.includes('costAtSale'));
+  check('R-026 المنقّح بلا licenseCode', !/"licenseCode"\s*:\s*"[^"]+"/.test(san));
 }
 
 // R-002: سجل العمليات المطبقة
@@ -159,8 +161,10 @@ const backup = require(path.join(ROOT, 'electron/backup.cjs'));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agri-bk-'));
   const cfg = {
     enabled: true, backupPath: dir, frequency: 'daily', scheduledTime: 'upon_open',
+    encryptAutoBackup: true, autoBackupPasswordEnc: 'enc-test',
     lastBackupDate: backup.todayStr(new Date()), lastBackupAt: new Date().toISOString()
   };
+  check('R-072 بلا كلمة سر برنامج: التلقائي غير مستحق (مرفوض لا منزوع)', backup.isBackupDue({ ...cfg, encryptAutoBackup: false, autoBackupPasswordEnc: '' }, new Date()) === false);
   check('R-072 ختم اليوم بلا ملف = مستحق', backup.isBackupDue(cfg, new Date()) === true);
   fs.writeFileSync(path.join(dir, backup.BACKUP_PREFIX + 'x.agpbackup'), 'x');
   check('R-072 ملف اليوم موجود = غير مستحق', backup.isBackupDue(cfg, new Date()) === false);

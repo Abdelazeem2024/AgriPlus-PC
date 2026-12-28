@@ -91,7 +91,7 @@ export async function mount(opts = {}) {
     dbLoad: async () => { calls.load++; return { success: true, data: db.loadAllData() }; },
     dbSave: async (payload, options) => {
       calls.save.push({ at: Date.now(), tables: Object.keys(payload || {}).length });
-      return db.saveAllData(payload, options || {});
+      return payload && payload.__delta ? db.saveDeltaData(payload, options || {}) : db.saveAllData(payload, options || {});
     },
     dbNextInvoiceNumber: async () => ({ success: true, number: db.allocateNextInvoiceNumber() }),
     dbAckInvoiceSeqWarning: async () => ({ ok: true }),

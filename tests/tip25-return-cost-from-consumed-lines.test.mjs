@@ -61,7 +61,7 @@ async function returnThrough(initialData, payload) {
   const saved = m.saveCalls.filter(Boolean).pop();
   if (!saved) return { ok, saved: null, loaded: null };
   const h = loadDbModule({ tag: 'tip25t' + Math.random().toString(36).slice(2, 8) });
-  h.db.saveAllData({ ...basePayload(), ...saved }, { destructiveConfirmed: true });
+  h.db.saveAllData({ ...basePayload(), ...saved }, { destructiveConfirmed: true, replaceAll: true, fullRestore: true });
   const c = new DatabaseSync(h.db.getDbPath());
   const raw = c.prepare('SELECT total, total_cost, items_json FROM returns ORDER BY date').all();
   c.close();

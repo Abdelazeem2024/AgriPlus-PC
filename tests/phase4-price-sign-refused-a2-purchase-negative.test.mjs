@@ -75,9 +75,9 @@ async function buildPages(pageNames, params = {}) {
 }
 
 const { mountAppProvider } = await import(path.join(ROOT, 'tests/helpers/app-context-harness.mjs'));
-const { textOf } = await import(path.join(ROOT, 'tests/helpers/page-harness.mjs'));
+const { textOf, unlockProfitGate } = await import(path.join(ROOT, 'tests/helpers/page-harness.mjs'));
 
-const settings = { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '1234', hasProfitPassword: true };
+const settings = { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: 'shop-pass-1', hasProfitPassword: true };
 const license = { activated: false, type: 'trial', machineId: '' };
 function emptyData() {
   return {
@@ -102,6 +102,7 @@ const render = (m) => { m.stub.__beginRender(PAGE); return m.mod.ProductsPage({}
  * `fields`: { 'سعر البيع الافتراضي': ['-50', -50], ... } — النص اللي الخانة بتبعته للأعلى والقيمة معاه.
  */
 async function submitProduct(m, fields, { name = 'مبيد تجربة' } = {}) {
+  await unlockProfitGate(() => render(m), m.settle);
   let t = render(m);
   const add = nodes(t).find((n) => typeof n.props.onClick === 'function' && textOf(n).includes('إضافة صنف'));
   assert.ok(add, 'مفيش زرار «إضافة صنف»');

@@ -19,7 +19,7 @@ async function test(name, fn) {
 
 console.log('\n=== البند ص10: الساعة ===\n');
 
-const mk = (o) => bak.normalizeConfig(Object.assign({ enabled: true, backupPath: '/tmp/agri-bk', frequency: 'weekly' }, o));
+const mk = (o) => bak.normalizeConfig(Object.assign({ enabled: true, backupPath: '/tmp/agri-bk', frequency: 'weekly', encryptAutoBackup: true, autoBackupPasswordEnc: 'enc-test' }, o));
 const now = new Date('2026-12-09T20:00:00+02:00');
 
 await test('ص10.1 ختم في المستقبل لا يجمّد الجدول: مستحق بعد تصحيح الساعة', () => {

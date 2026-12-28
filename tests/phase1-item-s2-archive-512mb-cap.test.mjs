@@ -232,7 +232,7 @@ await test('س2.7 السقف المرفوع يتبع سجلّ البرنامج: 
   assert.equal(copy, 0, 'نسخة منقولة إلى مسار آخر حملت السقف المرفوع');
 });
 
-await test('س2.9 محل أعاد تثبيت ويندوز: مجلد البيانات فارغ والنسخة على قرص خارجي — الشاشة تسأل، وبعد «نعم» تُفحص', async () => {
+await test('س2.9 محل أعاد تثبيت ويندوز: مجلد البيانات فارغ والنسخة على قرص خارجي — تُفحص بلا جدار 512', async () => {
   assert.ok(bigArchivePath && fs.existsSync(bigArchivePath), 'لا نسخة كبيرة من س2.1');
   const { db: dbMod, backupArchive, work } = loadArchiveModule({ tag: 's2cap9' });
   const movedPath = path.join(work, 'usb-from-old-machine.agpbackup');
@@ -244,18 +244,15 @@ await test('س2.9 محل أعاد تثبيت ويندوز: مجلد البيان
   assert.equal(fs.existsSync(ledger), false, 'السجلّ ما زال موجوداً — المحاكاة لا تمثّل إعادة التثبيت');
   const ctx = { dbMod, licenseMod: { getMachineId: () => 'machine-s2' }, userDataDir: s2UserData };
 
+  // M02/M31: السقف بقى ميزانية قرص تراكمية بفك متدفق، لا جدار تأكيد — نسخة المحل
+  // المنقولة >512 تُفحص مباشرة، وحقل الحجم غير الموثوق لا يُصدَّق (العدّ على البايتات الفعلية).
   const asked = await backupArchive.inspectBackupArchive(ctx, movedPath, '');
   console.log('     بلا تأكيد: ' + JSON.stringify({ success: asked.success, needsOwnArchiveConfirmation: asked.needsOwnArchiveConfirmation }));
-  assert.equal(asked.success, false, 'ملف غير مسجَّل فوق السقف مرّ بلا سؤال');
-  assert.equal(asked.needsOwnArchiveConfirmation, true, 'لم يُسأل المحل، رُفض بصمت');
-  assert.ok(String(asked.error || '').includes('هل هو نسخة هذا المحل'), 'السؤال ليس بجملة واحدة مفهومة: ' + asked.error);
-
-  const afterYes = await backupArchive.inspectBackupArchive(ctx, movedPath, '', true);
-  console.log('     بعد «نعم»: ' + JSON.stringify({ success: afterYes.success, error: afterYes.error }));
-  assert.equal(afterYes.success, true, 'بعد تأكيد المحل ما زال مرفوضاً: ' + afterYes.error);
+  assert.equal(asked.success, true, 'نسخة منقولة فوق 512 اترفضت: ' + asked.error);
+  assert.ok(!asked.needsOwnArchiveConfirmation, 'جدار تأكيد رجع');
 });
 
-await test('س2.10 الاستعادة: بلا تأكيد تسأل، وبتأكيد المحل تستعيد نسخته', async () => {
+await test('س2.10 الاستعادة: نسخة منقولة فوق 512 تُستعاد بميزانية القرص', async () => {
   assert.ok(bigArchivePath && fs.existsSync(bigArchivePath), 'لا نسخة كبيرة من س2.1');
   const { db: dbMod, backupArchive, work } = loadArchiveModule({ tag: 's2cap10' });
   const movedPath = path.join(work, 'usb-restore.agpbackup');
@@ -263,14 +260,9 @@ await test('س2.10 الاستعادة: بلا تأكيد تسأل، وبتأكي
   fs.rmSync(path.join(s2UserData, 'own-archives.json'), { force: true });
   const ctx = { dbMod, licenseMod: { getMachineId: () => 'machine-s2' }, userDataDir: s2UserData };
 
-  const refused = await backupArchive.restoreBackupArchive(ctx, { filePath: movedPath, backupBeforeRestore: false });
-  console.log('     بلا تأكيد: ' + JSON.stringify({ success: refused.success, needsOwnArchiveConfirmation: refused.needsOwnArchiveConfirmation }));
-  assert.equal(refused.success, false, 'الاستعادة مرّت بلا سؤال');
-  assert.equal(refused.needsOwnArchiveConfirmation, true, 'الاستعادة رُفضت بصمت بدل السؤال');
-
-  const restored = await backupArchive.restoreBackupArchive(ctx, { filePath: movedPath, backupBeforeRestore: false, ownArchiveConfirmed: true });
-  console.log('     بعد «نعم»: ' + JSON.stringify({ success: restored.success, error: restored.error }));
-  assert.equal(restored.success, true, 'الاستعادة بعد تأكيد المحل فشلت: ' + restored.error);
+  const restored = await backupArchive.restoreBackupArchive(ctx, { filePath: movedPath, backupBeforeRestore: false });
+  console.log('     الاستعادة: ' + JSON.stringify({ success: restored.success, error: restored.error }));
+  assert.equal(restored.success, true, 'استعادة نسخة منقولة فوق 512 فشلت: ' + restored.error);
 });
 
 await test('س2.11 سجلّ الأرشيفات يُقرأ بأي شكل كُتب: مصفوفة، أو items، أو archives', () => {

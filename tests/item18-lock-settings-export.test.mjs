@@ -126,7 +126,7 @@ const DERIVED_EXPORT_HANDLERS = [...handlerBodies(MAIN_SRC)]
   .map(([name]) => name);
 
 const EXPORT_HANDLERS = [
-  'db-export-json', 'print-to-pdf', 'print-html-report', 'export-html-to-pdf',
+  'db-export-json', 'db-export-json-file', 'print-to-pdf', 'print-html-report', 'export-html-to-pdf',
   'backup-export-archive', 'backup-run-now', 'ai-query-stock-movements', 'ai-query-audit-logs'
 ];
 

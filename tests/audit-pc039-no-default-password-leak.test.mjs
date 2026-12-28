@@ -26,7 +26,7 @@ const files = [...walk(path.join(ROOT, 'src', 'pages')), ...walk(path.join(ROOT,
 const leaks = [];
 for (const f of files) {
   const code = stripComments(fs.readFileSync(f, 'utf8'));
-  for (const m of code.matchAll(/['"`][^'"`]*(\b1234\b|١٢٣٤|1,234)[^'"`]*['"`]/g)) {
+  for (const m of code.matchAll(/['"`][^'"`]*(\b1234\b|(?<![٠-٩])١٢٣٤(?![٠-٩])|1,234)[^'"`]*['"`]/g)) {
     leaks.push(`${path.relative(ROOT, f)}: ${m[0].slice(0, 80)}`);
   }
 }

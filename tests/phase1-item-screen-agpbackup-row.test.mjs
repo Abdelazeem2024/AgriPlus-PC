@@ -105,7 +105,7 @@ await test('ص2ر.2د) على أرشيف حقيقي: القائمة تُرجع �
   assert.equal(archiveFactsText(row), 'جارٍ الفحص...', 'الصف لا يقول إنه يُفحص');
 
   // 2) بعد الفحص: العدد وآخر رقم — وهو ما يملأ به الصف
-  const info = db.inspectRecoveryArchive(archivePath);
+  const info = await db.inspectRecoveryArchive(archivePath);
   assert.equal(info.invoices, 40, 'عدد فواتير الأرشيف ' + info.invoices + ' بدل 40');
   assert.ok(info.newestInvoiceNumber, 'لا رقم لأحدث فاتورة داخل الأرشيف');
   const filled = { ...row, invoices: info.invoices, newestInvoiceNumber: info.newestInvoiceNumber, newestInvoiceDate: info.newestInvoiceDate };
@@ -118,7 +118,7 @@ await test('ص2ر.2هـ) أرشيف تالف: الصف يقول إن العدد 
   const listed = db.listRecoveryCandidates();
   const row = listed.candidates.find((c) => c.path === broken);
   assert.ok(row, 'الملف التالف غير مدرج — أو الصف يُخفى بدل أن يُقرأ عدده');
-  const info = db.inspectRecoveryArchive(broken);
+  const info = await db.inspectRecoveryArchive(broken);
   assert.notEqual(info.invoices === undefined ? null : info.invoices, 40, 'الملف التالف أعطى عدداً');
   const { archiveFactsText } = screenHelpers();
   const filled = { ...row, factsNote: 'لم يُقرأ عدد فواتيره' };

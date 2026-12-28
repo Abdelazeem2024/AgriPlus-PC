@@ -15,6 +15,16 @@ import { createRequire } from 'node:module';
 import { loadDbModule, basePayload } from './helpers/db-harness.mjs';
 
 const require = createRequire(import.meta.url);
+const Module = require('node:module');
+const origLoad = Module._load;
+Module._load = function (request, ...rest) {
+  if (request === 'electron') return { app: { getPath: () => os.tmpdir(), isPackaged: true }, safeStorage: {
+    isEncryptionAvailable: () => true,
+    encryptString: (v) => Buffer.from('enc:' + v, 'utf8'),
+    decryptString: (b) => Buffer.from(b).toString('utf8').replace(/^enc:/, '')
+  } };
+  return origLoad.call(this, request, ...rest);
+};
 const backup = require('../electron/backup.cjs');
 
 let passed = 0, failed = 0;
@@ -33,6 +43,7 @@ function setup(tag, backupPath) {
   cfg.frequency = 'daily';
   cfg.backupPath = backupPath;
   backup.saveConfig(cfg, userData);
+  backup.setAutoBackupPassword('shop-pass-1', true, userData);
   const ctx = { dbMod: db, licenseMod: { getMachineId: () => 'm1' }, userDataDir: userData, appVersion: '1.7.6', appInstallDir: '' };
   return { ctx, userData, work };
 }

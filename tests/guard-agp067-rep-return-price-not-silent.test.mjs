@@ -6,7 +6,7 @@
  *  ١) سعر مكتوب مخالف لتكلفة الطبقة ⇒ تنبيه بالنصين، والسطر ما يتضافش.
  *  ٢) سعر صفر (تلقائي) ⇒ السطر بيتضاف بتكلفة الطبقة، والإجمالي المعروض = تكلفة الطبقات.
  */
-import { buildPagesBundle, collect, textOf } from './helpers/page-harness.mjs';
+import { buildPagesBundle, collect, textOf, unlockProfitGate } from './helpers/page-harness.mjs';
 import { mountAppProvider } from './helpers/app-context-harness.mjs';
 
 const OLD = '2026-10-01T09:00:00.000Z';
@@ -31,7 +31,7 @@ const seed = {
     { id: 'rc2::2026-12-11::200', productId: 'p1', quantity: 5, unitCost: 200, receiptId: 'rc2', date: '2026-12-11' }
   ],
   representativeReturns: [], payments: [], stockMovements: [], openingInventoryDocs: [], openingInventoryAdjustments: [], auditLogs: [],
-  settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
+  settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: 'shop-pass-1', hasProfitPassword: true },
   license: { activated: true, type: 'permanent', machineId: 'AAAA', state: 'permanent', canWrite: true }, trialStart: OLD
 };
 
@@ -44,6 +44,7 @@ const render = () => {
   return collect(m.mod.RepresentativeReturnsPage({}));
 };
 const click = (node) => node.props.onClick({ preventDefault() {}, stopPropagation() {} });
+await unlockProfitGate(render, m.settle);
 const alertsText = () => String([...(m.alerts || []), ...(((globalThis.__DIALOGS__ || {}).alerts) || [])].join(' '));
 
 // فتح النموذج

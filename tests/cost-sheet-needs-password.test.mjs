@@ -147,9 +147,9 @@ await test('٣) كلمة سر صح ⇒ الورقة بتتطبع', async () => {
   await act(async () => { root.unmount(); });
 });
 
-await test('٤) ضابط: مفيش كلمة سر مضبوطة ⇒ الزرار بيطبع على طول', async () => {
+await test('٤) مفيش كلمة سر مضبوطة ⇒ إعداد/قفل، ما بيطبعش', async () => {
   const { root } = await renderAndClick(false);
-  assert.ok(page.__pdf.calls.length >= 1, 'الورقة ما اتطبعتش والمحل مفيهوش كلمة سر');
+  assert.equal(page.__pdf.calls.length, 0, 'الورقة اتطبعت بلا كلمة سر مضبوطة');
   await act(async () => { root.unmount(); });
 });
 

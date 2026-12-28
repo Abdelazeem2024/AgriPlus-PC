@@ -66,7 +66,7 @@ async function mount() {
   assert.ok(api, 'المزوّد ما اتركّبش');
   return { api, root };
 }
-await mount();
+const firstMount = await mount();
 
 const doc = { id: 'doc1', docNumber: 'OI-1', date: '2026-12-11', openingDate: '2026-12-01', status: 'draft', items: [{ productId: 'p1', productName: 'صنف', quantity: 2, unitCost: 10 }] };
 
@@ -84,7 +84,9 @@ assert.ok(saves > beforeSaves, 'الحفظ ما اتحاولش أصلاً');
 assert.equal((api.data.openingInventoryDocs || []).filter((d) => d && d.id === doc.id).length, 0, 'مستند نصفي معلّق في الحالة');
 
 // ٢) الضغط المزدوج: اعتماد واحد، وحفظ واحد، ورسالة مفهومة.
+await act(async () => { firstMount.root.unmount(); });
 await mount();
+await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
 saveOk = true; saveDelayMs = 80; const savesBefore = saves;
 const apiA = api;
 const doc2 = { ...doc, id: 'doc2', docNumber: 'OI-2' };
@@ -98,6 +100,7 @@ assert.equal(r2 && r2.ok, false, 'الضغطة التانية عدّت');
 assert.match(String(r2 && r2.error), /مسبقاً|بالفعل/, 'الرسالة مش مفهومة: ' + (r2 && r2.error));
 // الحفظ قد يشمل حفظاً تلقائياً من المزوّد؛ المقيس المهم: اعتماد واحد على القرص/الحالة.
 assert.ok(saves >= savesBefore + 1, 'مفيش حفظ خالص للاعتماد');
+await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
 assert.equal((api.data.openingInventoryDocs || []).filter((d) => d && d.status === 'approved').length, 1, 'أكتر من مستند معتمد');
 
 console.log('\nالنتيجة: نجح (7 فحوص) — رجوع الذاكرة + اعتماد واحد للضغطتين');

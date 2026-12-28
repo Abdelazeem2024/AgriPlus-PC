@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { mountAppProvider } from './helpers/app-context-harness.mjs';
-import { buildPagesBundle, collect, textOf } from './helpers/page-harness.mjs';
+import { buildPagesBundle, collect, textOf, unlockProfitGate } from './helpers/page-harness.mjs';
 
 let passed = 0, failed = 0;
 async function test(name, fn) {
@@ -28,7 +28,7 @@ const mounted = await mountAppProvider({
     customers: [], representatives: [REP], products: [PRODUCT], invoices: [], collections: [], returns: [],
     stockReceipts: [], inventoryLayers: [], representativeReturns: [], payments: [], stockMovements: [],
     openingInventoryDocs: [], openingInventoryAdjustments: [],
-    settings: { name: 'المحل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
+    settings: { name: 'المحل', phone: '', address: '', currency: 'ج.م', profitPassword: 'shop-pass-1', hasProfitPassword: true },
     license: { activated: true, type: 'permanent', machineId: 'AAAA' },
     auditLogs: [], trialStart: '2026-01-01'
   }
@@ -40,6 +40,7 @@ const pick = (tree, label) => collect(tree).find((n) => n.props && typeof n.prop
 await test('سطر بلا قيمة لا يُضاف ويطلب القيمة اليدوية، وبقيمة يدوية يظهر سعرها', async () => {
   mounted.alerts.length = 0;
   stub.__resetHooks();
+  await unlockProfitGate(render, mounted.settle);
   let tree = render();
   // النموذج جوه مودال — لازم يفتح الأول (زرار «تسجيل مرتجع» في الهيدر)
   const openBtn = collect(tree).find((n) => n.type === 'button' && textOf(n).includes('تسجيل مرتجع'));

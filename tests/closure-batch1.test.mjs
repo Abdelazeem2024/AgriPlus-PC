@@ -70,8 +70,10 @@ check('SIM-ADV-01 حفظ متسلسل بأجيال في storage',
     read('electron/db.cjs').includes('preserveSecrets: true'));
   check('R-073 وحدة استيراد مختلفة تُرفض بالاسم',
     read('src/lib/openingInventory.ts').includes('مختلفة عن وحدة الصنف المسجلة'));
-  check('R-074 نموذج/تصدير الاستيراد بلا أسعار شراء',
-    !db.exportJson().includes('purchasePrice') && !db.exportJson().includes('costAtSale'));
+  check('R-074 الكامل بأسعار الشراء والمنقّح وحده بلا أسعار شراء',
+    db.exportJson().includes('purchasePrice') && db.exportJson().includes('costAtSale')
+    && !db.exportJson({ mode: 'sanitized' }).includes('purchasePrice')
+    && !db.exportJson({ mode: 'sanitized' }).includes('costAtSale'));
   check('R-066 تحصيل paid بسقف وفحص عميل/تاريخ',
     read('src/db/storage.ts').includes('cappedPaid'));
   check('R-134 إعادة ربط بالاسم تُعلن لا تُحفظ بصمت',

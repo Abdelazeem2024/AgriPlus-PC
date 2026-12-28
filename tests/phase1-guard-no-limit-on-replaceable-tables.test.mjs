@@ -28,7 +28,7 @@ console.log('  الجداول القابلة للاستبدال: ' + replaceable
 
 // جسم loadAllData وحده: الاستعلامات المرقّمة (LIMIT ? OFFSET ?) للعرض ليست تحميلاً كاملاً،
 // والخطر هو أن يُحمَّل جدول قابل للاستبدال بحد أقصى ثم يستبدله الحفظ العادي بما حمله.
-const start = src.indexOf('function loadAllData');
+const start = src.indexOf('function loadAllDataInner');
 assert.ok(start > -1, 'loadAllData غير موجودة في db.cjs');
 const after = src.indexOf('\nfunction ', start + 10);
 const loadBody = src.slice(start, after === -1 ? src.length : after);

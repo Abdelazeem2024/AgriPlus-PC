@@ -1,7 +1,7 @@
 {
   "name": "agri-plus",
   "private": true,
-  "version": "1.7.51",
+  "version": "1.7.54",
   "description": "Agri Plus - Professional Accounting for Agricultural Pesticide Stores (SQLite)",
   "author": "Agri Plus",
   "main": "electron/main.cjs",
@@ -33,40 +33,37 @@
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
-    "clsx": "^2.1.1",
-    "date-fns": "^4.1.0",
-    "drizzle-orm": "^0.38.3",
-    "electron-updater": "6.8.11",
-    "file-saver": "^2.0.5",
-    "lucide-react": "^0.469.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "react-router-dom": "^7.1.1",
-    "tailwind-merge": "^2.6.0",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+    "electron-updater": "6.8.11"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.0",
     "@types/better-sqlite3": "^7.6.12",
-    "@types/file-saver": "^2.0.7",
     "@types/node": "^22.10.5",
     "@types/react": "^19.0.2",
     "@types/react-dom": "^19.0.2",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
+    "clsx": "^2.1.1",
     "concurrently": "^9.1.2",
     "cross-env": "^7.0.3",
     "drizzle-kit": "^0.30.1",
+    "drizzle-orm": "^0.38.3",
     "electron": "43.10.0",
     "electron-builder": "^25.1.8",
     "js-yaml": "^4.1.0",
     "jsdom": "^31.2.0",
+    "lucide-react": "^0.469.0",
     "postcss": "^8.4.49",
     "puppeteer": "^26.1.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-router-dom": "^7.1.1",
+    "tailwind-merge": "^2.6.0",
     "tailwindcss": "^4.0.0",
     "typescript": "~5.7.2",
     "vite": "^6.0.6",
-    "wait-on": "^8.0.1"
+    "wait-on": "^8.0.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "build": {
     "appId": "com.agriplus.app",
@@ -75,10 +72,15 @@
       "output": "release"
     },
     "files": [
-      "public/**/*",
       "electron/**/*",
       "dist/**/*",
-      "package.json"
+      "package.json",
+      "!**/node_modules/better-sqlite3/deps/**",
+      "!**/node_modules/better-sqlite3/src/**",
+      "!**/node_modules/better-sqlite3/prebuilds/darwin-*.node",
+      "!**/node_modules/better-sqlite3/prebuilds/linux*.node",
+      "!**/node_modules/better-sqlite3/prebuilds/win32-arm64.node",
+      "!**/node_modules/better-sqlite3/node_modules/**"
     ],
     "win": {
       "target": [
@@ -122,18 +124,10 @@
       "icon": "public/logo.png"
     },
     "asarUnpack": [
-      "**/*.{node,dll}",
-      "**/better-sqlite3/**",
-      "**/node_modules/better-sqlite3/**"
+      "**/node_modules/better-sqlite3/prebuilds/win32-x64.node",
+      "**/node_modules/better-sqlite3/build/Release/*.node"
     ],
     "extraResources": [
-      {
-        "from": "public/fonts",
-        "to": "fonts",
-        "filter": [
-          "**/*"
-        ]
-      },
       {
         "from": "build/whisper-bin",
         "to": "whisper-bin",
@@ -144,6 +138,10 @@
     ],
     "npmRebuild": true,
     "beforePack": "scripts/assert-integrity-manifest.cjs",
-    "publish": null
+    "publish": null,
+    "electronLanguages": [
+      "ar",
+      "en-US"
+    ]
   }
 }

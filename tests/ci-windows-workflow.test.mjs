@@ -67,7 +67,9 @@ for (const [name, job] of Object.entries(jobs)) {
 assert.ok(runsOf(build).some((r) => /npm run build:app/.test(r)), 'وظيفة build مش بتشغّل npm run build:app');
 
 // ٧) مفيش شرط if على وظيفة build (شرط = تخطّي مقنّع)
-assert.ok(!build.if, 'وظيفة build عليها شرط if — ده تخطّي مقنّع للبوابة');
+assert.equal(build.if, "github.event_name == 'workflow_dispatch'", 'شرط build لازم يكون dispatch فقط');
+assert.ok(!gate.if, 'وظيفة gate عليها شرط if');
+assert.ok(JSON.stringify(gate).includes('inject-update-pubkey'), 'gate بلا حقن مفتاح تحديث');
 
 // ٨) خطوة الحراس بتنادي السكربت الكامل بلا --limit ولا --only ولا أي تقليم
 const gateSteps = stepsOf(gate).filter((s) => /verify:guards/.test(String(s.run || '')));
@@ -146,7 +148,7 @@ assert.match(allRuns, /update-key-gate\.cjs/, 'بوابة المفتاح الع�
 //     لقيمة needs، فالبناء كان هيشتغل ومثبّت يتولد وبوابة حمرا).
 for (const [name, job] of Object.entries(jobs)) {
   assert.notEqual(job['continue-on-error'], true, 'وظيفة ' + name + ' عليها continue-on-error — تخطّي مقنّع للبوابة');
-  assert.ok(!job.if, 'وظيفة ' + name + ' عليها شرط if — تخطّي مقنّع');
+  assert.ok(!job.if || (name === 'build' && job.if === "github.event_name == 'workflow_dispatch'"), 'وظيفة ' + name + ' عليها شرط if — تخطّي مقنّع');
 }
 
 // ١٧) أي وركفلو في الريبو بيبني أو ينشر لازم يعتمد على بوابة `gate`
@@ -177,5 +179,22 @@ assert.equal(String(buildSteps[idxPy].with?.['python-version']), '3.11', 'إصد
 const idxCi = buildSteps.findIndex((s) => /npm ci/.test(String(s.run || '')));
 assert.ok(idxCi >= 0 && idxPy < idxCi, 'setup-python لازم يكون قبل npm ci في build');
 
-console.log('\nالنتيجة: نجح (19 فحص)');
+// ٢٠) 1.7.53 (قرار مالك): غياب AGRI_UPDATE_PUBKEY_HEX ما يوقفش البناء على أي
+//     تريجر (يدوي كمان) — تحذير مسمّى في الوظيفتين، وحقن متماثل حرفيًا
+//     (parity: بايتات البوابة = بايتات الشحنة). أي رجوع لـREQUIRE/--require يحمّر.
+{
+  const wfText = fs.readFileSync(WF, 'utf8');
+  assert.ok(!/AGRI_REQUIRE_UPDATE_KEY/.test(wfText), 'الوركفلو رجّع AGRI_REQUIRE_UPDATE_KEY — غياب المفتاح هيوقف البناء');
+  assert.ok(!/update-key-gate\.cjs\s+--require/.test(wfText), 'الوركفلو رجّع --require لبوابة المفتاح');
+  for (const [name, job] of [['gate', gate], ['build', build]]) {
+    const inject = stepsOf(job).filter((s) => /inject-update-pubkey\.cjs/.test(String(s.run || '')));
+    assert.equal(inject.length, 1, `وظيفة ${name}: خطوة حقن المفتاح لازم تكون واحدة بالظبط`);
+    assert.match(String(inject[0].run), /::warning title=Update key not configured/, `وظيفة ${name}: غياب المفتاح بلا تحذير مسمّى`);
+    assert.match(String(inject[0].run), /update-key-gate\.cjs/, `وظيفة ${name}: بوابة المفتاح غايبة من خطوة الحقن`);
+    assert.deepEqual(Object.keys(inject[0].env || {}), ['AGRI_UPDATE_PUBKEY_HEX'],
+      `وظيفة ${name}: بيئة الحقن مش متماثلة (parity) — مفاتيح زيادة: ${Object.keys(inject[0].env || {})}`);
+  }
+}
+
+console.log('\nالنتيجة: نجح (20 فحص)');
 process.exit(0);

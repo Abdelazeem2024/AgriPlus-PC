@@ -13,6 +13,7 @@
  * الضابط الموجب مرتجع نقدي حقيقي لازم يعدّي، والضابط السالب نفس المرتجع بمسترد أكبر لازم يترفض.
  */
 import assert from 'node:assert/strict';
+import { applySavePayload } from './helpers/apply-save-payload.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import esbuild from 'esbuild';
@@ -50,7 +51,7 @@ let persisted = {
 const alerts = [];
 window.electronAPI = {
   getMachineId: async () => ({ success: true, machineId: 'T' }), dbInitStatus: async () => ({ ok: true }),
-  dbLoad: async () => ({ success: true, data: persisted }), dbSave: async (p) => { persisted = p; return { success: true }; },
+  dbLoad: async () => ({ success: true, data: persisted }), dbSave: async (p) => { persisted = applySavePayload(persisted, p); return { success: true }; },
   licenseRead: async () => ({ success: true, license: { activated: true, type: 'permanent', machineId: 'AAAA', state: 'permanent', canWrite: true } }),
   dbNextInvoiceNumber: async () => ({ success: true, number: 'INV-C-2' }),
   showMessageSync: (m) => alerts.push(String(m)), showConfirmSync: () => true

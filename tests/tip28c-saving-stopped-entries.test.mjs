@@ -147,7 +147,7 @@ test('٧. ضابط المسار: ترخيص بيكتب — شاشة الفاتو
 test('٨. ربط المسار في App.tsx: مساري الفاتورة الجديدة والتعديل جوه البوابة', () => {
   const app = fs.readFileSync('src/App.tsx', 'utf8');
   assert.match(app, /path="\/invoices\/new" element=\{<SavingGate>/, 'مسار /invoices/new مش جوه البوابة');
-  assert.match(app, /path="\/invoices\/:id\/edit" element=\{<SavingGate>/, 'مسار التعديل مش جوه البوابة');
+  assert.match(app, /path="\/invoices\/:id\/edit" element=\{<ItemsGate[^>]*><SavingGate>/, 'مسار التعديل مش جوه البوابة');
 });
 
 console.log(`\nالنتيجة: ${passed}/${passed + failed} ناجحة`);

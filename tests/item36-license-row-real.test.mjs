@@ -111,9 +111,8 @@ test('د3) منتهٍ مدفوع + حفظ عادي = يفضل expired بنفس �
   assert.equal(st.status, 'expired', 'بعد الحفظ بقى ' + st.status + ' ' + (st.reason || ''));
 });
 
-test('و) قياس: exportJson **ما بيحملش** licenseCode (M-44، ١٢ ديسمبر)', () => {
-  // ١٢ ديسمبر (M-44): الاختبار ده كان بيقيس العكس — إن التصدير بيحمل الكود. ده هو العيب اللي
-  // اتصلح: ملف التصدير كان بيطلع بكود الترخيص نصاً صريحاً (104 حرف). الاتجاه اتعكس بقرار المالك.
+test('و) قياس: exportJson الكامل يحمل licenseCode والمنقّح يشيله (حكم المالك: الكامل كل حرف)', () => {
+  // الكامل حرفيًا كل شيء بما فيه كود التفعيل؛ المنقّح خيار مشاركة منفصل الاسم يشيله.
   const raw = db.initDatabase();
   raw.prepare("UPDATE license SET license_code='AP-EXPORT-CHECK' WHERE id=1").run();
   // تعديل مباشر في قاعدة الاختبار بيسيب الختم قديماً، فالحفظ اللي بعده بيترفض «اتغيّرت من
@@ -121,17 +120,20 @@ test('و) قياس: exportJson **ما بيحملش** licenseCode (M-44، ١٢ د
   db.resignDbSeal();
   const exported = JSON.parse(db.exportJson());
   assert.ok(exported.license, 'صف الترخيص اختفى بالكامل من التصدير');
-  assert.notEqual(exported.license.licenseCode, 'AP-EXPORT-CHECK', 'التصدير لسه بيحمل كود الترخيص: ' + JSON.stringify(exported.license));
-  assert.equal(exported.license.licenseCode, undefined, 'licenseCode لسه موجود في التصدير');
+  assert.equal(exported.license.licenseCode, 'AP-EXPORT-CHECK', 'التصدير الكامل ناقص كود الترخيص: ' + JSON.stringify(exported.license));
+  const sanitized = JSON.parse(db.exportJson({ mode: 'sanitized' }));
+  assert.equal(sanitized.license.licenseCode, undefined, 'المنقّح لسه بيحمل licenseCode');
 });
 console.log('\nو) بوابة كتابة صف الترخيص = الكود اتحقق وبس (حكم 19:41)');
 // ملاحظة قياس: التحقق هنا مبدَّل بـstub لأن مفتاح التوقيع الخاص مش في الشجرة (ولا لازم يكون).
 // القياس بمفتاح حقيقي محلي غير مُودَع اتعمل مرة واتقال في التقرير؛ اللي بيتثبت هنا هو البوابة والصف.
 const licenseMod = require('../electron/license.cjs');
 const realIsStoredValid = licenseMod.isStoredLicenseValid;
+const realVerifyForDevice = licenseMod.verifyLicenseCodeForDevice;
 const withValidCode = (fn) => {
   licenseMod.isStoredLicenseValid = () => ({ valid: true, type: 'permanent', message: 'stub' });
-  try { return fn(); } finally { licenseMod.isStoredLicenseValid = realIsStoredValid; }
+  if (realVerifyForDevice) licenseMod.verifyLicenseCodeForDevice = () => ({ valid: true, type: 'permanent', message: 'stub' });
+  try { return fn(); } finally { licenseMod.isStoredLicenseValid = realIsStoredValid; if (realVerifyForDevice) licenseMod.verifyLicenseCodeForDevice = realVerifyForDevice; }
 };
 const clearRow = () => {
   db.initDatabase().prepare("UPDATE license SET activated=0, type='trial', machine_id='', expires_at=NULL, activated_at=NULL, license_code='' WHERE id=1").run();

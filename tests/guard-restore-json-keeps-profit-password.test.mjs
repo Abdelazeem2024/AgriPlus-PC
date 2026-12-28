@@ -154,6 +154,8 @@ await test('استرجاع .agpbackup ⇒ السر اللي في الأرشيف 
 await test('ملف JSON فيه سر نفسه + استرجاعه ⇒ السر القديم يفضل بيفتح وسر الملف ما يفتحش', async () => {
   seedColumn('shop-pass-9');
   const withSecret = JSON.parse(db.exportJson());
+  // ملف معدّل يدويًا = ملف قديم بلا بصمة (البصمة المتحقق منها ترفض التعديل أصلًا)
+  delete withSecret.exportMeta;
   withSecret.settings = { ...(withSecret.settings || {}), profitPassword: 'file-pass-9', settingsPasswordHash: db.hashProfitPassword('file-pass-9') };
   const f = path.join(work, 'with-secret.json');
   fs.writeFileSync(f, JSON.stringify(withSecret), 'utf8');
@@ -166,6 +168,7 @@ await test('ملف JSON فيه سر نفسه + استرجاعه ⇒ السر ا�
 await test('ملف بلا settings خالص (نسخة قديمة جدًا) ⇒ ما بيمسحش السر', async () => {
   seedColumn('shop-pass-9');
   const noSettings = JSON.parse(db.exportJson());
+  delete noSettings.exportMeta; // نسخة قديمة جدًا بلا بصمة
   delete noSettings.settings;
   const f = path.join(work, 'no-settings.json');
   fs.writeFileSync(f, JSON.stringify(noSettings), 'utf8');

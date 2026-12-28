@@ -27,9 +27,10 @@ payload.returns = [];
 const seeded = db.saveAllData(payload, { replaceAll: true });
 assert.equal(seeded && seeded.success, true, 'التجهيز فشل');
 
-const exported = db.exportJson();
-test('٠) الملف المصدَّر فعلاً بلا costAtSale (الشرط اللي بيخلّي المشكلة)', () => {
-  assert.equal(exported.includes('costAtSale'), false, 'التصدير لسه بيحمل التكلفة');
+const exported = db.exportJson({ mode: 'sanitized' });
+test('٠) المنقّح فعلاً بلا costAtSale والكامل بيحملها (الشرط اللي بيخلّي المشكلة)', () => {
+  assert.equal(exported.includes('costAtSale'), false, 'المنقّح لسه بيحمل التكلفة');
+  assert.equal(db.exportJson().includes('costAtSale'), true, 'الكامل بلا تكلفة');
 });
 
 const res = db.importJson(exported);

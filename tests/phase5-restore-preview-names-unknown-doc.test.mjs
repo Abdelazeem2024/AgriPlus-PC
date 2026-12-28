@@ -85,10 +85,10 @@ await test('٠) نسخة من قاعدة فيها استلام قيمته غير
   assert.equal(res.success, true, 'فشل إنشاء النسخة: ' + (res.error || ''));
   assert.ok(fs.existsSync(archivePath), 'ملف النسخة مش موجود');
   // تشخيص: إيه اللي في قاعدة النسخة نفسها؟
-  const ex = arch.extractArchiveDatabaseForInspection(archivePath, '', UD);
-  if (ex.ok && ex.dbBuffer) {
+  const ex = await arch.extractArchiveDatabaseForInspection(archivePath, '', UD);
+  if (ex.ok && ex.dbPath) {
     const tmp = path.join(TMP, 'inside.db');
-    fs.writeFileSync(tmp, ex.dbBuffer);
+    fs.copyFileSync(ex.dbPath, tmp); if (ex.cleanup) ex.cleanup();
     const q = new Compat(tmp);
     console.log('      DEBUG inside total_value =', JSON.stringify(q.prepare("SELECT total_value FROM stock_receipts WHERE id='s1'").get()));
     const st = dbMod.inspectDatabaseIntegrityAndStats(q);

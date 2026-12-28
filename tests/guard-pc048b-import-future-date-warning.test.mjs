@@ -39,7 +39,7 @@ try { db.resignDbSeal(db.initDatabase()); } catch { /* البناء القديم
 
 const exported = JSON.parse(db.exportJson());
 // ملف جاي من جهاز ساعته غلط: فاتورة وتحصيل بتاريخ ٢٠٢٧
-const payload = JSON.parse(JSON.stringify(exported));
+const payload = JSON.parse(JSON.stringify(exported)); delete payload.exportMeta; // ملف قديم بلا بصمة: مسار التحذير لا الرفض
 // العميل والصنف لازم يكونوا في الملف نفسه (بوابة «مستند لعميل غير موجود» بترفض غيره).
 payload.customers = [{ id: 'c1', name: 'مزارع', phone: '', address: '', region: '', notes: '', status: 'active', openingBalance: 0, createdAt: NOW, updatedAt: NOW }];
 payload.products = [{ id: 'p1', name: 'صنف', unit: 'عبوة', purchasePrice: 40, salePrice: 100, minStock: 0, currentStock: 10, createdAt: NOW, updatedAt: NOW }];
@@ -62,7 +62,7 @@ eq('٣) والتحذير بيعدّ المستندين', /2 مستند/.test(not
 eq('٣ب) وبيسمّي الأنواع', /فواتير/.test(note) && /تحصيلات/.test(note), true);
 
 // ملف بلا تواريخ مستقبلية ⇒ مفيش التحذير ده
-const cleanPayload = JSON.parse(JSON.stringify(exported));
+const cleanPayload = JSON.parse(JSON.stringify(exported)); delete cleanPayload.exportMeta;
 cleanPayload.invoices = [{ ...payload.invoices[0], id: 'i2', number: 'INV-OK', date: '2026-12-01' }];
 cleanPayload.collections = [];
 const resClean = db.importJson(JSON.stringify(cleanPayload), []);

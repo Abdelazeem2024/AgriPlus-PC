@@ -21,11 +21,11 @@ try {
   const made = await backupArchive.createBackupArchive(ctx, { destFilePath: dest, password: '', reason: 'manual' });
   assert.equal(made.success, true, made && made.error);
 
-  await test('س2خ.1 التأكيد يفتح حتى مساحة القرص لا حتى سقف الذاكرة', () => {
+  await test('M02: المسموح مساحة القرص بلا تأكيد ولا سقف ذاكرة', () => {
     const allowance = backupArchive.archiveAllowanceCeiling(true);
     const memBound = Math.floor(((os.totalmem() / MB) * 0.5 - 20) * 1024 / 1.9) * 1.9 * 1024 * 1024 / 1.9;
     console.log('     الممنوح بعد التأكيد:', Math.round(allowance / MB), 'م.ب');
-    assert.ok(allowance > os.totalmem() / 2, 'السقف ما زال محكوماً بنصف الذاكرة');
+    assert.equal(allowance, backupArchive.archiveAllowanceCeiling(false), 'لسه بوابة تأكيد');
     assert.ok(allowance <= 100 * 1024 * MB, 'تجاوز سقف الأمان 100 ج.ب');
   });
 
@@ -40,8 +40,10 @@ try {
     assert.ok(allowance < 512 * MB, 'السقف لم ينزل مع المساحة');
   });
 
-  await test('س2خ.3 بلا تأكيد السقف الافتراضي كما هو (512 م.ب)', () => {
-    assert.equal(backupArchive.archiveAllowanceCeiling(false), 512 * MB);
+  await test('M02: قرص حر كبير ⇒ المسموح فوق 512 بلا أي تأكيد', () => {
+    process.env.AGRI_DISK_FREE_OVERRIDE = String(4 * 1024 * MB);
+    try { assert.ok(backupArchive.archiveAllowanceCeiling(false) > 512 * MB); }
+    finally { delete process.env.AGRI_DISK_FREE_OVERRIDE; }
   });
 } finally {
   try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* ignore */ }

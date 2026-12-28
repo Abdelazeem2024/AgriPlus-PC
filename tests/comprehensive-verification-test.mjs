@@ -221,7 +221,7 @@ try {
     assert.strictEqual(afterDismiss.migrationNotice, undefined);
   });
 
-  check('Part 1.9: exportJson strips plaintext profitPassword & importJson deduplicates + creates pre-import backup', () => {
+  check('Part 1.9: full exportJson carries profit hash (never plaintext), sanitized strips it & importJson deduplicates + creates pre-import backup', () => {
     dbMod.saveAllData({
       customers: [{ id: 'c1', name: 'أحمد', phone: '', address: '', region: '', notes: '', status: 'active', openingBalance: 0, createdAt: '2026-01-01', updatedAt: '2026-01-01' }],
       representatives: [],
@@ -247,9 +247,13 @@ try {
     }, { replaceAll: true });
 
     const exported = JSON.parse(dbMod.exportJson());
-    assert.strictEqual(exported.settings.profitPassword, '');
-    // ١٥ ديسمبر (حسم المشرف): التصدير العادي بلا أسرار — الهاش نفسه ما يخرجش.
-    assert.equal(String(exported.settings.settingsPasswordHash || ''), '', 'التصدير فيه هاش كلمة السر');
+    // قرار مالك 1.7.52: الكامل حرفيًا — هاش كلمة الأرباح جواه (مش النص الصريح)،
+    // والمنقّح وحده بلا هاش.
+    assert.ok(exported.settings.profitPassword && exported.settings.profitPassword !== 'secret-999', 'الكامل بلا هاش أو بالنص الصريح');
+    assert.ok(String(exported.settings.settingsPasswordHash || ''), 'الكامل بلا settingsPasswordHash');
+    const sanitized = JSON.parse(dbMod.exportJson({ mode: 'sanitized' }));
+    assert.equal(String(sanitized.settings.profitPassword || ''), '', 'المنقّح فيه كلمة السر');
+    assert.equal(String(sanitized.settings.settingsPasswordHash || ''), '', 'المنقّح فيه هاش كلمة السر');
     assert.strictEqual(dbMod.verifyProfitPassword('secret-999').valid, true);
     assert.strictEqual(dbMod.verifyProfitPassword('wrong').valid, false);
 
@@ -266,8 +270,9 @@ try {
     assert.strictEqual(logPage2.rows.length, auditBaseline - 50, 'صفحة سجل التدقيق الثانية ليست الباقي بالضبط');
 
     // Import duplicate invoice payload and verify hash restoration + pre-import backup creation
+    const { exportMeta: _exportMeta, ...legacyExported } = exported;
     const importPayload = {
-      ...exported,
+      ...legacyExported,
       invoices: [
         { id: 'x1', number: 'INV-55', customerId: 'c1', customerName: 'أحمد', items: [], subtotal: 100, discount: 0, total: 100, notes: '', date: '2026-02-01', createdAt: '2026-02-01', updatedAt: '2026-02-01' },
         { id: 'x2', number: 'INV-55', customerId: 'c1', customerName: 'أحمد', items: [], subtotal: 200, discount: 0, total: 200, notes: '', date: '2026-02-02', createdAt: '2026-02-02', updatedAt: '2026-02-02' }
@@ -286,7 +291,7 @@ try {
     const storedNumbers = dbMod.loadAllData().invoices.map((i) => i.number).sort();
     assert.deepStrictEqual(storedNumbers, ['INV-55', numberCorrection.took].sort(), 'الصفوف المخزَّنة ليست الصفين برقميهما: ' + JSON.stringify(storedNumbers));
     assert.strictEqual(dbMod.verifyProfitPassword('secret-999').valid, true);
-    const cleanPayload = { ...exported, invoices: [importPayload.invoices[0]] };
+    const cleanPayload = { ...legacyExported, invoices: [importPayload.invoices[0]] };
     const cleanRes = dbMod.importJson(JSON.stringify(cleanPayload));
     assert.strictEqual(cleanRes.success, true, 'الاستيراد السليم فشل: ' + (cleanRes.error || ''));
     assert.strictEqual(dbMod.verifyProfitPassword('secret-999').valid, true);

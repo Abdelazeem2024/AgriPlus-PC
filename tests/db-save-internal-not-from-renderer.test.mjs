@@ -84,7 +84,7 @@ await test('٤) والمسارات الداخلية لسه بتنده القاع
   const imp = fs.readFileSync(path.join(ROOT, 'electron', 'db.cjs'), 'utf8');
   assert.ok(/saveAllData\(checked\.data,\s*\{[^}]*internal:\s*true/.test(imp), 'importJson مش بيمرّر internal مباشرةً');
   const arch = fs.readFileSync(path.join(ROOT, 'electron', 'backupArchive.cjs'), 'utf8');
-  assert.ok(/saveAllData\(/.test(arch), 'backupArchive مش بينده saveAllData');
+  assert.ok(/importJsonFromFile\(/.test(arch) && /fullRestore:\s*true/.test(arch), 'backupArchive مش بينده الاستيراد المتدفق بـfullRestore');
 });
 
 console.log(`\nالنتيجة: ${passed} ناجح · ${failed} فاشل\n`);

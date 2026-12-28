@@ -46,7 +46,7 @@ for (let i = 0; i < 200 && !api; i++) await new Promise((r) => setTimeout(r, 25)
 assert.ok(api, 'store did not mount');
 let pass = 0, fail = 0;
 const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.stringify(want); globalThis.__agriCheck?.(ok ? 1 : 0, ok ? 0 : 1);  ok ? pass++ : fail++; console.log(`  ${ok ? '✓' : '✗'} ${name}${ok ? '' : ` — متوقع ${JSON.stringify(want)} · مقاس ${JSON.stringify(got)}`}`); };
-const futureWarned = () => confirms.some(m => /في المستقبل/.test(m) && /2027-06-01/.test(m));
+const futureWarned = () => confirms.some(m => /في المستقبل/.test(m) && m.includes(future));
 
 confirms.length = 0; confirmAnswer = true;
 await act(async () => { await api.addInvoice({ customerId: 'c1', customerName: 'عميل', items: [{ productId: 'p1', productName: 'صنف', quantity: 1, unitPrice: 200, total: 200 }], subtotal: 200, discount: 0, total: 200, notes: '', date: future }, 0); });
@@ -56,7 +56,7 @@ eq('١) فاتورة بتاريخ مستقبلي ⇒ تحذير', futureWarned()
 confirms.length = 0; alerts.length = 0;
 await act(async () => { await api.addCollection({ customerId: 'c1', customerName: 'عميل', amount: 10, date: future, notes: '' }, { overpayConfirmed: true }); });
 await new Promise((r) => setTimeout(r, 200));
-eq('٢) تحصيل بتاريخ مستقبلي ⇒ رفض مبكر مسمّى (PC-047: فلوس ما دخلتش)', (db.loadAllData().collections || []).length === 0 && alerts.some(m => /2027-06-01/.test(m) && /بعد النهارده/.test(m)), true);
+eq('٢) تحصيل بتاريخ مستقبلي ⇒ رفض مبكر مسمّى (PC-047: فلوس ما دخلتش)', (db.loadAllData().collections || []).length === 0 && alerts.some(m => m.includes(future) && /بعد النهارده/.test(m)), true);
 
 confirms.length = 0;
 await act(async () => { await api.addStockReceipt({ representativeId: 'r1', representativeName: 'مندوب', items: [{ productId: 'p1', productName: 'صنف', quantity: 1, unitCost: 100 }], paidAmount: 0, date: future, notes: '' }); });

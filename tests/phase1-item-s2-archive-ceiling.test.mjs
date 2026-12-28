@@ -13,14 +13,16 @@ async function test(name, fn) {
 console.log('\n=== س2: سقف الأرشيف وقدرة الجهاز ===\n');
 // قرار منتج (ليلة 9-10 ديسمبر): القيد على الحجم المفكوك هو مساحة القرص لا الذاكرة، لأن الإنشاء
 // والاستعادة متدفقان (ذروة ~132-146 م.ب عند قاعدة 900 م.ب). الاختبار كان يفرض سقف الذاكرة، حُدِّث مع القرار.
-await test('س2ق.3 التأكيد يفتح حتى مساحة القرص لا حتى سقف الذاكرة (الجهاز ده)', () => {
+await test('M02: لا سقف 512 ولا تأكيد — المسموح مساحة القرص ناقص احتياطي بسقف أمان 100 ج.ب', () => {
   const os = req('node:os');
   const confirmed = archive.archiveAllowanceCeiling(true);
   const plain = archive.archiveAllowanceCeiling(false);
   console.log('     الجهاز:', Math.round(os.totalmem() / MB), 'م.ب | مؤكَّد:', Math.round(confirmed / MB), '| افتراضي:', Math.round(plain / MB));
-  assert.ok(confirmed > plain, 'التأكيد ما فتحش مساحة فوق الافتراضي: ' + Math.round(confirmed / MB));
-  assert.ok(confirmed <= 100 * 1024 * MB, 'التأكيد تجاوز سقف الأمان 100 ج.ب');
-  assert.equal(plain, zipUtil.DEFAULT_MAX_UNCOMPRESSED_TOTAL, 'الافتراضي تغيّر بلا تأكيد');
+  assert.equal(confirmed, plain, 'لسه فيه بوابة تأكيد على الحجم');
+  assert.ok(confirmed <= 100 * 1024 * MB, 'تجاوز سقف الأمان 100 ج.ب');
+  process.env.AGRI_DISK_FREE_OVERRIDE = String(2 * 1024 * MB);
+  try { assert.ok(archive.archiveAllowanceCeiling(false) > 512 * MB, 'قرص 2 ج.ب حر ولسه السقف 512'); }
+  finally { delete process.env.AGRI_DISK_FREE_OVERRIDE; }
 });
 console.log(`\nالنتيجة: ${passed}/${passed + failed} ناجحة\n`);
 process.exit(failed === 0 ? 0 : 1);

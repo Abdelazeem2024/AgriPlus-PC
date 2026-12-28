@@ -34,13 +34,13 @@ try {
   await test('س2ل.2 فشل التحقق بعد التصدير ما يسبش قيداً كاذباً في السجل', async () => {
     const failDest = path.join(work, 'fail.agpbackup');
     // نقطة الحقن تتبع المسار الحالي: التحقق بعد التصدير صار متدفقاً فيقرأ الدليل من الملف.
-    const original = zipUtil.readOwnArchiveStreamedEntry;
-    zipUtil.readOwnArchiveStreamedEntry = async () => { throw new Error('حجم الأرشيف المفكوك يتجاوز الحد المسموح به'); };
+    const original = zipUtil.readOwnArchiveStreamedEntriesFromFile;
+    zipUtil.readOwnArchiveStreamedEntriesFromFile = async () => { throw new Error('حجم الأرشيف المفكوك يتجاوز الحد المسموح به'); };
     let msg = '';
     try {
       await backupArchive.createBackupArchive(ctx, { destFilePath: failDest, password: '', reason: 'manual' });
     } catch (e) { msg = e.message; }
-    finally { zipUtil.readOwnArchiveStreamedEntry = original; }
+    finally { zipUtil.readOwnArchiveStreamedEntriesFromFile = original; }
     assert.match(msg, /المساحة الحرة|فشل التحقق/, 'الرسالة: ' + msg);
     assert.doesNotMatch(msg, /تالفة/, 'مشكلة حجم اتقال عنها تالفة: ' + msg);
     assert.equal(fs.existsSync(failDest), false, 'الأرشيف الفاشل لم يُحذف');

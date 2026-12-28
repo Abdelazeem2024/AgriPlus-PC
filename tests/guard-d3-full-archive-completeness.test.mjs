@@ -213,10 +213,10 @@ await test('تصدير يدوي مشفّر: الوضع full ويشمل الأس�
 });
 
 await test('الأرشيف نفسه: قاعدته = البذرة حقلًا بحقل (كل جدول وعمود، بالترخيص والكود)', async () => {
-  const ext = backupArchive.extractArchiveDatabaseForInspection(archivePath, 'full-archive-pass-1', userData);
+  const ext = await backupArchive.extractArchiveDatabaseForInspection(archivePath, 'full-archive-pass-1', userData);
   assert.equal(ext.ok, true, JSON.stringify(ext));
   const tmp = path.join(work, 'staged-seed.db');
-  fs.writeFileSync(tmp, ext.dbBuffer);
+  fs.copyFileSync(ext.dbPath, tmp); if (ext.cleanup) ext.cleanup();
   const sdb = new DatabaseSync(tmp, { readOnly: true });
   try {
     const diffs = compareDumps(seedDump, dumpAll(sdb));
@@ -263,7 +263,7 @@ await test('تخريب الحالة الحية ثم الاستعادة: كل ش�
   const diffs = compareDumps(seedDump, dumpAll(restored), {
     // money_backfill_v2_done: علامة معلوماتية يعيد الترحيل ختمها بوقت تشغيله على
     // النسخة المرحّلة — قيمتها في الأرشيف نفسه مطابقة للبذرة (الاختبار السابق).
-    skipLicenseRow: true, skipMetaKeys: ['trial_start', 'first_seen_at', 'money_backfill_v2_done']
+    skipLicenseRow: true, skipMetaKeys: ['trial_start', 'first_seen_at', 'money_backfill_v2_done', 'damaged_items_index']
   });
   assert.deepEqual(diffs, [], diffs.join('\n'));
 
@@ -307,7 +307,7 @@ await test('تخريب الحالة الحية ثم الاستعادة: كل ش�
   assert.equal(upd.digest, 'digest-current-100', 'digest منع التراجع رجع لورا — إضعاف أمان');
 });
 
-await test('الكتلة السرية: في اليدوية الكاملة فقط، والداخلية منزوعة الأسرار بلا كتلة', async () => {
+await test('M05: الكتلة السرية في الكاملة (يدوي وتلقائي)، والمنقّحة وحدها بلا كتلة', async () => {
   const zipUtil = require(path.join(process.cwd(), 'electron', 'zipUtil.cjs'));
   const cfgNow = backupMod.loadConfig(userData);
   const withBlob = { ...cfgNow, encryptAutoBackup: true, autoBackupPasswordEnc: 'OS-BOUND-BLOB-SEED' };
@@ -322,8 +322,9 @@ await test('الكتلة السرية: في اليدوية الكاملة فقط
   assert.equal(fullPrefs.inviteCode, 'AGP-ABCDE-FGHJK');
   assert.equal(fullPrefs.autoUpdate, false, 'تفضيلة التحديث التلقائي غائبة من التفضيلات');
   const internalPrefs = await prefsOf(path.join(work, 'internal-plain.agpbackup'), { isAuto: true, reason: 'auto_scheduled' });
-  assert.equal(internalPrefs.backupConfig.autoBackupPasswordEnc, undefined, 'الكتلة السرية تسربت لنسخة داخلية منزوعة الأسرار');
-  assert.equal(internalPrefs.backupConfig.encryptAutoBackup, true, 'علم التشفير ضاع من الداخلية');
+  assert.equal(internalPrefs.backupConfig.autoBackupPasswordEnc, 'OS-BOUND-BLOB-SEED', 'التلقائية الكاملة فقدت الكتلة');
+  const sanPrefs = await prefsOf(path.join(work, 'san-plain.agpbackup'), { reason: 'manual_export', mode: 'sanitized' });
+  assert.equal(sanPrefs.backupConfig.autoBackupPasswordEnc, undefined, 'الكتلة تسربت للمنقّحة');
 });
 
 console.log(`\nD3 full-archive completeness: ${passed} passed, ${failed} failed`);

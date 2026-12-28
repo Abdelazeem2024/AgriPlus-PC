@@ -124,7 +124,11 @@ const res = validate({}, GOOD, CURRENT_ID);
 t('التفعيل نجح والكود والنوع والانتهاء اتكتبوا في license-record.json', () => {
   assert.equal(res.valid, true, res.message);
   const rec = JSON.parse(fs.readFileSync(recordPath, 'utf8'));
-  assert.equal(rec.licenseCode, GOOD, JSON.stringify(rec).slice(0, 200));
+  // M10: الكود في السجل مشفّر على القرص، وبيتفك بقارئ السجل نفسه.
+  assert.equal(rec.licenseCode, undefined, 'الكود نص صريح في السجل');
+  assert.ok(rec.licenseCodeEnc, 'مفيش كود مشفّر في السجل');
+  const licenseRecord = require(path.join(root, 'electron', 'licenseRecord.cjs'));
+  assert.equal(licenseRecord.decryptRecordCode(rec, path.dirname(recordPath)).licenseCode, GOOD, JSON.stringify({keys:Object.keys(rec),type:rec.licenseType,exp:'licenseExpiresAt' in rec,act:rec.licenseActivatedAt,dec:String(licenseRecord.decryptRecordCode(rec, path.dirname(recordPath)).licenseCode||'').slice(0,20),good:GOOD.slice(0,20)}));
   assert.equal(rec.licenseType, 'permanent');
   assert.ok('licenseExpiresAt' in rec);
   assert.ok(rec.licenseActivatedAt);

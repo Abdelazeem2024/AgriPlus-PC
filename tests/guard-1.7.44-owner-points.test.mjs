@@ -24,10 +24,12 @@ eq('زر البحث عن تحديثات بنصوصه', !!(banner.includes('>ال
 // منطق العدّاد من الملف نفسه بمخزن وهمي
 const { countUnreadNotifications, markNotificationsRead } = await import('../src/lib/notificationBadge.ts');
 const store={m:new Map(),getItem(k){return this.m.get(k)??null},setItem(k,v){this.m.set(k,v)}};
-eq('جديدان = عدد 2', !!(countUnreadNotifications(['ann:1','update:1.7.44'],store)===2), true);
-markNotificationsRead(['ann:1','update:1.7.44'],store);
-eq('بعد الفتح يختفي العدد', !!(countUnreadNotifications(['ann:1','update:1.7.44'],store)===0), true);
-eq('إعلان جديد بعدها = 1 فقط', !!(countUnreadNotifications(['ann:1','ann:2','update:1.7.44'],store)===1), true);
+// M24: أول تشغيل يزرع الموجود مقروءاً بصمت (لا أحمر على قديم)، والجديد بعده يعدّ.
+eq('أول تشغيل: الموجود بلا عدد أحمر', !!(countUnreadNotifications(['ann:0'],store)===0), true);
+eq('جديدان = عدد 2', !!(countUnreadNotifications(['ann:0','ann:1','update:1.7.44'],store)===2), true);
+markNotificationsRead(['ann:0','ann:1','update:1.7.44'],store);
+eq('بعد الفتح يختفي العدد', !!(countUnreadNotifications(['ann:0','ann:1','update:1.7.44'],store)===0), true);
+eq('إعلان جديد بعدها = 1 فقط', !!(countUnreadNotifications(['ann:0','ann:1','ann:2','update:1.7.44'],store)===1), true);
 eq('جلب الإعلانات دوري وعند عودة النت', !!(top.includes('setInterval(loadAnnouncements') && top.includes("addEventListener('online', loadAnnouncements)")), true);
 eq('الصنف المخصص محفوظ مستقلًا', !!(exp.includes('agri-expense-custom-categories')), true);
 console.log(`\nنقاط 1.7.44: فحوص ${checks} · فاشل ${failed}`);

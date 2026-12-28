@@ -9,8 +9,8 @@ const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
 const require = createRequire(path.join(ROOT, 'package.json'));
 
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-const spec = String(pkg.dependencies?.xlsx || '');
-assert.ok(spec, 'xlsx مش في dependencies');
+const spec = String(pkg.dependencies?.xlsx || pkg.devDependencies?.xlsx || '');
+assert.ok(spec, 'xlsx مش في dependencies/devDependencies');
 assert.ok(!/\^?0\.18\./.test(spec), 'المواصفة لسه بتسمح بـ0.18.x: ' + spec);
 
 const installed = JSON.parse(fs.readFileSync(path.join(ROOT, 'node_modules', 'xlsx', 'package.json'), 'utf8')).version;

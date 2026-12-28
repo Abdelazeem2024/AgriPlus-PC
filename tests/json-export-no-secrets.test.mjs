@@ -25,7 +25,7 @@ payload.settings = { ...(payload.settings || {}), profitPassword: '4321' };
 const seed = db.saveAllData(payload, { replaceAll: true });
 assert.equal(seed && seed.success, true, 'التجهيز فشل: ' + JSON.stringify(seed && seed.error));
 
-const exported = db.exportJson();
+const exported = db.exportJson({ mode: 'sanitized' });
 
 test('١) التصدير ما فيهوش تكلفة الشراء (costAtSale)', () => {
   assert.equal(exported.includes('costAtSale'), false, 'الملف فيه costAtSale');

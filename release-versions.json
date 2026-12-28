@@ -213,6 +213,198 @@
       "bytes": 5066218,
       "buildId": "1.7.33-d35846dbadef-g680a718e3dfc",
       "note": "الزيب المسلَّم اتبنى عند 680a718e قبل كوميت السجل 3cd90050، فنسخة السجل اللي جوه الزيب متأخرة بكوميت واحد. البصمة هنا هي بصمة الملف المسلَّم."
+    },
+    {
+      "version": "1.7.34",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.35",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.36",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.37",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.38",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.39",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.40",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.41",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.42",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.43",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.44",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.45",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.46",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.47",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.48",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.49",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.50",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.51",
+      "commit": "unknown",
+      "zip": "unknown",
+      "sha256": "unknown",
+      "bytes": "unknown",
+      "buildId": "unknown",
+      "note": "سجل تاريخي غير موثّق في الشجرة — الحقول مجهولة صراحة، لا بصمة مخترعة (M33)."
+    },
+    {
+      "version": "1.7.52",
+      "commit": "unknown-not-yet-uploaded-2026-12-28",
+      "zip": "AgriPlus-PC-1.7.52-modified-only-vs-1.7.51.zip",
+      "sha256": "bf5e2f5a26695cfe7c2e81ce08b99eee2e88cf004eed446b4cfa7f0fec96dbd0",
+      "bytes": 994592,
+      "buildId": "1.7.52-51b732831c69",
+      "status": "delivered-modified-only",
+      "note": "حزمة ملفات معدلة فقط مقابل 1.7.51 (120 ملفًا)؛ البصمة والحجم مقاسان من الزيب المسلَّم نفسه، والكوميت غير معروف صراحة (لم يُرفع بعد وقت التسجيل)."
+    },
+    {
+      "version": "1.7.53",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.53-modified-only.zip",
+      "sha256": "e626537d83fa0e1c4290377c80dee3f0677461cd1fc79544c138be6466d5ea02",
+      "bytes": 1036000,
+      "buildId": "1.7.53-767c9aabed06",
+      "status": "delivered-modified-only",
+      "note": "حزمة ملفات معدلة فقط تراكمية مقابل 1.7.51 (131 ملفًا في الزيب، 130 تُرفع لgit وبيان السلامة gitignored)؛ لم تُرفع فعليًا — تجاوزتها 1.7.54 التراكمية، لا ترفع 1.7.53."
+    },
+    {
+      "version": "1.7.54",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.54-modified-only.zip",
+      "sha256": "unknown-pending-packaging-see-file-list",
+      "bytes": "unknown-pending-packaging-see-file-list",
+      "buildId": "1.7.54-3f2c5640ef3b",
+      "status": "pending-packaging",
+      "note": "حزمة ملفات معدلة فقط تراكمية مقابل 1.7.51 في المستودع (1.7.53 لم تُرفع)؛ بصمة الزيب وحجمه الحقيقيان في قائمة الملفات المرافقة (الزيب لا يحمل بصمة نفسه)، والكوميت غير معروف صراحة حتى الرفع."
     }
   ]
 }

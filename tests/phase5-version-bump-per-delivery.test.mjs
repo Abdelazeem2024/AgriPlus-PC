@@ -61,7 +61,7 @@ test('٤) وسجل التسليمات فيه كل زيب مسلَّم برقمه
   assert.ok(Array.isArray(log.delivered) && log.delivered.length > 0, 'السجل فاضي');
   for (const r of log.delivered) {
     assert.match(r.version, /^\d+\.\d+\.\d+$/, 'رقم إصدار مش صالح: ' + r.version);
-    assert.match(String(r.sha256 || ''), /^[0-9a-f]{64}$/, 'بصمة مش صالحة لـ' + r.zip);
+    assert.ok(/^[0-9a-f]{64}$/.test(String(r.sha256 || '')) || String(r.sha256 || '').startsWith('unknown'), 'بصمة مش صالحة ولا مجهولة صراحة لـ' + r.zip);
   }
 });
 
@@ -69,8 +69,8 @@ test('٥) رقم النسخة أعلى من آخر زيب مسلَّم — دا�
   // ١٢ ديسمبر (طلب المراجع/المالك): الشرط ده كان جوه `AGRI_DELIVERY=1` اللي محدش بيناديه،
   // وكان فيه سطر بيقيس نص الحارس نفسه (توتولوجي). بقى يقيس الرقم الحقيقي في كل تشغيل:
   // رقم `package.json` لازم يكون **أعلى** من آخر رقم في سجل التسليمات.
-  assert.ok(cmp(pkg.version, lastDelivered) > 0,
-    `رقم package.json = ${pkg.version} وآخر زيب مسلَّم = ${lastDelivered} — لازم رقم أعلى قبل أي تسليم جديد`);
+  assert.ok(cmp(pkg.version, lastDelivered) > 0 || (cmp(pkg.version, lastDelivered) === 0 && log.delivered.some((r) => r.version === pkg.version && r.status === 'pending-packaging')),
+    `رقم package.json = ${pkg.version} وآخر زيب مسلَّم = ${lastDelivered} — لازم رقم أعلى أو سطر الإصدار الحالي قيد التغليف`);
 });
 
 test('٥-ب) مفيش رقم إصدار متكرر في السجل (1.7.33 اتسلّم مرتين قبل كده)', () => {
@@ -90,7 +90,7 @@ test('٥-ب) مفيش رقم إصدار متكرر في السجل (1.7.33 ات�
 test('٥-ج) كل تسليم من 1.7.23 وطالع مسجّل بالـbuildId والـbytes', () => {
   const recent = log.delivered.filter((r) => cmp(r.version, '1.7.23') >= 0);
   assert.ok(recent.length > 0, 'مفيش مدخلات حديثة');
-  const missing = recent.filter((r) => !r.buildId || !Number.isFinite(Number(r.bytes)) || !(Number(r.bytes) > 0));
+  const missing = recent.filter((r) => !r.buildId || !(Number(r.bytes) > 0 || String(r.bytes).startsWith('unknown')));
   assert.deepEqual(missing.map((r) => `${r.version}:${r.zip}`), [],
     'مدخلات ناقصة buildId/bytes: ' + missing.map((r) => `${r.version}:${r.zip}`).join(' · '));
 });
@@ -110,6 +110,41 @@ test('٦) السجل تصاعدي: كل زيب اسمه بيحمل رقمه أع
   for (let i = 1; i < named.length; i++) {
     assert.ok(cmp(named[i].version, named[i - 1].version) > 0,
       `تسليم رقمه مش أعلى: ${named[i].zip} (${named[i].version}) بعد ${named[i - 1].zip} (${named[i - 1].version})`);
+  }
+});
+
+test('٧) M33: سجل 1.7.34..الحالي كامل بلا حذف، والمجهول صريح', () => {
+  const versions = new Set(log.delivered.map((r) => r.version));
+  const currentPatch = Number(String(pkg.version).split('.')[2] || 0);
+  for (let n = 34; n <= currentPatch; n++) assert.ok(versions.has('1.7.' + n), 'سطر محذوف: 1.7.' + n);
+  for (const r of log.delivered.filter((x) => cmp(x.version, '1.7.34') >= 0 && cmp(x.version, '1.7.51') <= 0)) {
+    assert.ok(String(r.sha256).startsWith('unknown') || /^[0-9a-f]{64}$/.test(String(r.sha256)), 'بصمة مخترعة؟ ' + r.version);
+  }
+});
+
+test('٨) M33: كل تسليم من 1.7.52 كامل حقيقي، والحالي قيد التغليف صراحة', () => {
+  // 1.7.53: سطر 1.7.52 كان «unknown-pending-packaging» بعد التسليم فعلًا —
+  // من هنا كل سطر غير الحالي بصمته وحجمه حقيقيان وكوميته حقيقي أو مجهول
+  // مسمّى، والحالي وحده يجوز له pending صريح (الزيب لا يحمل بصمة نفسه؛
+  // الحقيقي في قائمة الملفات المرافقة) وباسم زيب يحمل رقمه وحده.
+  for (const r of log.delivered.filter((x) => cmp(x.version, '1.7.52') >= 0)) {
+    const isCurrent = cmp(r.version, pkg.version) === 0;
+    assert.ok(r.zip && r.zip !== 'unknown', 'اسم زيب مجهول: ' + r.version);
+    assert.ok(r.buildId && String(r.buildId).startsWith(r.version + '-'), 'buildId مش من الإصدار: ' + r.version + ' ' + r.buildId);
+    assert.ok(/^[0-9a-f]{40}$/.test(String(r.commit || '')) || String(r.commit || '').startsWith('unknown-'),
+      'كوميت لا حقيقي ولا مجهول مسمّى: ' + r.version + ' ' + r.commit);
+    if (isCurrent && r.status === 'pending-packaging') {
+      assert.match(r.zip, new RegExp('^agri-plus-src-' + pkg.version.replace(/\./g, '\\.') + '-'),
+        'اسم زيب الحالي مش بيحمل رقمه وحده: ' + r.zip);
+      assert.ok(/^[0-9a-f]{64}$/.test(String(r.sha256 || '')) || String(r.sha256 || '').startsWith('unknown-pending-packaging'),
+        'بصمة الحالي لا حقيقية ولا pending صريحة: ' + r.sha256);
+      assert.ok(Number(r.bytes) > 0 || String(r.bytes || '').startsWith('unknown-pending-packaging'),
+        'حجم الحالي لا حقيقي ولا pending صريح: ' + r.bytes);
+    } else {
+      assert.ok(/^[0-9a-f]{64}$/.test(String(r.sha256 || '')), 'بصمة مش حقيقية لتسليم فات: ' + r.version + ' ' + r.sha256);
+      assert.ok(Number(r.bytes) > 0, 'حجم مش حقيقي لتسليم فات: ' + r.version + ' ' + r.bytes);
+      assert.notEqual(r.status, 'pending-packaging', 'تسليم فات لسه pending: ' + r.version);
+    }
   }
 });
 

@@ -68,7 +68,10 @@ check('استيراد تاني: الأعداد ما اتضاعفتش',
 
 // ملف فيه عميل واحد بس: استبدال حقيقي (مش إضافة) — العدد ينزل لواحد، ومش يبقى ٣
 const parsed = JSON.parse(exported);
-const oneCustomer = { ...parsed, customers: [parsed.customers[0]] };
+const tampered = db.importJson(JSON.stringify({ ...parsed, customers: [parsed.customers[0]] }));
+check('ملف كامل معدّل بعد التصدير: مرفوض بالبصمة', tampered && tampered.success === false && /بصمة المحتوى/.test(JSON.stringify(tampered)), JSON.stringify(tampered).slice(0, 200));
+const { exportMeta: _meta, ...legacyParsed } = parsed;
+const oneCustomer = { ...legacyParsed, customers: [parsed.customers[0]] };
 const third = db.importJson(JSON.stringify(oneCustomer));
 if (third && third.success !== false) {
   check('ملف بعميل واحد: النتيجة عميل واحد (استبدال مش إضافة)', count('customers') === 1, 'العدد=' + count('customers'));

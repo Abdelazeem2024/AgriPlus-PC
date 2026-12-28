@@ -62,7 +62,9 @@ function computeSrcHash() {
   for (const f of files) {
     h.update(path.relative(ROOT, f).split(path.sep).join('/'));
     h.update('\0');
-    h.update(fs.readFileSync(f));
+    // 1.7.53: نفس تطبيع CRLF في build-stamp.cjs — الهوية ما تتغيّرش بنهايات السطور
+    const bytes = fs.readFileSync(f);
+    h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8'));
     h.update('\0');
   }
   return h.digest('hex');

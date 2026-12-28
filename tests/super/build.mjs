@@ -29,7 +29,7 @@ const LIB_MODULES = [
   'lineCost', 'whyBalance', 'productAudit', 'representativeAudit', 'invoiceSaveGate', 'invoicePrint', 'returnCancel',
   // قرار ١٤ ديسمبر: قارئ تواريخ الاستيراد — الحراس بتقيسه من الحزمة زي باقي المكتبات
   'importDates',
-  'licenseLock', 'licenseUi', 'activationFeedback'
+  'licenseLock', 'licenseUi', 'activationFeedback', 'moneyMarks'
 ];
 
 // ١٦ ديسمبر: البديل بيتكتب وقت الاستيراد — `libs()` (المتزامنة) و`harness` بيحتاجوه قبل `buildAll`.

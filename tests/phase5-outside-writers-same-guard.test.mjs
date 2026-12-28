@@ -81,7 +81,7 @@ await test('٥) والعلم اللي بيفتح الباب مش مقروء من
 
 await test('٦) والاستعادة الحقيقية (backupArchive) لسه بتنده القاعدة بـfullRestore مباشرةً', () => {
   const src = fs.readFileSync(path.join(ROOT, 'electron/backupArchive.cjs'), 'utf8');
-  assert.match(src, /saveAllData\([^)]*\{\s*replaceAll:\s*true,\s*fullRestore:\s*true/,
+  assert.match(src, /importJsonFromFile\([\s\S]{0,200}fullRestore:\s*true/,
     'مسار الاستعادة الكاملة مش بيمرّر fullRestore — الاستعادة هتبقى مستحيلة');
 });
 

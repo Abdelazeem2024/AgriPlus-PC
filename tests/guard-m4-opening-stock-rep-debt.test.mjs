@@ -186,7 +186,8 @@ await test('M4: أرشيف كامل من قاعدة حقيقية واستعاد�
   assert.equal(seed.success, true, 'seed: ' + (seed.error || ''));
   assert.equal(bal(db.loadAllData()).balance, 250, 'الرصيد بعد الحفظ والتحميل من القاعدة');
   // ملف النقل JSON: التكلفة منزوعة بقرار D3، لكن رابط المندوب باقٍ والقيمة مجهولة مسمّاة
-  const transfer = JSON.parse(db.exportJson());
+  const transfer = JSON.parse(db.exportJson({ mode: 'sanitized' }));
+  assert.equal(JSON.parse(db.exportJson()).openingInventoryDocs[0].items[0].unitCost, 40, 'الكامل بلا تكلفة أول المدة');
   assert.equal(transfer.openingInventoryDocs[0].items[0].representativeId, 'r1');
   assert.equal(transfer.openingInventoryDocs[0].items[0].unitCost, undefined);
   const transferBal = bal(transfer);

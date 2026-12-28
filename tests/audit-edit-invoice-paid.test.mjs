@@ -54,7 +54,7 @@ window.electronAPI = {
   getMachineId: async () => ({ success: true, machineId: 'T' }),
   dbInitStatus: async () => ({ ok: true }),
   dbLoad: async () => ({ success: true, data: db.loadAllData() }),
-  dbSave: async (payload) => { saves.push(JSON.parse(JSON.stringify({ invoices: (payload.invoices || []).map((i) => ({ id: i.id, total: i.total })), collections: (payload.collections || []).length, collectionAmounts: (payload.collections || []).map((c) => c.amount) }))); return db.saveAllData(payload); },
+  dbSave: async (payload) => { const invRows = payload.__delta ? (payload.__delta.tables.invoices?.upsert || []) : (payload.invoices || []); const colRows = payload.__delta ? (payload.__delta.tables.collections?.upsert || []) : (payload.collections || []); saves.push(JSON.parse(JSON.stringify({ invoices: invRows.map((i) => ({ id: i.id, total: i.total })), collections: colRows.length, collectionAmounts: colRows.map((c) => c.amount), delta: !!payload.__delta }))); return db.saveAllData(payload); },
   licenseRead: async () => ({ success: true, license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true } }),
   dbNextInvoiceNumber: async () => ({ success: true, number: 'INV-T-' + Math.floor(Math.random() * 1e9) }),
   showMessageSync: (m) => alerts.push(String(m)),
@@ -146,7 +146,7 @@ assert.equal(rows[2].confirm, 0, 'تسديد الفرق بلا سؤال');
 assert.equal(rows[2].after.debt, 0, 'الدين صفر بعد تسديد الفرق');
 assert.equal(rows[2].after.collections, 2, 'تحصيلان: الفاتورة + فرق التعديل');
 assert.equal(rows[2].saves, 1, 'التعديل والتحصيل في حفظة واحدة — مش نداءين');
-assert.ok(rows[2].lastSave.collections >= 2, 'الحفظة نفسها شايلة التحصيلات (مش حفظة تانية)');
+assert.ok(rows[2].lastSave.collections >= 1 && rows[2].lastSave.invoices.some((i) => i.total === 1400), 'الحفظة نفسها شايلة الفاتورة المعدّلة وتحصيل الفرق (مش حفظة تانية)');
 assert.ok(rows[2].lastSave.collectionAmounts.includes(400), 'مبلغ الفرق 400 جوه نفس الحفظة');
 assert.equal(rows[3].confirm, 0, 'التخفيض ما بيسألش');
 assert.equal(rows[3].after.debt, -800, 'تخفيض الإجمالي بيسيب رصيد دائن للعميل (-800)');

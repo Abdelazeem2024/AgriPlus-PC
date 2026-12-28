@@ -70,7 +70,7 @@ const LABELS = {
   returns: 'قيمة المرتجعات',
   returnsCost: 'تكلفة المرتجعات (معكوسة)',
   profit: 'صافي الربح',
-  ratio: 'نسبة الربح'
+  ratio: 'نسبة الربح الإجمالي (قبل المصروفات)'
 };
 
 function payloadFor(sc) {

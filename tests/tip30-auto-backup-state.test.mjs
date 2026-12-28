@@ -21,7 +21,8 @@ function test(name, fn) {
 }
 
 const enabledNoPath = B.normalizeConfig({ enabled: true });
-const enabledWithPath = B.normalizeConfig({ enabled: true, backupPath: '/tmp/agri-backups' });
+const enabledWithPath = B.normalizeConfig({ enabled: true, backupPath: '/tmp/agri-backups', encryptAutoBackup: true, autoBackupPasswordEnc: 'enc' });
+const plainWithPath = B.normalizeConfig({ enabled: true, backupPath: '/tmp/agri-backups' });
 const off = B.normalizeConfig({ enabled: false, backupPath: '/tmp/agri-backups' });
 
 test('التجهيز: مُفعَّل بلا مجلد بيفضل بلا مجلد بعد التطبيع', () => {
@@ -70,5 +71,6 @@ test('الرد للواجهة بيحمل الحالة المحسوبة (وظيف
   assert.ok(src.includes('autoBackupLabel: autoState.label'), 'الرد مش بيحمل النص');
 });
 
+test('إعداد قديم مكشوف: حالة ترحيل مسماة لا صمت', () => { const s=B.getAutoBackupState(plainWithPath); assert.equal(s.state,'enabled-needs-password'); assert.equal(s.scheduling,false); assert.ok(s.hint.includes('كلمة سر البرنامج')); });
 console.log(`النتيجة: ${passed} ناجحة، ${failed} فاشلة`);
 process.exit(failed === 0 ? 0 : 1);

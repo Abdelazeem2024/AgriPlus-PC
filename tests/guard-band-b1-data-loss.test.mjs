@@ -145,7 +145,7 @@ await test('D1: 12,001 حركة ثم حفظ عادي بنافذة 10,000 ⇒ ا�
 });
 
 // ── D3 ────────────────────────────────────────────────────────────────
-await test('D3: JSON ملف نقل — لا تكاليف ولا كود تفعيل ولا هاش، ومسمّى كذلك', () => {
+await test('M05: JSON كامل حرفي افتراضياً، والمنقّح وحده بلا تكاليف/كود/هاش', () => {
   live().prepare("UPDATE license SET license_code='AGRI2.SECRET-CODE-XYZ' WHERE id=1").run();
   db.resignDbSeal(db.initDatabase());
   const p = payload();
@@ -164,16 +164,18 @@ await test('D3: JSON ملف نقل — لا تكاليف ولا كود تفعي�
   assert.equal(saveRes.success, true, JSON.stringify(saveRes));
   const json = db.exportJson();
   const parsed = JSON.parse(json);
-  assert.equal(parsed.exportMeta.kind, 'transfer-json');
-  assert.equal(parsed.exportMeta.costsStripped, true);
-  assert.ok(!json.includes('SECRET-CODE-XYZ'), 'كود التفعيل خرج في JSON');
-  assert.ok(!json.includes('777123'), 'تكلفة أول المدة خرجت في JSON');
-  assert.ok(!json.includes('888123'), 'تكلفة التسوية خرجت في JSON');
-  assert.ok(!json.includes('costAtSale'), 'costAtSale خرج في JSON');
-  assert.equal(parsed.products[0].purchasePrice, undefined);
+  assert.equal(parsed.exportMeta.mode, 'full');
+  assert.equal(parsed.exportMeta.costsStripped, false);
+  assert.ok(json.includes('SECRET-CODE-XYZ'), 'الكامل فقد كود التفعيل');
+  assert.ok(json.includes('777123') && json.includes('888123'), 'الكامل فقد التكاليف');
+  const san = db.exportJson({ mode: 'sanitized' });
+  const sanParsed = JSON.parse(san);
+  assert.equal(sanParsed.exportMeta.mode, 'sanitized');
+  assert.ok(!san.includes('SECRET-CODE-XYZ') && !san.includes('777123') && !san.includes('costAtSale'), 'المنقّح سرّب سراً/تكلفة');
+  assert.equal(sanParsed.products[0].purchasePrice, undefined);
 });
 
-await test('D3: أرشيف يدوي كامل بالتكلفة والكود، وداخلي (auto) بلا أسرار', async () => {
+await test('M05: أرشيف يدوي وتلقائي كاملان، والمنقّح وحده بلا أسرار/تكلفة', async () => {
   const arc = await import('../electron/backupArchive.cjs').catch(() => null);
   const archive = arc && (arc.default || arc);
   // backupArchive.cjs CommonJS — التحميل عبر require من نفس الشجرة
@@ -190,16 +192,16 @@ await test('D3: أرشيف يدوي كامل بالتكلفة والكود، و�
   const autoPath = path.join(work, 'auto.agpbackup');
   const auto = await backupArchive.createBackupArchive(ctx, { destFilePath: autoPath, password: 'auto-pass-123', isAuto: true, reason: 'auto_scheduled' });
   assert.equal(auto.success, true, JSON.stringify(auto));
-  assert.equal(auto.manifest.exportMode, 'internal-secret-stripped');
-  assert.equal(auto.manifest.includesSecrets, false);
+  assert.equal(auto.manifest.exportMode, 'full');
+  assert.equal(auto.manifest.includesSecrets, true);
   assert.equal(manual.manifest.includesSecrets, true);
   // فكّ الأرشيفين وافحص قاعدة كل واحد فعلياً: اليدوي فيه الكود والتكلفة، الداخلي بلا أسرار
   const { DatabaseSync } = await import('node:sqlite');
-  function stagedSecrets(file, password, tag) {
-    const ext = backupArchive.extractArchiveDatabaseForInspection(file, password, userData);
+  async function stagedSecrets(file, password, tag) {
+    const ext = await backupArchive.extractArchiveDatabaseForInspection(file, password, userData);
     assert.equal(ext.ok, true, JSON.stringify(ext));
     const tmp = path.join(work, tag + '.db');
-    fs.writeFileSync(tmp, ext.dbBuffer);
+    fs.copyFileSync(ext.dbPath, tmp); if (ext.cleanup) ext.cleanup();
     const sdb = new DatabaseSync(tmp, { readOnly: true });
     try {
       return {
@@ -209,13 +211,18 @@ await test('D3: أرشيف يدوي كامل بالتكلفة والكود، و�
       };
     } finally { sdb.close(); }
   }
-  const manualSecrets = stagedSecrets(manualPath, 'manual-pass-123', 'manual-staged');
+  const manualSecrets = await stagedSecrets(manualPath, 'manual-pass-123', 'manual-staged');
   assert.equal(manualSecrets.licenseCode, 'AGRI2.SECRET-CODE-XYZ', 'النسخة الكاملة فقدت كود التفعيل');
   assert.equal(manualSecrets.purchasePrice, 100, 'النسخة الكاملة فقدت التكلفة');
-  const autoSecrets = stagedSecrets(autoPath, 'auto-pass-123', 'auto-staged');
-  assert.equal(autoSecrets.licenseCode, '', 'النسخة الداخلية تحمل كود التفعيل');
-  assert.equal(autoSecrets.profitPassword, '', 'النسخة الداخلية تحمل هاش كلمة سر الأرباح');
-  assert.equal(autoSecrets.purchasePrice, 100, 'النسخة الداخلية فقدت التكلفة (هي نسخة كاملة بلا أسرار فقط)');
+  const autoSecrets = await stagedSecrets(autoPath, 'auto-pass-123', 'auto-staged');
+  assert.equal(autoSecrets.licenseCode, 'AGRI2.SECRET-CODE-XYZ', 'التلقائية الكاملة فقدت الكود');
+  assert.equal(autoSecrets.purchasePrice, 100, 'التلقائية فقدت التكلفة');
+  const sanPath = path.join(work, 'sanitized.agpbackup');
+  const san = await backupArchive.createBackupArchive(ctx, { destFilePath: sanPath, password: 'san-pass-123', reason: 'manual_export', mode: 'sanitized' });
+  assert.equal(san.manifest.exportMode, 'sanitized');
+  const sanSecrets = await stagedSecrets(sanPath, 'san-pass-123', 'san-staged');
+  assert.equal(sanSecrets.licenseCode, '', 'المنقّحة تحمل الكود');
+  assert.equal(sanSecrets.purchasePrice, null, 'المنقّحة تحمل التكلفة');
 });
 
 // ── D2 ────────────────────────────────────────────────────────────────

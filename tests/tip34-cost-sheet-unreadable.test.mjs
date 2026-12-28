@@ -34,7 +34,7 @@ const out = path.join(TMP, `.tmp-tip34-page-${process.pid}.cjs`);
 fs.writeFileSync(stubCtx, `import React from 'react';
 export const __rec: any = { data: null };
 const noop = () => undefined;
-export function useApp(): any { const api: any = { data: __rec.data || {}, resolveMoneyMark: noop, exportToJSONAsync: async () => ({ success: true }) }; return new Proxy(api, { get(t: any, p) { return p in t ? t[p] : noop; } }); }
+export function useApp(): any { const api: any = { data: __rec.data || {}, resolveMoneyMark: noop, exportToJSONAsync: async () => ({ success: true }), verifyProfitPassword: async (p: string) => ({ valid: p === 'shop-pass-1', hasPassword: true }), setProfitPassword: async () => ({ success: true }) }; return new Proxy(api, { get(t: any, p) { return p in t ? t[p] : noop; } }); }
 export function AppProvider({ children }: any) { return React.createElement(React.Fragment, null, children); }
 `);
 fs.writeFileSync(stubPdf, `export const __pdf: any = { calls: [] };
@@ -91,7 +91,7 @@ const dataFor = (invoiceTotal) => basePayload({
   stockReceipts: [{ id: 'sr1', receiptNumber: 'SR-1', representativeId: 'r1', representativeName: 'أحمد مندوب', company: 'شركة النيل', date: DAY, items: [{ productId: 'p1', productName: 'مبيد', unit: 'عبوة', quantity: 10, unitCost: 120, total: 1200, costUnknown: false }], notes: '', createdAt: NOW, updatedAt: NOW }],
   representativeReturns: [], payments: [],
   stockMovements: [], inventoryLayers: [], auditLogs: [], openingInventoryDocs: [],
-  settings: { name: 'محل', phone: '', address: '', logo: '', currency: 'ج.م', hasProfitPassword: false }
+  settings: { name: 'محل', phone: '', address: '', logo: '', currency: 'ج.م', profitPassword: 'shop-pass-1', hasProfitPassword: true }
 });
 
 /** بيضغط زرار «طباعة / PDF» اللي جنب عنوان ورقة التكلفة، ويرجّع خيارات الورقة. */
@@ -106,6 +106,17 @@ async function costSheetPaper(invoiceTotal) {
   const root = createRoot(W.document.getElementById('root'));
   await act(async () => { root.render(React.createElement(page.ReportsPage)); });
   await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+  // M04: ورقة التكلفة ورا بوابة كلمة مرور الأرباح — الفتح من واجهتها الحقيقية
+  const pwInputs = [...W.document.querySelectorAll('input[type="password"]')];
+  assert.ok(pwInputs.length > 0, 'بوابة كلمة مرور الأرباح مش ظاهرة في التقارير');
+  const setVal = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set;
+  await act(async () => {
+    for (const input of pwInputs) { setVal.call(input, 'shop-pass-1'); input.dispatchEvent(new W.Event('input', { bubbles: true })); }
+  });
+  const openBtn = [...W.document.querySelectorAll('button')].find((b) => /^(فتح|تعيين وفتح)$/.test(clean(b.textContent)));
+  assert.ok(openBtn, 'زرار فتح بوابة الأرباح مش موجود');
+  await act(async () => { openBtn.dispatchEvent(new W.MouseEvent('click', { bubbles: true })); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
   const titleEl = [...W.document.querySelectorAll('p')].find((p) => /ورقة تكلفة المبيعات وتقييم المخزون/.test(clean(p.textContent)));
   assert.ok(titleEl, 'عنوان ورقة التكلفة مش موجود في صفحة التقارير');
   const box = titleEl.parentElement;

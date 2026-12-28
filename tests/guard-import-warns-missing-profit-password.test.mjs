@@ -69,12 +69,14 @@ await test('٢) وملف فيه كلمة سر ⇒ مفيش تنبيه كاذب',
   assert.equal((res.warnings || []).some((w) => String(w).includes('كلمة سر أرباح')), false, 'تنبيه كاذب مع إن كلمة السر موجودة');
 });
 
-await test('٣) والتصدير نفسه ما بيبعتش الهاش (سبب التنبيه)', async () => {
+await test('٣) الكامل يحمل الهاش والمنقّح وحده ما بيبعتش الهاش (سبب التنبيه)', async () => {
   const { db } = await import('./helpers/db-harness.mjs').then((m) => m.loadDbModule({ tag: 'notice-export' }));
   db.setProfitPassword('', 'shop-pass-2026');
-  const exported = db.exportJson();
-  assert.equal(exported.includes('scrypt:'), false, 'التصدير فيه تجزئة كلمة السر');
-  assert.equal(String(JSON.parse(exported).settings.settingsPasswordHash || ''), '', 'التصدير فيه حقل الهاش');
+  const full = db.exportJson();
+  assert.equal(full.includes('scrypt:'), true, 'الكامل بلا تجزئة كلمة السر');
+  const exported = db.exportJson({ mode: 'sanitized' });
+  assert.equal(exported.includes('scrypt:'), false, 'المنقّح فيه تجزئة كلمة السر');
+  assert.equal(String(JSON.parse(exported).settings.settingsPasswordHash || ''), '', 'المنقّح فيه حقل الهاش');
 });
 
 console.log(`\nالنتيجة: ${passed} ناجح · ${failed} فاشل\n`);

@@ -90,7 +90,7 @@ async function phaseOk() {
   await ctx.flush(600);
   const app = ctx.app();
   const invoice = ((app && app.data && app.data.invoices) || []).find((i) => i && i.number === mobileNumber) || null;
-  const savedInvoices = saves.length ? (saves[0].payload.invoices || []) : [];
+  const savedInvoices = saves.length ? (saves[0].payload.invoices || saves[0].payload.__delta?.tables?.invoices?.upsert || []) : [];
   const out = {
     mobileNumber,
     invoice: invoice && {

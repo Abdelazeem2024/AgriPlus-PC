@@ -28,12 +28,12 @@ eq('٥) والرسالة بتسمّي الفاتورة', /INV-9/.test(String(neg
 // ٣) إجمالي ≠ بنود − خصم
 const badTotal = run({ ...base, invoices: [{ id: 'i8', number: 'INV-8', customerId: 'c1', customerName: 'عميل', items: [{ productId: 'p1', productName: 'صنف', quantity: 2, unitPrice: 100, total: 200 }], subtotal: 200, discount: 0, total: 500, date: D, notes: '', createdAt: D, updatedAt: D }] });
 console.log(`  إجمالي غلط: ${JSON.stringify(String(badTotal.message || '')).slice(0, 160)}`);
-eq('٦) إجمالي غير متسق مرفوض', badTotal.success, false);
-eq('٧) والرسالة بتقول الفرق', /الإجمالي 500/.test(String(badTotal.message || '')), true);
+eq('٦) إجمالي غير متسق: الاستيراد يكتمل معلّمًا (M11 لا رفض ولا صمت)', badTotal.success, true);
+eq('٧) والتحذير بيقول الفرق بالرقمين', /اختلاف إجمالي مستند/.test((badTotal.warnings || []).join(' ')) && /مخزَّن 500/.test((badTotal.warnings || []).join(' ')) && /سطوره 200/.test((badTotal.warnings || []).join(' ')), true);
 
 // ٤) مجموع البنود ≠ الإجمالي قبل الخصم
 const badSum = run({ ...base, invoices: [{ id: 'i7', number: 'INV-7', customerId: 'c1', customerName: 'عميل', items: [{ productId: 'p1', productName: 'صنف', quantity: 2, unitPrice: 100, total: 200 }], subtotal: 900, discount: 0, total: 900, date: D, notes: '', createdAt: D, updatedAt: D }] });
-eq('٨) مجموع بنود مخالف مرفوض', badSum.success, false);
+eq('٨) مجموع بنود مخالف: يكتمل معلّمًا بتحذير مسمّى', badSum.success === true && /اختلاف إجمالي مستند/.test((badSum.warnings || []).join(' ')), true);
 
 // ٥) الفرق الصغير (قرش/قرشين من التقريب) ما يرفضش
 const rounding = run({ ...base, invoices: [{ id: 'i6', number: 'INV-6', customerId: 'c1', customerName: 'عميل', items: [{ productId: 'p1', productName: 'صنف', quantity: 3, unitPrice: 33.33, total: 99.99 }], subtotal: 99.99, discount: 0, total: 100, date: D, notes: '', createdAt: D, updatedAt: D }] });

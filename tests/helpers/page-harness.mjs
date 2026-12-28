@@ -16,10 +16,15 @@ const STUB_PATH = path.join(ROOT, 'tests', 'helpers', 'react-stub.cjs');
 export async function buildPagesBundle(pageNames) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agri-pages-'));
   const lucideNames = new Set();
-  for (const f of pageNames) {
-    const src = fs.readFileSync(path.join(ROOT, 'src', 'pages', f + '.tsx'), 'utf8');
-    for (const m of src.matchAll(/import\s*\{([^}]+)\}\s*from\s*'lucide-react'/g)) {
-      m[1].split(',').map((x) => x.trim()).filter(Boolean).forEach((n) => lucideNames.add(n));
+  // أيقونات المكوّنات المشتركة أيضًا (صفحة تستورد مكوّنًا بأيقونة جديدة كانت تكسر الحزمة)
+  const scanDirs = [path.join(ROOT, 'src', 'pages'), path.join(ROOT, 'src', 'components')];
+  for (const dir of scanDirs) {
+    for (const f of fs.readdirSync(dir)) {
+      if (!/\.tsx?$/.test(f)) continue;
+      const src = fs.readFileSync(path.join(dir, f), 'utf8');
+      for (const m of src.matchAll(/import\s*\{([^}]+)\}\s*from\s*'lucide-react'/g)) {
+        m[1].split(',').map((x) => x.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean).forEach((n) => lucideNames.add(n));
+      }
     }
   }
   const lucideStub = path.join(dir, 'lucide-stub.js');
@@ -96,4 +101,17 @@ export function textOf(node) {
   if (node.__provider) return textOf(node.children);
   const fromProps = node.props && node.props.children !== undefined ? textOf(node.props.children) : '';
   return fromProps || (node.children ? textOf(node.children) : '');
+}
+
+/** M04: unlock the profit gate through its real UI (seed settings.profitPassword
+ *  with the same password, hasProfitPassword: true). Returns fresh nodes. */
+export async function unlockProfitGate(render, settle, password = 'shop-pass-1') {
+  let nodes = collect(render());
+  const inputs = nodes.filter((n) => n.props && n.props.type === 'password' && typeof n.props.onChange === 'function');
+  for (const input of inputs) input.props.onChange({ target: { value: password } });
+  nodes = collect(render());
+  const btn = nodes.find((n) => n.props && typeof n.props.onClick === 'function' && /^(فتح|تعيين وفتح)$/.test(textOf(n).trim()));
+  if (btn) btn.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  if (settle) await settle(80);
+  return collect(render());
 }

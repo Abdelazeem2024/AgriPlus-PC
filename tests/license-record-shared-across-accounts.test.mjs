@@ -151,7 +151,7 @@ test('٥) الشخصي فيه كود والمشترك فاضي ⇒ إقلاع و
   const boot5 = child('boot', ud5, shared5);
   assert.equal(boot5.state, 'valid', 'الحالة بعد الترحيل "' + boot5.state + '"');
   const sharedRec = JSON.parse(fs.readFileSync(path.join(shared5, 'license-record.json'), 'utf8'));
-  assert.ok(String(sharedRec.licenseCode || '').trim(), 'المشترك لسه بلا كود بعد الإقلاع');
+  assert.ok(sharedRec.licenseCodeEnc && !sharedRec.licenseCode, 'المشترك لسه بلا كود مشفّر بعد الإقلاع');
   assert.equal(sharedRec.recordSync && sharedRec.recordSync.migratedTo, 'shared', 'الترحيل مش مسجَّل في السجل');
   assert.ok(sharedRec.recordSync && sharedRec.recordSync.migratedAt, 'الترحيل بلا تاريخ');
   // بعد الترحيل: المشترك هو المرجع — مسح الملف الشخصي ما بيأثرش.

@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import esbuild from 'esbuild';
+import { applySavePayload } from './apply-save-payload.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = process.cwd();
@@ -113,6 +114,10 @@ export async function mountAppProvider(opts = {}) {
   };
 
   const saveCalls = [];
+  const rawSaveCalls = [];
+  // M08: saveCalls entries are the state after the DB applies the payload
+  // (delta upserts/deletes merged), with the raw envelope markers attached.
+  let appliedState = JSON.parse(JSON.stringify(opts.initialData || emptyData));
   let closeFlush = null;
   // AG-P1-س2 (د): الخيارات التي جاءت مع كل حفظ (مثل إقرار حذف واسع) — الشاشة تقرؤها القاعدة.
   const saveOptions = [];
@@ -123,10 +128,16 @@ export async function mountAppProvider(opts = {}) {
     dbLoad: async () => ({ success: true, data: { ...(opts.initialData || emptyData), ...(opts.loadExtra || {}) } }),
     dbAckInvoiceSeqWarning: async () => { ackCalls.push(1); return { ok: true }; },
     dbSave: async (payload, options) => {
+      rawSaveCalls.push(payload);
+      const idx = saveCalls.length;
       saveCalls.push(payload);
       saveOptions.push(options || null);
-      if (opts.dbSave) return opts.dbSave(payload, options);
-      return { success: true };
+      const res = opts.dbSave ? await opts.dbSave(payload, options) : { success: true };
+      if (!res || res.success !== false) {
+        appliedState = applySavePayload(appliedState, payload);
+        saveCalls[idx] = appliedState;
+      }
+      return res;
     },
     dbExportJson: async () => ({ success: true, data: '{}' }),
     // AG-P2-N1: مسار الإغلاق الحقيقي — يُستدعى من الاختبار لقياس ما يُكتب عند الإغلاق
@@ -166,5 +177,5 @@ export async function mountAppProvider(opts = {}) {
 
   const ctx = () => stub.__lastProviderValue();
 
-  return { mod, ctx, stub, env, alerts, confirms, saveCalls, saveOptions, ackCalls, settle, pump, storage, api, emptyData, closeFlush: async () => { if (closeFlush) await closeFlush(); } };
+  return { mod, ctx, stub, env, alerts, confirms, saveCalls, rawSaveCalls, savedState: () => appliedState, saveOptions, ackCalls, settle, pump, storage, api, emptyData, closeFlush: async () => { if (closeFlush) await closeFlush(); } };
 }

@@ -133,7 +133,11 @@ assert.equal(movementDelta, -4);
 assert.equal(writes, priorWrites + 1);
 confirms.length = 0;
 assert.equal(await edit(11), true, 'ordinary correction remains available');
-assert.equal(confirms.length, 0, 'does not warn for an increase back to positive');
+// M13: restoring quantity reprices the sale line (unknown -> known 100), so the
+// before-save preview fires once; it is a preview, not a negative-stock warning.
+assert.equal(confirms.length, 1, 'one repricing preview for the restored cost');
+assert.match(confirms[0], /معاينة قبل الحفظ/);
+assert.doesNotMatch(confirms[0], /سالب/);
 assert.equal(view().stock, 3);
 assert.equal(view().layers.filter(l => l.receiptId === before.receipt.id).reduce((n, l) => n + l.quantity, 0), 3, 'raising the corrected quantity back does not invent available units');
 {

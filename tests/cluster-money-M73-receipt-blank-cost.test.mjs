@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import esbuild from 'esbuild';
 import { mountAppProvider } from './helpers/app-context-harness.mjs';
-import { collect, textOf } from './helpers/page-harness.mjs';
+import { collect, textOf, unlockProfitGate } from './helpers/page-harness.mjs';
 
 const ROOT = process.cwd();
 /**
@@ -94,7 +94,7 @@ const initialData = {
   customers: [], representatives: [rep], products: [productNoPrice], invoices: [], collections: [], returns: [],
   stockReceipts: [], inventoryLayers: [], representativeReturns: [], payments: [], stockMovements: [],
   openingInventoryDocs: [], openingInventoryAdjustments: [], auditLogs: [], trialStart: DAY,
-  settings: { openingCostSelfEntryAckAt: '2026-12-09', name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
+  settings: { openingCostSelfEntryAckAt: '2026-12-09', name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: 'shop-pass-1', hasProfitPassword: true },
   license: { activated: false, type: 'trial', machineId: '' }
 };
 
@@ -104,6 +104,7 @@ const PAGE = 'page:StockReceipts';
 async function openForm() {
   const m = await mountAppProvider({ bundlePath, initialData });
   const render = () => { m.stub.__beginRender(PAGE); return m.mod.StockReceiptsPage({}); };
+  await unlockProfitGate(render, m.settle);
   let tree = render();
   // زرار «فاتورة شراء جديدة»
   const newBtn = collect(tree).find(n => n.type === 'button' && typeof n.props.onClick === 'function'

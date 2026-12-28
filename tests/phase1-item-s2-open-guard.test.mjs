@@ -1,7 +1,7 @@
 /**
  * س2 (الحارس): جدار الفتح يُحسب من ذاكرة الجهاز لا من رقم ثابت، ويُقاس بعدّ رخيص قبل التحميل.
  *
- * الميل والثابت من قياس فعلي: 20 م.ب + 1.9 كيلوبايت لكل فاتورة، ونصف الذاكرة سقف V8 التقريبي.
+ * الميل والثابت من قياس فعلي: 20 م.ب + 2.3 كيلوبايت لكل فاتورة (مقاس 2026-12-27: كامل كسول 2.216 + هامش؛ رؤوس 0.40)، ونصف الذاكرة سقف V8 التقريبي.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -28,22 +28,22 @@ await test('س2ح.1 الجدار والحد على 2/4/8/16 جيجا', () => {
     console.log(`     ${gb} جيجا: جدار ${r.wall} | حد ${r.limit} | حالة ${r.state}`);
     return { gb, ...r };
   });
-  assert.equal(rows[0].wall, 541103);
-  assert.equal(rows[0].limit, 405827);
-  assert.equal(rows[1].wall, 1092985);
-  assert.equal(rows[1].limit, 819738);
-  assert.equal(rows[2].wall, 2196749);
-  assert.equal(rows[3].wall, 4404277);
+  assert.equal(rows[0].wall, 446998);
+  assert.equal(rows[0].limit, 335248);
+  assert.equal(rows[1].wall, 902900);
+  assert.equal(rows[1].limit, 677175);
+  assert.equal(rows[2].wall, 1814706);
+  assert.equal(rows[3].wall, 3638316);
   for (const r of rows) assert.equal(r.state, 'normal', 'حالة 300 ألف على ' + r.gb + ' جيجا');
 });
 
 await test('س2ح.2 الحالتان: تحذير عند الحد، ووضع آمن عند الجدار', () => {
   const mem = 2 * 1024 ** 3;
-  const warn = assessOpenCapacity(405827, mem);
+  const warn = assessOpenCapacity(335248, mem);
   assert.equal(warn.state, 'warn');
-  const safe = assessOpenCapacity(541103, mem);
+  const safe = assessOpenCapacity(446998, mem);
   assert.equal(safe.state, 'safe');
-  const below = assessOpenCapacity(405826, mem);
+  const below = assessOpenCapacity(335247, mem);
   assert.equal(below.state, 'normal');
 });
 
@@ -93,7 +93,7 @@ try {
     const cap = JSON.parse(line.slice(line.indexOf('{')));
     assert.ok(cap.heapLimitMb > 0, 'سقف الـheap غير مقروء: ' + line);
     assert.ok(cap.heapLimitMb < cap.totalMemMb / 2, 'سقف الـheap ليس أصغر من نصف الذاكرة: ' + line);
-    assert.ok(cap.wall <= Math.floor(((cap.heapLimitMb - 20) * 1024) / 1.9), 'الجدار أكبر من سقف الـheap: ' + line);
+    assert.ok(cap.wall <= Math.floor(((cap.heapLimitMb - 20) * 1024) / 2.3), 'الجدار أكبر من سقف الـheap: ' + line);
   });
 } finally { /* ignore */ }
 

@@ -33,7 +33,9 @@ function srcHashOf(dir, electronDir = null) {
     .filter(({ rel }) => !skip.has(rel));
   for (const { f } of kept.sort((a, b) => (a.rel < b.rel ? -1 : 1))) {
     h.update(path.relative(path.dirname(dir), f).split(path.sep).join('/'));
-    h.update('\0'); h.update(fs.readFileSync(f)); h.update('\0');
+    // 1.7.53: نفس تطبيع CRLF في build-stamp.cjs
+    const bytes = fs.readFileSync(f);
+    h.update('\0'); h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8')); h.update('\0');
   }
   return h.digest('hex');
 }

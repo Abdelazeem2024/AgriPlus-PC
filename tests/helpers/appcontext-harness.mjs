@@ -8,6 +8,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { applySavePayload } from './apply-save-payload.mjs';
 
 const ROOT = process.cwd();
 
@@ -106,11 +107,13 @@ export function mount(el) {
 
   const alerts = [];
   const saves = [];
+  const rawSaves = [];
+  let appliedState = JSON.parse(JSON.stringify(data || {}));
   const closeCallbacks = [];
   const notifyCalls = [];
   const base = {
     dbLoad: async () => ({ success: true, data: JSON.parse(JSON.stringify(data)) }),
-    dbSave: async (payload) => { saves.push(payload); return { success: true }; },
+    dbSave: async (payload) => { rawSaves.push(payload); appliedState = applySavePayload(appliedState, payload); saves.push(appliedState); return { success: true }; },
     dbIntegrityReport: async () => ({ success: true, relationsUnmeasured: [], relationsCheckedDocs: 0 }),
     onRequestFlushBeforeClose: (cb) => { closeCallbacks.push(cb); return () => {}; },
     notifyFlushComplete: () => { notifyCalls.push(Date.now()); }
@@ -132,6 +135,7 @@ export function mount(el) {
   return {
     alerts,
     saves,
+    rawSaves,
     notifyCalls,
     closeCallbacks,
     /** زي ما main.cjs بيطلب من الواجهة تفرّغ قبل الإغلاق. */

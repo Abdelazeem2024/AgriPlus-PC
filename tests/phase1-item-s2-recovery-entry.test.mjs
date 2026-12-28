@@ -267,7 +267,7 @@ test('ص2ر.9 نسخ .agpbackup التي يأخذها البرنامج تُدر�
     corrupt();
     const listed = db.listRecoveryCandidates();
     const archC = listed.candidates.find((c) => c.path === archivePath) || null;
-    const info = db.inspectRecoveryArchive(archivePath);
+    const info = await db.inspectRecoveryArchive(archivePath);
     const res = await db.recoverDatabaseFromArchive(archivePath);
     const loaded = res.success ? db.loadAllData() : null;
     const logPath = path.join(path.dirname(live), 'recovery-log.txt');

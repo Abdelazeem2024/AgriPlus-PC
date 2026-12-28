@@ -17,7 +17,14 @@ function buildId(): string {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), {
+    // Band B: الخط يُبنى من src/assets مرة واحدة؛ نسخة public/fonts تبقى في
+    // المستودع للتحقق ولا تُشحن مكررة داخل dist.
+    name: 'drop-duplicated-public-font',
+    closeBundle() {
+      try { fs.rmSync(path.join(__dirname, 'dist', 'fonts'), { recursive: true, force: true }); } catch { /* */ }
+    }
+  }],
   base: './',
   resolve: {
     alias: {

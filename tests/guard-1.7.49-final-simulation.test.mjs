@@ -147,10 +147,10 @@ const saleSplit = {
 // ================= B2/B3: ترتيب التحقق والجدول الغائب =================
 {
   const archive = src('electron/backupArchive.cjs');
-  const dropAt = archive.indexOf('applyDateDecisionsToJson(parsed');
-  const validateAt = archive.indexOf('validateAndSanitizeImportPayload(parsed)');
-  ok(dropAt > -1 && validateAt > -1 && dropAt < validateAt, 'B3 dropInvalid applied before validator');
-  ok(archive.includes('liveSummary'), 'B2 absent table uses live summary');
+  // Band A: قرارات التاريخ تُمرَّر للاستيراد المتدفق وتُحسب من معاينة متدفقة
+  // قبل الكتابة، والجدول الغائب يتوقع عدده من إحصاء القاعدة الحية قبل الكتابة.
+  ok(archive.includes('inspectJsonFileStreaming') && archive.includes('dateDecisions: dateDecisions || {}'), 'B3 dropInvalid applied before validator');
+  ok(archive.includes('preWriteStats') && archive.includes('sanitizedJsonAbsentTables.includes(table)'), 'B2 absent table uses live summary');
   const importDates = require(path.join(ROOT, 'electron/importDates.cjs'));
   const payload = { invoices: [{ id: 'i1', date: 'bad-date', total: 10 }, { id: 'i2', date: '2026-04-01', total: 20 }] };
   const r = importDates.applyDateDecisionsToJson(payload, { dropInvalid: true });

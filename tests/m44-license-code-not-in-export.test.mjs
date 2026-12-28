@@ -19,7 +19,7 @@ const CODE = 'AGRI2.SECRETSECRETSECRET.SIGNATURESIGNATURE';
 test('التصدير ما فيهوش كود الترخيص', () => {
   const d = db.liveDatabase();
   d.prepare("UPDATE license SET activated=1, type='yearly', machine_id='MID', license_code=?, expires_at='2027-06-01' WHERE id=1").run(CODE);
-  const out = db.exportJson();
+  const out = db.exportJson({ mode: 'sanitized' });
   assert.equal(out.includes('SECRETSECRET'), false, 'كود الترخيص لسه بيخرج نصاً صريحاً في التصدير');
   const parsed = JSON.parse(out);
   assert.ok(parsed.license, 'صف الترخيص اختفى بالكامل من التصدير');

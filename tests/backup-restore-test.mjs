@@ -97,6 +97,11 @@ Module._load = function (request, parent, isMain) {
         },
         getVersion: () => '1.7.6',
         isPackaged: true
+      },
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (v) => Buffer.from('enc:' + v, 'utf8'),
+        decryptString: (b) => Buffer.from(b).toString('utf8').replace(/^enc:/, '')
       }
     };
   }
@@ -430,7 +435,8 @@ await test('3. Round-Trip Export & Atomic Restore preserves 100% of 14 tables (n
   // الوقت، الحساب يطلع 620 والتست يعدّي وهو غلط. العدد المتوقَّع لسطور الحذف هنا واحد بالظبط.
   assert.equal(removalAuditRows.length, 1, 'سطور حذف غير متوقعة');
   assert.equal(exportedJson.auditLogs.length - removalAuditRows.length, 620);
-  assert.equal(exportedJson.settings.profitPassword, '');
+  assert.match(exportedJson.settings.profitPassword, /^scrypt:/, 'التصدير الكامل يحمل هاش كلمة الأرباح (كل حرف)');
+  assert.ok(!JSON.parse(dbMod.exportJson({ mode: 'sanitized' })).settings.profitPassword, 'المنقّح يحمل كلمة الأرباح');
 
   const exportRes = await backupArchive.createBackupArchive(ctx, {
     destFilePath: unencryptedArchivePath,
@@ -588,6 +594,7 @@ await test('7. Cross-machine backup restores 100% business data while resetting 
   const entries = zipUtil.readZipArchive(fs.readFileSync(unencryptedArchivePath));
   const manifest = JSON.parse(entries.get('manifest.json').toString('utf8'));
   manifest.sourceMachineIdHash = crypto.createHash('sha256').update('OTHER-PC-MACHINE-ID-XYZ').digest('hex');
+  manifest.sourceMachineIdHashes = [manifest.sourceMachineIdHash];
   manifest.backupId = 'cross-machine-backup-id';
 
   // بند 16: بيان الأرشيف داخل نطاق بصمة (manifest.sha256). النسخة الحقيقية من جهاز تاني
@@ -674,10 +681,12 @@ await test('9. Auto-backup scheduler respects daily/weekly windows, blocks insta
   // اختبار جدولة التوقيت يومي وأسبوعي
   const nowMorning = new Date('2026-12-08T08:30:00');
   const nowEvening = new Date('2026-12-08T21:15:00');
-  assert.equal(backupMod.isBackupDue({ enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'daily', scheduledTime: '20:00', lastBackupDate: '2026-12-07' }, nowMorning), false);
-  assert.equal(backupMod.isBackupDue({ enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'daily', scheduledTime: '20:00', lastBackupDate: '2026-12-07' }, nowEvening), true);
-  assert.equal(backupMod.isBackupDue({ enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'weekly', scheduledTime: 'upon_open', lastBackupAt: '2026-12-04T10:00:00Z' }, nowEvening), false);
-  assert.equal(backupMod.isBackupDue({ enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'weekly', scheduledTime: 'upon_open', lastBackupAt: '2026-11-29T10:00:00Z' }, nowEvening), true);
+  const autoCfg = { encryptAutoBackup: true, autoBackupPasswordEnc: 'enc-test' };
+  assert.equal(backupMod.isBackupDue({ enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'daily', scheduledTime: '20:00', lastBackupDate: '2026-12-07' }, nowEvening), false, 'بلا كلمة مرور النسخ التلقائي مش مستحق');
+  assert.equal(backupMod.isBackupDue({ ...autoCfg, enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'daily', scheduledTime: '20:00', lastBackupDate: '2026-12-07' }, nowMorning), false);
+  assert.equal(backupMod.isBackupDue({ ...autoCfg, enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'daily', scheduledTime: '20:00', lastBackupDate: '2026-12-07' }, nowEvening), true);
+  assert.equal(backupMod.isBackupDue({ ...autoCfg, enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'weekly', scheduledTime: 'upon_open', lastBackupAt: '2026-12-04T10:00:00Z' }, nowEvening), false);
+  assert.equal(backupMod.isBackupDue({ ...autoCfg, enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'weekly', scheduledTime: 'upon_open', lastBackupAt: '2026-11-29T10:00:00Z' }, nowEvening), true);
 
   // اختبار Verify-Before-Prune على 8 نسخ متتالية بحد احتفاظ = 7
   const autoDir = path.join(TEMP_ROOT, 'autoRetentionTest');
@@ -691,6 +700,7 @@ await test('9. Auto-backup scheduler respects daily/weekly windows, blocks insta
     backupBeforeRestore: true,
     backupBeforeMigrate: true
   }, TEST_USER_DATA);
+  assert.equal(backupMod.setAutoBackupPassword('shop-pass-1', true, TEST_USER_DATA).success, true);
 
   for (let i = 0; i < 8; i++) {
     const fakeNow = new Date(2026, 11, 1 + i, 12, 0, i);
