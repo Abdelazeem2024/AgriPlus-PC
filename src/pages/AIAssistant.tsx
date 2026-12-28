@@ -257,7 +257,7 @@ export default function AIAssistant() {
         {history.length === 0 && (
           <div className="space-y-4 py-2">
             <div className="bg-surface border border-slate-200 dark:border-slate-700 rounded-2xl p-4 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              اسأل بلغتك الطبيعية أو بالعامية المصرية عن أي رقم في بياناتك؛ يجلب المساعد الأرقام من قاعدة البيانات بدقة دون اختلاق أي بيانات غير مسجلة، ويفهم الأسئلة المركبة ومتابعة الحوار.
+              اسأل بالعامية عن أي رقم في بياناتك.
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {SUGGESTIONS.map(s => (

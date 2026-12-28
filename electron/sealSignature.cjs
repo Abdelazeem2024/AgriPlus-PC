@@ -24,7 +24,8 @@ const SIG_VERSION = 1;
 function sealPayload(seal) {
   const sha = String((seal && seal.sha256) || '');
   const size = Number((seal && seal.size) || 0);
-  return `${ALG}|${SIG_VERSION}|${sha}|${size}`;
+  const rev = seal && seal.revision != null ? `|rev:${Number(seal.revision) || 0}` : '';
+  return `${ALG}|${SIG_VERSION}|${sha}|${size}${rev}`;
 }
 
 /**

@@ -9,7 +9,7 @@ import { appAlert } from '../lib/dialogs';
 import { moneyMarkNodes } from '../components/MoneyMarkList';
 import { allMoneyMarks } from '../lib/moneyMarks';
 import { whyCustomerBalance } from '../lib/whyBalance';
-import { orphanDocumentsForCustomer, orphanCustomerWarning, creditBalanceCause, collectCustomerUnreadableAmounts, invoiceHasUnreadableAmount, returnHasUnreadableAmount, collectionHasUnreadableAmount, sumMoneyRows, countInvoiceUnreadableFields, countReturnUnreadableFields, countCollectionUnreadableFields } from '../lib/accounting';
+import { orphanDocumentsForCustomer, orphanCustomerWarning, creditBalanceCause, collectCustomerUnreadableAmounts, invoiceHasUnreadableAmount, returnHasUnreadableAmount, collectionHasUnreadableAmount, sumMoneyRows, countInvoiceUnreadableFields, countReturnUnreadableFields, countCollectionUnreadableFields, documentTotalMismatches, documentMismatchNoteText } from '../lib/accounting';
 import { toAmount } from '../lib/amounts';
 
 type Mode = 'summary' | 'detailed';
@@ -28,6 +28,16 @@ export default function CustomerStatement() {
   // ١٥ ديسمبر: مستندات باسم العميل بمعرّف مش موجود — بتتسمّى، مش تتحسب صفراً كأنه حقيقة
   const orphanText = useMemo(
     () => (customer ? orphanCustomerWarning(orphanDocumentsForCustomer(customer, data) as any) : null),
+    [customer, data]
+  );
+
+  // D2 (1.7.53): علم اختلاف الإجمالي على كشف العميل شاشةً وورقًا — رصيده على
+  // المخزَّن، والفرق مسمّى بدل ما يظهر في التقارير بس.
+  const customerMismatchText = useMemo(
+    () => (customer ? documentMismatchNoteText(documentTotalMismatches({
+      invoices: (data.invoices || []).filter(i => String(i.customerId) === String(customer.id)),
+      returns: (data.returns || []).filter(r => String(r.customerId) === String(customer.id))
+    })) : ''),
     [customer, data]
   );
 
@@ -112,7 +122,7 @@ export default function CustomerStatement() {
       rows.push({
         date: ret.date,
         // قرار ١٤ ديسمبر (D4): سطرين واضحين — خصم على الحساب، وكاش خارج للعميل — عشان الأرقام تتقاطع.
-        desc: (mode === 'detailed' ? 'خصم على الحساب (مرتجع)' : 'خصم على الحساب — مرتجع مبيعات') + (damaged ? ' — بنودها لا تُقرأ، تكلفتها غير معروفة' : '') + (unreadableReturn ? ' — مبلغه غير مقروء' : ''),
+        desc: (mode === 'detailed' ? 'خصم على الحساب (مرتجع)' : 'خصم على الحساب — مرتجع مبيعات') + (Number((ret as any).discount) > 0 ? ` — خصم المرتجع −${formatCurrency(Number((ret as any).discount))}` : '') + (damaged ? ' — بنودها لا تُقرأ، تكلفتها غير معروفة' : '') + (unreadableReturn ? ' — مبلغه غير مقروء' : ''),
         debit: 0,
         credit: unreadableReturn ? 0 : ret.total,
         detail: mode === 'detailed' ? (damaged ? `${itemsDetail ? itemsDetail + ' | ' : ''}البنود غير مقروءة — القيمة المخزَّنة هي الإجمالي فقط` : itemsDetail) : undefined,
@@ -268,13 +278,17 @@ export default function CustomerStatement() {
     }
     const shownExclusions = namedExclusions.slice(0, 3);
     const hiddenExclusions = namedExclusions.length - shownExclusions.length;
-    const exclusionNotes = totals.excludedRecords > 0
-      ? [
-          ...shownExclusions,
-          ...(hiddenExclusions > 0 ? [`و${hiddenExclusions} غيرهم`] : []),
-          `${totals.excludedRecords} سجل مستبعد من إجماليات الكشف (${totals.excludedFields} حقل مبلغ غير مقروء) — صفوفه مطبوعة بنصها المخزَّن ولم تُحسب صفراً.`
-        ]
-      : undefined;
+    const exclusionNotes = [
+      ...(totals.excludedRecords > 0
+        ? [
+            ...shownExclusions,
+            ...(hiddenExclusions > 0 ? [`و${hiddenExclusions} غيرهم`] : []),
+            `${totals.excludedRecords} سجل مستبعد من إجماليات الكشف (${totals.excludedFields} حقل مبلغ غير مقروء) — صفوفه مطبوعة بنصها المخزَّن ولم تُحسب صفراً.`
+          ]
+        : []),
+      ...(customerMismatchText ? [customerMismatchText] : [])
+    ];
+    const printNotes = exclusionNotes.length > 0 ? exclusionNotes : undefined;
     if (mode === 'summary') {
       return {
         title: `كشف حساب — ${customer.name} (إجمالي)`,
@@ -293,7 +307,7 @@ export default function CustomerStatement() {
         ]),
         balanceSummary,
         currency: shopCurrency(data.settings),
-        notes: exclusionNotes
+        notes: printNotes
       };
     }
     return {
@@ -314,7 +328,7 @@ export default function CustomerStatement() {
       ]),
       balanceSummary,
       currency: shopCurrency(data.settings),
-      notes: exclusionNotes
+      notes: printNotes
     };
   };
 
@@ -335,6 +349,9 @@ export default function CustomerStatement() {
         <div data-testid="orphan-customer-warning" className="rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-900/20 dark:border-amber-700 p-3 text-sm text-amber-900 dark:text-amber-200">
           <strong>مستندات معرّف عميلها مش موجود:</strong> {orphanText}
         </div>
+      ) : null}
+      {customerMismatchText ? (
+        <p className="text-xs text-amber-700 dark:text-amber-400" data-document-mismatch="customer-statement">{customerMismatchText}</p>
       ) : null}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div className="flex items-center gap-3">

@@ -6,7 +6,7 @@ import { Lock, KeyRound, Search, X } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { formatCurrency, formatDate, includesArabic } from '../lib/utils';
 import { profitCards, customerRowProfit } from '../lib/profitCards';
-import { getInvoiceCost, getReturnCost, getProfitSummary, getCustomerProfitRows, getDamagedDocumentsValue, isLineCostUnknown, isLineCostEstimated, hasUnknownCostPart, invoiceHasUnreadableAmount, returnHasUnreadableAmount } from '../lib/accounting';
+import { getInvoiceCost, getReturnCost, getProfitSummary, getCustomerProfitRows, getDamagedDocumentsValue, isLineCostUnknown, isLineCostEstimated, hasUnknownCostPart, invoiceHasUnreadableAmount, returnHasUnreadableAmount, documentTotalMismatches, documentMismatchNoteText } from '../lib/accounting';
 import { totalExpenses } from '../lib/expenses';
 import { toAmount, moneyCellText } from '../lib/amounts';
 import { unreadableFieldLabel } from '../lib/moneyMarks';
@@ -15,6 +15,7 @@ import { createIdleLock, PROFIT_IDLE_TICK_MS } from '../lib/idleLock';
 import { isInvertedPeriod, INVERTED_PERIOD_MESSAGE } from '../lib/periodRange';
 import { liveReturns } from '../lib/returnCancel';
 import { validateNewProfitPassword } from '../lib/profitPassword';
+import { RecoveryCodeReveal, ForgotProfitPassword } from '../components/ProfitRecovery';
 
 /**
  * حكم قائمة بحث العميل: نفس حكم خلية الجدول — عميل عنده بند تكلفته غير معروفة ما بيتعرضش
@@ -115,7 +116,8 @@ export function customerSuggestionValue(row: { knownProfit: number; unknownCostL
 
 export default function Profits() {
   const submitWrite = useWriteForm();
-  const { data, verifyProfitPassword, setProfitPassword } = useApp();
+  const { data, verifyProfitPassword, setProfitPassword, regenerateProfitRecoveryCode } = useApp();
+  const [recoveryReveal, setRecoveryReveal] = useState('');
   const [unlocked, setUnlocked] = useState(false);
 
   // AGP-156: قفل الخمول. الشاشة كانت بتقفل عند الخروج بس — محل يسيب الجهاز على صفحة الأرباح
@@ -186,6 +188,7 @@ export default function Profits() {
       appAlert(res.error || 'تعذّر حفظ كلمة المرور');
       return;
     }
+    if ((res as any).recoveryCode) setRecoveryReveal(String((res as any).recoveryCode));
     setUnlocked(true);
     setSetupPass('');
     setSetupConfirm('');
@@ -216,7 +219,8 @@ export default function Profits() {
       appAlert(res.error || 'كلمة المرور الحالية غير صحيحة');
       return;
     }
-    appAlert('تم تغيير كلمة المرور بنجاح');
+    if ((res as any).recoveryCode) setRecoveryReveal(String((res as any).recoveryCode));
+    else appAlert('تم تغيير كلمة المرور بنجاح');
     setShowChange(false);
     setOldPass('');
     setNewPass('');
@@ -244,14 +248,14 @@ export default function Profits() {
   // والتالفة منها إيرادها **داخل** المبيعات (البيع حصل ومبلغها مخزَّن ومقروء) وتكلفتها هي المجهولة.
   // كان الملخص بياخد `healthyInvoices` فيطلع 1,000.00 هنا و1,500.00 في التقارير لنفس الفترة.
   const periodExpenses = totalExpenses(data.expenses || [], fromDate || undefined, toDate || undefined);
-  const { sales, cost, discounts, returnsTotal, returnsCost, netProfit, knownNetProfit, expenses: expensesTotal, unknownCostLines, unknownCostSales, unknownCostReturns, estimatedCostLines, estimatedCostSales, zeroCostLines, zeroCostStamped, zeroCostUnstamped, zeroCostSales, zeroCostNames, damagedSales, damagedCount, damagedReturnCount, damagedReturnNumbers, damagedReturnValue, unreadableAmountCount, unreadableAmounts, unreadableExcludedInvoices, unreadableExcludedReturns, unreadableExcludedRecords, unreadableScope } = getProfitSummary(
+  const { sales, cost, discounts, returnsTotal, returnsCost, netProfit, knownNetProfit, expenses: expensesTotal, unknownCostLines, unknownCostSales, unknownCostReturns, estimatedCostLines, estimatedCostSales, zeroCostLines, zeroCostStamped, zeroCostUnstamped, zeroCostSales, zeroCostNames, damagedSales, damagedCount, damagedReturnCount, damagedReturnNumbers, damagedReturnValue, unreadableAmountCount, unreadableAmounts, unreadableExcludedInvoices, unreadableExcludedReturns, unreadableExcludedRecords, unreadableScope, knownNetSales, estimatedCostTotal, estimatedCostSalesValue, estimatedCostReturnsValue, measuredCost, measuredReturnsCost } = getProfitSummary(
     filteredInvoices,
     filteredReturns,
     data.products,
     periodExpenses.total
   );
   // المبيعات المعروفة التكلفة وحدها — مقام نسبة الربح. (M-75: المقدَّرة مش معروفة، فبتخرج كمان.)
-  const knownSales = Math.max(0, sales - (unknownCostSales || 0) - (estimatedCostSales || 0));
+  const knownSales = Math.max(0, knownNetSales ?? (sales - returnsTotal));
   // tip25 (حكم المالك): العدّ والمبلغ يغطيان نفس المجموعة. العدّ يشمل بنود البيع وبنود
   // المرتجع، فالبطاقة تذكر المبلغين معاً — وإلا قرأ المحل «1 بند … مبيعاتها 0.00» لبند
   // مرتجع قيمته 400.00، أي بند قيمته صفر. (الحقلان منفصلان في getProfitSummary.)
@@ -311,6 +315,16 @@ export default function Profits() {
 
   // إعداد أول مرة (قرار المالك ١٤ ديسمبر): تعيين **إجباري** بكلمة يختارها المحل + تأكيد.
   // مفيش كلمة افتراضية تفتح الصفحة، والتغيير بعد كده من جوّه الصفحة عن طريق «تغيير كلمة السر».
+  if (recoveryReveal) {
+    return (
+      <div className="flex items-center justify-center min-h-[60vh]">
+        <div className="w-full max-w-md">
+          <RecoveryCodeReveal code={recoveryReveal} onDone={() => setRecoveryReveal('')} />
+        </div>
+      </div>
+    );
+  }
+
   if (needsSetup) {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
@@ -345,6 +359,7 @@ export default function Profits() {
             placeholder="كلمة المرور" required autoFocus
             className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary" />
           <button type="submit" className="w-full bg-accent-bg text-white py-2.5 rounded-xl font-medium">دخول</button>
+          <ForgotProfitPassword onRecovered={(code) => { if (code) setRecoveryReveal(code); setUnlocked(true); }} />
         </form>
       </div>
     );
@@ -352,6 +367,7 @@ export default function Profits() {
 
   return (
     <div className="space-y-6">
+      {(data as any).invoiceItemsReady === false && <div className="rounded-xl border border-amber-200 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-sm">جاري تحميل بنود الفواتير — أرقام الربح تكتمل بعد لحظات.</div>}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <h2 className="text-2xl font-bold">الأرباح</h2>
@@ -482,6 +498,15 @@ export default function Profits() {
         </div>
       )}
 
+      {/* D2 (1.7.53): علم اختلاف الإجمالي على صفحة الأرباح كمان — الربح محسوب
+          على المخزَّن، والفرق مسمّى هنا زي التقارير واللوحة والعملاء والكشف. */}
+      {(() => {
+        const mm = documentTotalMismatches({ invoices: filteredInvoices, returns: filteredReturns });
+        return mm.length > 0 ? (
+          <p className="text-xs text-amber-700 dark:text-amber-400" data-document-mismatch="profits">{documentMismatchNoteText(mm)}</p>
+        ) : null;
+      })()}
+
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         {/* ٠٨: التكلفة والربح بيقولا «غير معروف» لما مفيش ولا بند تكلفته معروفة — الصفر رقم
             معقول فالمحل ما بيشكّش فيه، والمقصود «مش عارف». الحكم كله في `profitCards`. */}
@@ -493,6 +518,10 @@ export default function Profits() {
             // البطاقة كانت بتعرض `netProfit` لما مفيش بنود مجهولة، و`knownNetProfit` لما فيه.
             // TX-04: `netProfit` بقى هو الربح المؤكد نفسه — مفيش اختيار بين رقمين هنا.
             knownNetProfit,
+            // D4: بسط الهامش إجمالي قبل المصروفات (مثال الشيت 600/900=67%)،
+            // والصافي بعدها (500) نسبته مسمّاة منفصلة في سطر الكرت.
+            knownGrossProfit: Math.round((knownNetProfit + expensesTotal) * 100) / 100,
+            expenses: expensesTotal,
             unknownCostLines,
             unknownCostSales,
             unknownCostReturns,
@@ -517,7 +546,8 @@ export default function Profits() {
                 : cards.sales.note,
               color: tone(cards.sales.tone, 'text-green-600 dark:text-green-400')
             },
-            { label: cards.cost.label, value: cards.cost.value, note: cards.cost.note, color: tone(cards.cost.tone, 'text-orange-600 dark:text-orange-400') },
+            // D6: المقاسة والتقديرية منفصلتان بالرقم على الكرت نفسه، مجموعهما الإجمالي.
+            { label: cards.cost.label, value: cards.cost.value, note: [cards.cost.note, (estimatedCostSalesValue || 0) > 0 ? `مقاسة ${formatCurrency(measuredCost || 0)} · تقديرية ${formatCurrency(estimatedCostSalesValue || 0)} لسطور بيعت من غير طبقة` : ''].filter(Boolean).join(' — '), color: tone(cards.cost.tone, 'text-orange-600 dark:text-orange-400') },
             { label: 'الخصومات', value: formatCurrency(discounts), note: '', color: 'text-slate-600 dark:text-slate-300' },
             {
               label: 'قيمة المرتجعات',
@@ -534,9 +564,15 @@ export default function Profits() {
               value: returnsCost === 0 && unknownCostReturns > 0 ? 'غير معروف'
                 : returnsCost === 0 && unreadableExcludedReturns > 0 ? 'غير معروف'
                 : unreadableExcludedReturns > 0 ? formatCurrency(returnsCost) + '+' : formatCurrency(returnsCost),
-              note: unknownCostReturns > 0
-                ? `${formatCurrency(unknownCostReturns)} مرتجعات تكلفتها غير معروفة — مش داخلة في الرقم`
-                : '',
+              note: [
+                unknownCostReturns > 0
+                  ? `${formatCurrency(unknownCostReturns)} مرتجعات تكلفتها غير معروفة — مش داخلة في الرقم`
+                  : '',
+                // D6: تقديرية المرتجعات كانت مخفية جوه الإجمالي — مقاسة/تقديرية بالرقم.
+                (estimatedCostReturnsValue || 0) > 0
+                  ? `مقاسة ${formatCurrency(measuredReturnsCost || 0)} · تقديرية ${formatCurrency(estimatedCostReturnsValue || 0)}`
+                  : ''
+              ].filter(Boolean).join(' — '),
               color: returnsCost === 0 && (unknownCostReturns > 0 || unreadableExcludedReturns > 0) ? 'text-amber-600 dark:text-amber-400' : 'text-blue-600 dark:text-blue-400'
             },
             { label: 'المصروفات', value: formatCurrency(expensesTotal), note: periodExpenses.unreadable > 0 ? `${periodExpenses.unreadable} مبلغ غير مقروء مستبعد` : 'مخصومة من صافي الربح', color: 'text-rose-600 dark:text-rose-400' },
@@ -624,7 +660,7 @@ export default function Profits() {
       {estimatedCostLines > 0 && (
         <div className="tint-amber rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 text-sm">
           <p className="font-bold text-amber-800 dark:text-amber-300" data-estimated-cost-counter={estimatedCostLines}>
-            {estimatedCostLines} بند بتكلفة مقدَّرة — مبيعاتها {formatCurrency(estimatedCostSales)}
+            مقاس: {formatCurrency(measuredCost || 0)} تكلفة بيع مؤكدة و{formatCurrency(measuredReturnsCost || 0)} تكلفة مرتجعات مؤكدة — مقدَّر: {estimatedCostLines} بند بتكلفة مقدَّرة ({formatCurrency(estimatedCostTotal || 0)}: بيع {formatCurrency(estimatedCostSalesValue || 0)} ومرتجعات {formatCurrency(estimatedCostReturnsValue || 0)}) مبيعاتها {formatCurrency(estimatedCostSales)}
           </p>
           <p className="text-amber-700 dark:text-amber-400 text-xs mt-1">
             الكمية دي ملهاش فاتورة شراء مسجّلة، فاتقيّمت بسعر الشراء وقت البيع. الرقم ظاهر على الفاتورة،
@@ -827,6 +863,15 @@ export default function Profits() {
             <input type="password" value={newConfirm} onChange={e => setNewConfirm(e.target.value)}
               placeholder="تأكيد كلمة المرور الجديدة" required
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary" />
+            <button type="button" className="w-full text-xs font-bold underline"
+              onClick={async () => {
+                const res = await regenerateProfitRecoveryCode(oldPass);
+                if (!res?.success) { appAlert(res?.error || 'اكتب كلمة المرور الحالية أولاً'); return; }
+                setShowChange(false); setOldPass('');
+                if (res.recoveryCode) setRecoveryReveal(String(res.recoveryCode));
+              }}>
+              إعادة توليد كود الاسترداد (القديم يبطل فورًا)
+            </button>
             <div className="flex gap-3">
               <button type="submit" className="flex-1 bg-accent-bg text-white py-2.5 rounded-xl font-medium">حفظ</button>
               <button type="button" onClick={() => setShowChange(false)} className="flex-1 bg-slate-100 dark:bg-slate-700 py-2.5 rounded-xl">إلغاء</button>

@@ -41,15 +41,21 @@
       Sleep 500
     ${Loop}
   ${else}
-  DetailPrint `Closing running "${PRODUCT_NAME}"...`
-  nsExec::Exec `taskkill /im "${APP_EXECUTABLE_FILENAME}"`
-  Pop $R9
-  ${if} $R9 == 0
-    Sleep 800
-    nsExec::Exec `taskkill /f /im "${APP_EXECUTABLE_FILENAME}"`
-    Pop $R9
-    Sleep 400
-  ${endif}
+    ; M17: التثبيت اليدوي كمان ما يقتلش البرنامج بالقوة أبداً — انتظار إغلاق طبيعي
+    ; بمهلة، وبعدها إلغاء التثبيت برسالة، في كل المسارات.
+    StrCpy $R8 0
+    ${Do}
+      ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R9
+      ${if} $R9 == 603
+        ${ExitDo}
+      ${endif}
+      IntOp $R8 $R8 + 1
+      ${if} $R8 >= 30
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Agri Plus is still open. Close it normally and try installing again." /SD IDOK
+        Quit
+      ${endif}
+      Sleep 500
+    ${Loop}
   ${endif}
 !macroend
 
@@ -82,7 +88,15 @@
   ReadEnvStr $0 PROGRAMDATA
   ${If} $0 != ""
     CreateDirectory "$0\Agri Plus"
-    nsExec::Exec 'icacls "$0\Agri Plus" /grant *S-1-5-32-545:(OI)(CI)M /T /C'
+    ; M10: لا Modify للمستخدمين (كان يسمح لحساب تاني يقرأ/يعدّل/يمسح سجل الترخيص
+    ; والتجربة). قراءة+كتابة بلا حذف، والكود نفسه مشفر في السجل.
+    ; Upgrade: strip any old Users Modify/full ACE first, then grant create+append only
+    ; (no W/write-data overwrite of existing shared record files).
+    nsExec::Exec 'icacls "$0\Agri Plus" /remove:g *S-1-5-32-545 /T /C'
+    Pop $R9
+    nsExec::Exec 'icacls "$0\Agri Plus" /grant *S-1-5-32-545:(RX,WD,AD) /C'
+    Pop $R9
+    nsExec::Exec 'icacls "$0\Agri Plus" /grant *S-1-5-32-545:(OI)(CI)(RX,AD) /T /C'
     Pop $R9
   ${EndIf}
 !macroend

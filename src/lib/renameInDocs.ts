@@ -12,11 +12,31 @@
 
 type AnyRow = Record<string, any>;
 
-const mapRows = (rows: AnyRow[] | undefined, fn: (row: AnyRow) => AnyRow): AnyRow[] | undefined =>
-  Array.isArray(rows) ? rows.map((row) => (row && typeof row === 'object' ? fn(row) : row)) : rows;
+// Band B: هوية الصف/المصفوفة تبقى إن لم يتغيّر شيء — دلتا الحفظ يتخطاها
+// بهويتها بدل مقارنة عميقة لجدول كامل عند إعادة تسمية واحدة.
+const mapRows = (rows: AnyRow[] | undefined, fn: (row: AnyRow) => AnyRow): AnyRow[] | undefined => {
+  if (!Array.isArray(rows)) return rows;
+  let changed = false;
+  const out = rows.map((row) => {
+    if (!row || typeof row !== 'object') return row;
+    const next = fn(row);
+    if (next !== row) changed = true;
+    return next;
+  });
+  return changed ? out : rows;
+};
 
-const mapItems = (row: AnyRow, fn: (item: AnyRow) => AnyRow): AnyRow =>
-  Array.isArray(row.items) ? { ...row, items: row.items.map((it) => (it && typeof it === 'object' ? fn(it) : it)) } : row;
+const mapItems = (row: AnyRow, fn: (item: AnyRow) => AnyRow): AnyRow => {
+  if (!Array.isArray(row.items)) return row;
+  let changed = false;
+  const items = row.items.map((it) => {
+    if (!it || typeof it !== 'object') return it;
+    const next = fn(it);
+    if (next !== it) changed = true;
+    return next;
+  });
+  return changed ? { ...row, items } : row;
+};
 
 export type RenameTargets = {
   invoices?: AnyRow[];
@@ -59,7 +79,8 @@ export function renameRepresentativeInDocs<T extends RenameTargets>(data: T, rep
     openingInventoryDocs: mapRows(data.openingInventoryDocs as AnyRow[], (doc) => {
       let next = mapItems(doc, forRep);
       if (Array.isArray((next as any).groups)) {
-        next = { ...next, groups: (next as any).groups.map((g: AnyRow) => forRep(g)) };
+        const groups = mapRows((next as any).groups, forRep);
+        if (groups !== (next as any).groups) next = { ...next, groups };
       }
       return next;
     })

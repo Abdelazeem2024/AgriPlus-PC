@@ -16,6 +16,7 @@ import { invoiceSaveGate } from '../lib/invoiceSaveGate';
 import { stockShortages, stockShortageWarning } from '../lib/stockShortage';
 import SearchSelect from '../components/SearchSelect';
 import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
+import { ensureInvoiceItems } from '../db/storage';
 
 export default function NewInvoice() {
   const submitWrite = useWriteForm();
@@ -77,6 +78,9 @@ export default function NewInvoice() {
   })();
 
   const pickCustomer = (id: string, name: string) => {
+    // رصيد/خطر العميل يقرأ بنود فواتيره (استبعاد غير المقروء) — ضمان محدود.
+    const ids = data.invoices.filter(i => i.customerId === id).map(i => i.id);
+    if (ids.length) ensureInvoiceItems(ids, data).catch((e: any) => appAlert('تعذّر تحميل بنود فواتير العميل — الرصيد المعروض قد لا يكتمل.\n' + String(e?.message || e || '')));
     setCustomerId(id);
     setCustomerName(name);
     setCustomerSearch(name);

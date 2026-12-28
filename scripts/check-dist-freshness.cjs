@@ -94,7 +94,9 @@ function srcContentHash() {
   for (const f of files) {
     h.update(path.relative(base, f).split(path.sep).join('/'));
     h.update('\u0000');
-    h.update(fs.readFileSync(f));
+    // 1.7.53: نفس تطبيع نهايات السطور في build-stamp.cjs بالحرف (CRLF=LF هوية واحدة)
+    const bytes = fs.readFileSync(f);
+    h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8'));
     h.update('\u0000');
   }
   return h.digest('hex');

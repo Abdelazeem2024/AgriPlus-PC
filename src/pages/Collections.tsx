@@ -9,6 +9,7 @@ import { appAlert, appConfirm } from '../lib/dialogs';
 import { collectedOnInvoice, invoiceRemaining } from '../lib/accounting';
 import { liveReturns } from '../lib/returnCancel';
 import SearchSelect from '../components/SearchSelect';
+import { Pager, usePaged } from '../components/Pager';
 import NumberInput from '../components/NumberInput';
 import { readMoney, sumAmounts, ambiguousMoneyMessage, unreadableMoneyMessage } from '../lib/amounts';
 import { collectionOverpayGate } from '../lib/collectionGate';
@@ -35,6 +36,7 @@ export default function Collections() {
   const list = data.collections
     .filter(c => includesArabic(c.customerName, search) || includesArabic(c.notes, search))
     .sort((a, b) => b.date.localeCompare(a.date));
+  const paged = usePaged(list, search);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -118,7 +120,7 @@ export default function Collections() {
           <tbody>
             {list.length === 0 ? (
               <tr><td colSpan={5} className="p-8 text-center text-slate-400">لا توجد تحصيلات</td></tr>
-            ) : list.map(c => (
+            ) : paged.pageRows.map(c => (
               <tr key={c.id} className="border-t border-slate-100 dark:border-slate-700">
                 <td className="p-4 font-medium flex items-center gap-2"><Wallet className="w-4 h-4 text-secondary" />{c.customerName}</td>
                 <td className="p-4">{formatDate(c.date)}</td>
@@ -134,6 +136,8 @@ export default function Collections() {
           </tbody>
         </table>
       </div>
+
+      <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
 
       {show && (
         <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4" onClick={() => setShow(false)}>

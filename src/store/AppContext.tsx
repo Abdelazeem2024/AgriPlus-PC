@@ -10,7 +10,7 @@ import { differencePhrase as layerDifferencePhrase } from '../lib/layerCostPhras
 import { checkProfitPassword, isLegacyDefaultStored, validateNewProfitPassword } from '../lib/profitPassword';
 import { registerMutationDrain } from '../db/storage';
 import {
-  loadData, loadDataAsync, saveData, flushToSqlite, setRestoredDataInMemory, acknowledgeInvoiceSeqWarning,
+  loadData, loadDataAsync, saveData, flushToSqlite, setRestoredDataInMemory, acknowledgeInvoiceSeqWarning, onInvoiceItemsLoaded, ensureInvoiceItems, invoiceItemsState, registerInvoiceItemsData,
   setSaveErrorListener, addAudit, getTrialDaysLeft, isLicenseValid, getStorageMode,
   readUnsavedMarker, clearUnsavedMarker, UNSAVED_MARKER_MESSAGE
 } from '../db/storage';
@@ -175,7 +175,11 @@ interface AppContextType {
   // Settings & Auth
   updateSettings: (s: Partial<CompanySettings>) => void;
   verifyProfitPassword: (password: string) => Promise<{ valid: boolean; hasPassword: boolean }>;
-  setProfitPassword: (oldPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string }>;
+  setProfitPassword: (oldPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string; recoveryCode?: string; hasRecoveryCode?: boolean }>;
+  regenerateProfitRecoveryCode: (password: string) => Promise<any>;
+  resetProfitPasswordWithRecoveryCode: (code: string, newPassword: string) => Promise<any>;
+  resetProfitPasswordWithDeveloperCode: (token: string, newPassword: string) => Promise<any>;
+  getProfitRecoveryDeviceCode: () => Promise<any>;
   /**
    * AGP-075: إقرار المالك إنه بيدخل تكاليف أول المدة بنفسه من غير كلمة سر أرباح.
    * بيتسجّل في سطر التدقيق بتاريخه، وبيفتح التكاليف في شاشة أول المدة لوحدها.
@@ -262,8 +266,13 @@ function restoreRemainderToOldestLayer(
 function repricedInvoicesText(before: any[], after: any[]): string {
   const moves = repricedInvoiceMoves(before, after);
   if (moves.length === 0) return '';
-  const rows = moves.map((m) => `فاتورة ${m.number}: تكلفتها ${m.beforeCost} ← ${m.afterCost} (${m.delta > 0 ? '+' : ''}${m.delta})`
-    + (m.unknownBefore !== m.unknownAfter ? `، وسطورها المجهولة التكلفة ${m.unknownBefore} ← ${m.unknownAfter}` : ''));
+  const rows = moves.map((m) => `فاتورة ${m.number}: التكلفة المعروفة ${m.beforeCost} ← ${m.afterCost} (${m.delta > 0 ? '+' : ''}${m.delta})، الربح المعروف ${m.profitBefore} ← ${m.profitAfter}`
+    + ((m.unknownSalesBefore !== m.unknownSalesAfter || m.unknownQtyBefore !== m.unknownQtyAfter)
+      ? `، مبيعات بلا تكلفة معروفة ${m.unknownSalesBefore} ← ${m.unknownSalesAfter} (كمية مجهولة ${m.unknownQtyBefore} ← ${m.unknownQtyAfter}) — ربحها غير معروف، مش صفر`
+      : '')
+    + ((m.estimatedSalesBefore !== m.estimatedSalesAfter || m.estimatedQtyBefore !== m.estimatedQtyAfter)
+      ? `، مبيعات بتكلفة مقدَّرة ${m.estimatedSalesBefore} ← ${m.estimatedSalesAfter} (كمية مقدَّرة ${m.estimatedQtyBefore} ← ${m.estimatedQtyAfter}) — خارج الربح المؤكد`
+      : ''));
   return `إعادة تسعير فواتير قائمة بسبب الاستلام: ${rows.join('؛ ')}`;
 }
 
@@ -461,6 +470,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => { cancelled = true; if (typeof off === 'function') off(); };
   }, []);
 
+  // M06: اكتمال بنود الفواتير يعيد العرض بالأرقام الكاملة.
+  useEffect(() => onInvoiceItemsLoaded(() => {
+    setData((prev) => ({ ...prev, invoiceItemsReady: invoiceItemsState().ready } as AppData));
+  }), []);
+
   // تحميل البيانات من SQLite عند التشغيل في Electron (دون تجاوز صامت عند الفشل)
   useEffect(() => {
     let cancelled = false;
@@ -632,6 +646,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // AG-P2-20: رقم فاتورة طُلب لحفظ لم يتم — يُعاد استعماله بدل أن يُحرق في العدّاد.
   const pendingInvoiceNumberRef = useRef<string>('');
+  // Band B: بنود كسولة — عملية تقرأ بنوداً تضمنها أولاً (محدودة/شاملة)
+  // وترفض بالاسم لو تعذّر التحميل؛ لا حساب على items:[] أبداً.
+  const ensureItemsOrRefuse = async (ids?: string[]): Promise<boolean> => {
+    try { await ensureInvoiceItems(ids, dataRef.current); return true; }
+    catch (e: any) {
+      appAlert('تعذّر تحميل بنود الفواتير اللازمة لهذه العملية — لم يُنفَّذ شيء.\n' + String(e?.message || e || ''));
+      return false;
+    }
+  };
+  const customerInvoiceIds = (customerId: string): string[] =>
+    (dataRef.current.invoices || []).filter(i => i.customerId === customerId).map(i => i.id);
   const persist = async (newData: AppData, audit?: AuditSpec): Promise<{ ok: boolean; error?: string; changedInvoices?: StoredInvoiceChange[] }> => {
     // شبكة أمان الخانات: خانة فيها نص غامض أو غير مقروء في أي صفحة ⇒ مفيش حفظ، والرسالة بتسمّيها.
     // قبل كده القيمة القديمة (غالباً صفر) كانت بتتحفظ بصامت في الصفحات اللي لسه مش موصولة بالجارد.
@@ -885,7 +910,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             const fw = futureDateWarning(effective, 'تاريخ سريان الرصيد الافتتاحي');
             if (fw && !appConfirm(fw)) return false;
           }
-          const totalBefore = getCustomerBalance(beforeRow, cur);
+          if (!await ensureItemsOrRefuse(customerInvoiceIds(id))) return false;
+          const totalBefore = getCustomerBalance(beforeRow, dataRef.current);
           const totalAfter = roundMoney(totalBefore - oldVal + newVal);
           if (!appConfirm(
             `تغيير الرصيد الافتتاحي للعميل «${beforeRow.name}»\n\n`
@@ -949,7 +975,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!appConfirm(customerDeleteConfirmMessage(usage))) return false;
     const target = cur.customers.find(c => c.id === id);
     // AG-P2-F (د4): سطر الحذف يحمل الرصيد الذي كان على العميل وقت حذفه، كما يحمل حذف التحصيل مبلغه
-    const balanceAtDelete = target ? getCustomerBalance(target, cur) : 0;
+    if (target && !await ensureItemsOrRefuse(customerInvoiceIds(id))) return false;
+    const balanceAtDelete = target ? getCustomerBalance(target, dataRef.current) : 0;
     const newData = { ...cur, customers: cur.customers.filter(c => c.id !== id) };
     const saved = await persist(newData, {
       action: 'delete', entity: 'customer', entityId: id,
@@ -1286,7 +1313,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const productRename = nextProduct && storedProduct && nextProduct.name !== storedProduct.name
       ? String(nextProduct.name || '').trim()
       : '';
-    const renamedProductDocs = productRename ? renameProductInDocs(cur as any, id, productRename) : {};
+    if (productRename && !await ensureItemsOrRefuse()) return false;
+    const renamedProductDocs = productRename ? renameProductInDocs(dataRef.current as any, id, productRename) : {};
     const res = await persist({
       ...cur,
       ...renamedProductDocs,
@@ -1311,6 +1339,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteProduct = async (id: string) => {
+    if (!await ensureItemsOrRefuse()) return;
     const cur = dataRef.current;
     // م11 (شرط الرابعة ١): الرسالة بتسمّي **العدد** مش النوع بس — «مستخدم في ٣ فواتير و١ توريد»
     // مش «فواتير أو توريدات». العدّ بيتحسب من نفس المصفوفات اللي الحارس بيقراها.
@@ -1640,7 +1669,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         .map((it: any) => `${String(it?.productId || '')}:${Number(it?.quantity) || 0}:${Number(it?.unitPrice) || 0}`)
         .sort().join('|');
       const newSig = sig(itemsWithShare);
-      const twin = (current.invoices || []).find((i: any) =>
+      const twinCandidateIds = (current.invoices || [])
+        .filter((i: any) => String(i.customerId || '') === String(inv.customerId || '')
+          && String(i.date || '').slice(0, 10) === String(inv.date || '').slice(0, 10)
+          && Math.abs(Number(i.total || 0) - total) < 0.005)
+        .map((i: any) => i.id);
+      if (twinCandidateIds.length && !await ensureItemsOrRefuse(twinCandidateIds)) return false;
+      const twin = (dataRef.current.invoices || []).find((i: any) =>
         String(i.customerId || '') === String(inv.customerId || '')
         && String(i.date || '').slice(0, 10) === String(inv.date || '').slice(0, 10)
         && Math.abs(Number(i.total || 0) - total) < 0.005
@@ -1803,6 +1838,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       { label: 'الخصم', raw: raws?.discount ?? (updates as any).discount },
       { label: 'المجموع', raw: (updates as any).subtotal }
     ])) return false;
+    {
+      const preInv = dataRef.current.invoices.find(i => i.id === id);
+      if (!preInv) return false;
+      const dateMoves = updates.date !== undefined
+        && String(updates.date || '').slice(0, 10) !== String(preInv.date || '').slice(0, 10);
+      const hasUnlinked = liveReturns(dataRef.current.returns)
+        .some((r: any) => r.customerId === preInv.customerId && !r.invoiceId);
+      const okEnsure = dateMoves
+        ? await ensureItemsOrRefuse()
+        : await ensureItemsOrRefuse(hasUnlinked ? customerInvoiceIds(preInv.customerId) : [id]);
+      if (!okEnsure) return false;
+    }
     const cur = dataRef.current;
     const oldInv = cur.invoices.find(i => i.id === id);
     if (!oldInv) return false;
@@ -2366,6 +2413,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteInvoice = async (id: string) => {
+    const preInv = dataRef.current.invoices.find(i => i.id === id);
+    if (!preInv) return;
+    const hasUnlinkedDel = liveReturns(dataRef.current.returns)
+      .some((r: any) => r.customerId === preInv.customerId && !r.invoiceId);
+    if (!await ensureItemsOrRefuse(hasUnlinkedDel ? customerInvoiceIds(preInv.customerId) : [id])) return;
     const cur = dataRef.current;
     const invoice = cur.invoices.find(i => i.id === id);
     if (!invoice) return;
@@ -2473,6 +2525,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       appAlert('العميل المختار غير موجود');
       return false;
     }
+    if (!await ensureItemsOrRefuse(customerInvoiceIds(c.customerId))) return false;
     // نص مش رقم ما بيتحوّلش: roundMoney('abc') = NaN، والرسالة القديمة كانت بتقول
     // «أكبر من صفر» وهي مش عارفة الرقم أصلاً. الرفض بيسمّي اللي اتكتب، وما بيتحفظش شيء.
     const amountRead = readMoney((c as any).amount);
@@ -2644,6 +2697,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         + 'ما ينفعش يتسجل عليه مرتجع جديد وهو موقوف. رجّعه «نشط» من شاشة العملاء لو القرار إنه يتعامل تاني، وبعدها سجّل المرتجع.'
       );
       return false;
+    }
+    {
+      const custIds = new Set<string>([r.customerId]);
+      if (replacing?.customerId) custIds.add(replacing.customerId);
+      for (const cid of custIds) if (!await ensureItemsOrRefuse(customerInvoiceIds(cid))) return false;
     }
     if (!r.items || r.items.length === 0) {
       // ١٥ ديسمبر: في التعديل، «مفيش بنود» معناها تصفير المرتجع — مش «أضف صنفاً».
@@ -3000,6 +3058,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const { netPi } = netReturnTotalForInvoice(invoice.items, Number(invoice.discount) || 0, pricedItems, priorByLine);
       netTotal = Math.max(0, Math.round(netPi) / 100);
     }
+    // D8 (1.7.53): إجمالي/خصم مرسل لا يطابق المحسوب من المصدر كان بيُستبدل صامتًا
+    // (سطور 100 وإجمالي 90 وخصم يدوي 10 ⇒ محفوظ 100 وخصم 0 ورصيد العميل نقص 100).
+    // الخصم مشتق من فاتورة المصدر وحده؛ أي رقم مرسل مختلف يُرفض بالاسم والرقمين،
+    // ما عدا اتفاقية المزامنة (الإجمالي الخام = مجموع السطور) وتعديل مرتجع قائم
+    // بقيمه المخزَّنة نفسها — ده بيطلب تأكيدًا مسمّى قبل ما الرقم يتغيّر.
+    {
+      const computedDiscount = roundMoney(Math.max(0, grossTotal - netTotal));
+      const sentDiscount = (r as any).discount;
+      const sentTotal = (r as any).total;
+      const discountDiffers = sentDiscount !== undefined && sentDiscount !== null
+        && Number.isFinite(Number(sentDiscount))
+        && Math.abs(roundMoney(Number(sentDiscount)) - computedDiscount) > 0.005;
+      // إجمالي مرسل = مجموع سطوره المرسلة اتفاقية مزامنة/قرش (PC-108: آخر
+      // مرتجع جزئي بيتصحح قرشًا في المتجر، والمرسل قبل التصحيح) — مش خصم يدوي.
+      const sentLinesGross = roundMoney((r.items || []).reduce((sum: number, it: any) => sum + (Number(it?.total) || 0), 0));
+      const totalDiffers = sentTotal !== undefined && sentTotal !== null
+        && Number.isFinite(Number(sentTotal))
+        && Math.abs(roundMoney(Number(sentTotal)) - netTotal) > 0.005
+        && Math.abs(roundMoney(Number(sentTotal)) - grossTotal) > 0.005
+        && Math.abs(roundMoney(Number(sentTotal)) - sentLinesGross) > 0.005;
+      if (discountDiffers || totalDiffers) {
+        const unchangedStored = !!replacing
+          && Math.abs(roundMoney(Number(sentTotal)) - roundMoney(Number(replacing.total) || 0)) <= 0.005
+          && (sentDiscount === undefined || sentDiscount === null
+            || Math.abs(roundMoney(Number(sentDiscount)) - roundMoney(Number((replacing as any).discount) || 0)) <= 0.005);
+        const detail = `المرسل: إجمالي ${sentTotal ?? '—'} وخصم ${sentDiscount ?? '—'} — المحسوب من فاتورة المصدر: سطور ${grossTotal} وخصم ${computedDiscount} وإجمالي ${netTotal}`;
+        if (unchangedStored) {
+          if (!appConfirm(`قيمة المرتجع هتتغيّر عن المخزَّن (${replacing!.total}) لأن حساب المصدر اتغيّر.\n${detail}\nأحفظ بالقيمة المحسوبة؟ إلغاء = لا كتابة.`)) return false;
+        } else {
+          appAlert(`إجمالي/خصم المرتجع المرسل لا يطابق المحسوب من فاتورة المصدر — لم يُحفظ المرتجع.\n${detail}\nالخصم بييجي من خصم فاتورة المصدر وحده؛ عدّل الكمية أو سعر الوحدة لو عايز قيمة مختلفة.`);
+          return false;
+        }
+      }
+    }
     if (!invoice) {
       const netBought = roundMoney(
         (cur.invoices || []).filter(i => i.customerId === r.customerId).reduce((x, i) => x + (Number(i.total) || 0), 0)
@@ -3069,7 +3161,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ...(replacing && (replacing as any).cancelled ? { cancelled: true, cancelReason: (replacing as any).cancelReason, cancelledAt: (replacing as any).cancelledAt } : {}),
       ...(cashNotReturnedNext > 0 ? { cashNotReturned: cashNotReturnedNext } : { cashNotReturned: undefined }),
       refundAmount: refundVal,
-      items: pricedItems,
+      // M36: خصم المرتجع (مرتبط أو غير مرتبط) مختوم على المستند وسطوره بالقروش،
+      // فالسطور − الخصم = الإجمالي على كل سطح.
+      discount: roundMoney(Math.max(0, grossTotal - netTotal)),
+      items: (() => {
+        // Piastre-exact largest-remainder allocation: shares sum to discount exactly.
+        const discountPi = Math.round(Math.max(0, grossTotal - netTotal) * 100);
+        const grossPi = Math.round(grossTotal * 100);
+        const rawShares = pricedItems.map((it: any) => grossPi > 0 ? (Math.round((Number(it.total) || 0) * 100) / grossPi) * discountPi : 0);
+        const shares = rawShares.map((x) => Math.floor(x));
+        let remainder = discountPi - shares.reduce((a, b) => a + b, 0);
+        const order = rawShares.map((x, i) => ({ i, frac: x - Math.floor(x) })).sort((a, b) => b.frac - a.frac);
+        for (let k = 0; remainder > 0 && order.length; k = (k + 1) % order.length) { shares[order[k].i] += 1; remainder -= 1; }
+        return pricedItems.map((it: any, i: number) => ({ ...it, discountSharePi: shares[i] || 0 }));
+      })(),
       total: netTotal,
       totalCost,
       // tip25: وسم المرتجع على تعريف القارئ نفسه، لا على الوسم وحده
@@ -3332,6 +3437,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const addStockReceipt = async (s: Omit<StockReceipt, 'id' | 'createdAt' | 'totalValue'>): Promise<boolean> => {
+    // تسوية العجز وإعادة تخصيص الاستلام الرجعي تقرآن بنود كل الفواتير.
+    if (!await ensureItemsOrRefuse()) return false;
     // ١٢ ديسمبر (قارئ F): تاريخ مطلوب — الحفظ بلا تاريخ كان بيكتب يوم UTC صامتاً.
     const dateCheck = checkDocumentDate(s.date, 'تاريخ الاستلام');
     if (!dateCheck.ok) { appAlert(dateCheck.message); return false; }
@@ -3600,6 +3707,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     const repricedText = repricedInvoicesText(cur.invoices || [], settledInvoices || []);
+    // M13: معاينة قبل الحفظ — الإلغاء ما بيكتبش حاجة، والتأكيد بيطبّق نفس الأرقام.
+    if (repricedText && !appConfirm(`معاينة قبل الحفظ:\n${repricedText}\nالربح هيتغيّر بنفس مقدار فرق التكلفة بالعكس. أكمّل الحفظ؟`)) return false;
     const res = await persist({
       ...cur,
       stockReceipts: [...cur.stockReceipts, receipt],
@@ -3751,6 +3860,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteStockReceipt = async (id: string, options?: { silent?: boolean }): Promise<boolean> => {
+    if (!await ensureItemsOrRefuse()) return false;
     const cur = dataRef.current;
     const receipt = (cur.stockReceipts || []).find(r => r.id === id);
     if (!receipt) return false;
@@ -3960,6 +4070,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   /** تعديل استلام: حماية الطبقات المستهلكة بالفعل + مزامنة المخزون و FIFO والدفعة المرتبطة */
   const updateStockReceipt = async (id: string, s: Omit<StockReceipt, 'id' | 'createdAt' | 'totalValue'>): Promise<boolean> => {
+    {
+      const old0 = (dataRef.current.stockReceipts || []).find(r => r.id === id);
+      const dateMoves = old0 && String(s.date || '').slice(0, 10) !== String(old0.date || '').slice(0, 10);
+      const linesMove = old0 && JSON.stringify((s.items || []).map((i: any) => [i.productId, Number(i.quantity), String(i.unitCost)]))
+        !== JSON.stringify((old0.items || []).map((i: any) => [i.productId, Number(i.quantity), String(i.unitCost)]));
+      if ((dateMoves || linesMove) && !await ensureItemsOrRefuse()) return false;
+    }
     const cur0 = dataRef.current;
     const oldReceipt = (cur0.stockReceipts || []).find(r => r.id === id);
     const storedCostOf = (item: any, index: number): unknown => {
@@ -4065,10 +4182,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         warnings.push(`الصنف: «${product?.name || productId}» | الكمية اللي هتتشال: ${qtyText(-change)} | الكمية اللي اتباعت أو اتستهلكت: ${qtyText(consumedQty)} | الرصيد بعد التعديل: ${qtyText(after)}${after < -0.00001 ? ' (سالب)' : ''}`);
       }
     }
-    if (warnings.length && !appConfirm(
-      'راجع أثر تعديل الاستلام قبل الحفظ:\n' + warnings.join('\n')
-      + '\n\nالكمية اللي اتباعت مش هترجع للمخزون. تحب تحفظ التصحيح؟'
-    )) return false;
+    // التحذير بيندمج في معاينة قبل الحفظ تحت — تأكيد واحد للأثر كله، مش تأكيدين.
 
     const totalValue = roundMoney(itemsWithCost.reduce((sum, i) => sum + i.quantity * i.unitCost, 0));
     const nextPaidAmount = Math.max(0, roundMoney(Number((s as any).paidAmount != null ? (s as any).paidAmount : (old.paidAmount || 0))));
@@ -4114,20 +4228,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // تحديث أو إنشاء أو حذف الدفعة المرتبطة بالفاتورة
     let payments = [...(cur.payments || [])];
     // نفس قاعدة الحذف: `stockReceiptId` أو تطابق **كامل** على الـid + نفس المندوب.
-    const linkedPayIdx = payments.findIndex(
-      p => p.stockReceiptId === old.id ||
-        (old.paidAmount > 0 && p.representativeId === old.representativeId && String(p.notes || '').includes('سداد مع فاتورة استلام ' + old.id))
-    );
+    // D3-class (1.7.53): كل الدفعات المربوطة، لا أولها بس — تعديل استلام عليه
+    // دفعتان مربوطتان كان بيكتب الإجمالي على الأولى ويسيب التانية، فيتضاعف
+    // المدفوع في رصيد المندوب. الهدف مجموع واحد = nextPaidAmount: أول صف
+    // بيحمل الإجمالي والباقي بيندمج فيه، والدمج مسمّى في معاينة قبل الحفظ.
+    const isLinkedPay = (p: any) => p.stockReceiptId === old.id ||
+      (old.paidAmount > 0 && p.representativeId === old.representativeId && String(p.notes || '').includes('سداد مع فاتورة استلام ' + old.id));
+    const linkedPays = payments.filter(isLinkedPay);
+    if (linkedPays.length > 1) {
+      const linkedTotal = roundMoney(linkedPays.reduce((sum, p) => sum + (Number(p.amount) || 0), 0));
+      warnings.push(`الاستلام عليه ${linkedPays.length} دفعات مربوطة بمجموع ${linkedTotal} — هتندمج في صف دفعة واحد بمبلغ ${nextPaidAmount} (المجموع المحفوظ هو اللي بيحرّك رصيد المندوب).`);
+    }
     if (nextPaidAmount > 0) {
-      if (linkedPayIdx >= 0) {
-        payments[linkedPayIdx] = {
-          ...payments[linkedPayIdx],
-          representativeId: s.representativeId,
-          representativeName: s.representativeName,
-          amount: nextPaidAmount,
-          stockReceiptId: old.id,
-          date: s.date
-        };
+      if (linkedPays.length > 0) {
+        const keepId = linkedPays[0].id;
+        payments = payments
+          .filter(p => !isLinkedPay(p) || p.id === keepId)
+          .map(p => p.id === keepId ? {
+            ...p,
+            representativeId: s.representativeId,
+            representativeName: s.representativeName,
+            amount: nextPaidAmount,
+            stockReceiptId: old.id,
+            date: s.date
+          } : p);
       } else {
         payments.push({
           id: generateId(),
@@ -4140,8 +4264,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           createdAt: new Date().toISOString()
         });
       }
-    } else if (linkedPayIdx >= 0) {
-      payments = payments.filter((_, idx) => idx !== linkedPayIdx);
+    } else if (linkedPays.length > 0) {
+      payments = payments.filter(p => !isLinkedPay(p));
     }
 
     const newReceipt: StockReceipt = {
@@ -4247,15 +4371,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           return { ...inv, items };
         });
       }
-      // الفرق اللي وصل للربح: (التكلفة بعد − قبل) × كمية كل سطر بيع اتغيّر
-      let delta = 0;
-      for (const inv of nextInvoices) {
-        (inv.items || []).forEach((it: any, idx: number) => {
-          const key = `${inv.id}#${idx}`;
-          if (!costBeforeByLine.has(key)) return;
-          delta += ((Number(it.costAtSale) || 0) - (costBeforeByLine.get(key) as number)) * (Number(it.quantity) || 0);
-        });
-      }
+      // الفرق يُحسب بعد إعادة تخصيص المرتجعات تحت، على التكلفة النهائية بالقرش.
       // PC-064ب (١٥ ديسمبر): المرتجع كان بيفضل بتكلفة الفاتورة **القديمة** بعد تصحيح الاستلام —
       // فالربح يطلع بالسالب (فاتورة ١٢٠ · مرتجع ١٠٠ · ربح −٢٠) والطبقات تفضل مختلطة.
       // المرتجع بيتسعّر من الفاتورة المصححة، والطبقات بتتبنى تاني بالتكلفة الجديدة.
@@ -4380,6 +4496,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           });
         }
       }
+      // الفرق اللي وصل للربح على التكلفة النهائية بعد كل إعادة تخصيص، بالقرش.
+      let delta = 0;
+      for (const inv of nextInvoices) {
+        (inv.items || []).forEach((it: any, idx: number) => {
+          const key = `${inv.id}#${idx}`;
+          if (!costBeforeByLine.has(key)) return;
+          delta += ((Number(it.costAtSale) || 0) - (costBeforeByLine.get(key) as number)) * (Number(it.quantity) || 0);
+        });
+      }
+      delta = Math.round(delta * 100) / 100;
       layers = nextLayers as any;
       invoicesAfterCostEdit = nextInvoices;
       returnsAfterCostEdit = nextReturns;
@@ -4393,6 +4519,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     const repricedText = repricedInvoicesText(cur.invoices || [], invoicesAfterCostEdit || []);
+    // Named settlement adjustment when edited qty falls below what was sold:
+    // a named stock movement (not a silent negative), named in preview + audit.
+    const settlementLines: string[] = [];
+    for (const [productId, oldQty] of Object.entries(oldQtyByProd)) {
+      const consumedQty = consumedByProd[productId] || 0;
+      const nextQty = newQtyByProd[productId] || 0;
+      if (nextQty < consumedQty - 0.00001) {
+        const product = cur.products.find((pp: any) => pp.id === productId);
+        const shortQty = Math.round((consumedQty - nextQty) * 10000) / 10000;
+        const stockAfter = Number(products.find((pp: any) => pp.id === productId)?.currentStock ?? 0);
+        settlementLines.push(`تسوية جرد مسماة: «${product?.name || productId}» كمية مباعة بلا استلام يغطيها ${shortQty}، الرصيد بعد التعديل ${stockAfter}`);
+        // لا حركة إضافية: زوج الإلغاء/الجديد فوق بيحمل صافي التغيير كله، وحركة تسوية
+        // ثالثة كانت بتحسب العجز مرتين في دفتر الحركات.
+      }
+    }
+    const settlementText = settlementLines.join('\n');
+    // M13/M37: معاينة تعديل الاستلام (كمية/تكلفة) قبل الحفظ — إلغاء = بلا كتابة.
+    if ((warnings.length || repricedText || costDeltaText || settlementText) && !appConfirm(`معاينة قبل الحفظ:${warnings.length ? '\nراجع أثر تعديل الاستلام قبل الحفظ:\n' + warnings.join('\n') + '\nالكمية اللي اتباعت مش هترجع للمخزون.' : ''}${repricedText ? '\n' + repricedText : ''}${costDeltaText}${settlementText ? '\n' + settlementText : ''}\nإلغاء = لا كتابة. أكمّل الحفظ؟`)) return false;
     const saved = await persist({
       ...cur,
       stockReceipts: cur.stockReceipts.map(r => r.id === id ? newReceipt : r),
@@ -4420,6 +4564,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ? ` | زيادة مدفوعة مقبولة بالتأكيد: ${roundMoney(nextPaidAmount - totalValue)} (المدفوع ${nextPaidAmount} أكبر من إجمالي الاستلام ${totalValue})`
           : '')
         + (repricedText ? ` | ${repricedText}` : '')
+        + (settlementText ? ` | ${settlementText}` : '')
     });
     if (!saved.ok) return false;
     if (repricedText) setSaveNotice(repricedText);
@@ -4537,13 +4682,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       qtyByProduct[item.productId] = (qtyByProduct[item.productId] || 0) + item.quantity;
     }
+    // M38: مرتجع مندوب فوق المخزون يتحفظ بتحذير مسمّى (زي البيع فوق المخزون) — الرصيد
+    // بيروح سالب وحركة المخزون بتتسمّى، مش رفض يجمّد خطأ إدخال حقيقي.
+    const negativeStockNotes: string[] = [];
     for (const [productId, needed] of Object.entries(qtyByProduct)) {
       const product = cur.products.find(p => p.id === productId)!;
       if (product.currentStock < needed) {
-        appAlert(`المخزون غير كافٍ للصنف "${product.name}". المتاح: ${product.currentStock}`);
-        return false;
+        negativeStockNotes.push(`«${product.name}»: المخزون ${product.currentStock} والمرتجع ${needed} — الرصيد بعد الحفظ ${product.currentStock - needed} (سالب)`);
       }
     }
+    if (negativeStockNotes.length && !appConfirm(`تحذير مخزون سالب:\n${negativeStockNotes.join('\n')}\nأحفظ المرتجع رغم ذلك؟`)) return false;
 
     // PC-014 (قرار عبدالعظيم ١٤ ديسمبر): **السقف = اللي المندوب استلمه** (مش المخزون)،
     // و**السعر = سعر طبقة الاستلام (FIFO) فقط** — مش سعر حر. كان مرتجع ١٠ من استلام ٥ بسعر ١٠٠
@@ -4667,7 +4815,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         quantity: item.quantity,
         reference: retId,
         date: r.date,
-        notes: 'مرتجع إلى مندوب: ' + repName
+        notes: 'مرتجع إلى مندوب: ' + repName + (negativeStockNotes.length ? ' — مخزون سالب بعد المرتجع (مؤكد)' : '')
       });
     }
 
@@ -4808,7 +4956,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const next: Expense = { ...old, ...e, id: old.id, createdAt: old.createdAt, updatedAt: new Date().toISOString() };
     const dateCheck = checkDocumentDate(next.date, 'تاريخ المصروف');
     if (!dateCheck.ok) { appAlert(dateCheck.message); return false; }
+    const futureWarn = futureDateWarning(next.date, 'تاريخ المصروف');
+    if (futureWarn && !appConfirm(futureWarn)) return false;
     if (guardAmbiguousMoney([{ label: 'مبلغ المصروف', raw: (e as any).amount ?? old.amount }])) return false;
+    const expLimit = paymentLimitViolation('مبلغ المصروف', (next as any).amount);
+    if (expLimit) { appAlert(expLimit.message); return false; }
+    if (!String(next.category || '').trim()) { appAlert('اختر فئة المصروف'); return false; }
     const amountRead = moneyAfterGuard(readMoney((next as any).amount), 'مبلغ المصروف');
     if (!amountRead.ok) { appAlert(amountRead.message); return false; }
     if (!(amountRead.value > 0)) { appAlert('أدخل مبلغ مصروف أكبر من صفر'); return false; }
@@ -5060,6 +5213,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return { success: true };
   };
 
+  const regenerateProfitRecoveryCode = async (password: string): Promise<any> => {
+    if (typeof window !== 'undefined' && window.electronAPI?.authRegenerateProfitRecovery) {
+      return window.electronAPI.authRegenerateProfitRecovery(password);
+    }
+    return { success: false, error: 'كود الاسترداد متاح في نسخة الكمبيوتر فقط' };
+  };
+  const resetProfitPasswordWithRecoveryCode = async (code: string, newPassword: string): Promise<any> => {
+    if (typeof window !== 'undefined' && window.electronAPI?.authResetProfitRecoveryCode) {
+      const res = await window.electronAPI.authResetProfitRecoveryCode(code, newPassword);
+      if (res?.success) {
+        const latest = loadData();
+        const normalized = setRestoredDataInMemory({ ...latest, settings: { ...latest.settings, profitPassword: '', hasProfitPassword: true } });
+        dataRef.current = { ...normalized }; setData(dataRef.current);
+      }
+      return res;
+    }
+    return { success: false, error: 'الاسترداد متاح في نسخة الكمبيوتر فقط' };
+  };
+  const resetProfitPasswordWithDeveloperCode = async (token: string, newPassword: string): Promise<any> => {
+    if (typeof window !== 'undefined' && window.electronAPI?.authResetProfitDeveloperCode) {
+      const res = await window.electronAPI.authResetProfitDeveloperCode(token, newPassword);
+      if (res?.success) {
+        const latest = loadData();
+        const normalized = setRestoredDataInMemory({ ...latest, settings: { ...latest.settings, profitPassword: '', hasProfitPassword: true } });
+        dataRef.current = { ...normalized }; setData(dataRef.current);
+      }
+      return res;
+    }
+    return { success: false, error: 'الاسترداد متاح في نسخة الكمبيوتر فقط' };
+  };
+  const getProfitRecoveryDeviceCode = async (): Promise<any> => {
+    if (typeof window !== 'undefined' && window.electronAPI?.authProfitRecoveryDevice) {
+      return window.electronAPI.authProfitRecoveryDevice();
+    }
+    return { success: false };
+  };
+
   const clearAllData = async (password: string): Promise<boolean> => {
     const cur = dataRef.current;
     // قرار ١٤ ديسمبر: المسح محتاج كلمة حقيقية عيّنها المحل — الافتراضية القديمة مش كلمة.
@@ -5080,6 +5270,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // A10: نص صادق — نسخة أمان باسمها هي طريق الرجوع الوحيد، والتفعيل يفضل.
     if (!appConfirm('سيتم حذف جميع البيانات — العملاء والأصناف والفواتير وكل الحركات وسجل التدقيق، واسم المحل وشعاره وكلمة سر الأرباح وفئات المصروفات وحالة الإشعارات. التفعيل هيفضل زي ما هو.\nقبل الحذف هتتعمل نسخة أمان كاملة باسم pre-clear-all-…agpbackup في مجلد نسخ الأمان، وهي طريق الرجوع الوحيد.\nهل أنت متأكد؟')) return false;
     if (!appConfirm('تأكيد أخير: حذف كل البيانات ما عدا التفعيل، والرجوع من نسخة الأمان pre-clear-all-…agpbackup بس.')) return false;
+    const deleteAutoBackups = appConfirm('أحذف كمان النسخ الاحتياطية التلقائية القديمة من الجهاز؟ (نسخة ما قبل المسح هتفضل وهي طريق الرجوع)');
     const clearLocalState = () => {
       try {
         // كل مفاتيح التخزين المحلي تتمسح ما عدا علامة ساعة التجربة (سلامة التجربة).
@@ -5097,7 +5288,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
 
     if (typeof window !== 'undefined' && window.electronAPI?.authClearAllData) {
-      const res = await window.electronAPI.authClearAllData(password);
+      const res = await window.electronAPI.authClearAllData(password, { deleteAutoBackups });
       if (!res?.success || !res.data) {
         appAlert(res?.error || 'تعذّر حذف البيانات');
         return false;
@@ -5112,7 +5303,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         (res.safetyCopyPath ? `\n\nنسخة كاملة من بياناتك قبل الحذف محفوظة في:\n${res.safetyCopyPath}\nوهي طريق الرجوع الوحيد.` : '') +
         // PC-031 (جولة ب): لو تشفير النسخة مش كامل على الجهاز ده، المحل يعرف بالحرف
         // بدل ما يفتكر إنها محمية. للنقل لجهاز تاني: تصدير نسخة بكلمة سر.
-        ((res as any).safetyCopyWarning ? `\n\n⚠️ ${String((res as any).safetyCopyWarning)}` : '')
+        ((res as any).safetyCopyWarning ? `\n\n⚠️ ${String((res as any).safetyCopyWarning)}` : '') +
+        ((res as any).remainingBackupsNote ? `\n\n${String((res as any).remainingBackupsNote)}` : '')
       );
       return true;
     }
@@ -5387,7 +5579,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       addRepresentativeReturn: serialized(addRepresentativeReturn), deleteRepresentativeReturn: serialized(deleteRepresentativeReturn),
       addExpense: serialized(addExpense), updateExpense: serialized(updateExpense), deleteExpense: serialized(deleteExpense),
       saveOpeningDraft: serialized(saveOpeningDraft), deleteOpeningDraft: serialized(deleteOpeningDraft), approveOpeningInventory: serialized(approveOpeningInventory), addOpeningAdjustment: serialized(addOpeningAdjustment), addQuickProducts: serialized(addQuickProducts),
-      updateSettings: serialized(updateSettings), verifyProfitPassword, setProfitPassword: serialized(setProfitPassword), acknowledgeOpeningCosts, clearAllData: serialized(clearAllData),
+      updateSettings: serialized(updateSettings), verifyProfitPassword, setProfitPassword: serialized(setProfitPassword), regenerateProfitRecoveryCode, resetProfitPasswordWithRecoveryCode, resetProfitPasswordWithDeveloperCode, getProfitRecoveryDeviceCode, acknowledgeOpeningCosts, clearAllData: serialized(clearAllData),
       trialDaysLeft, licenseValid, activateLicense, activateLicenseSecure: serialized(activateLicenseSecure),
       storageReady, storageError, saveError, saveErrorRetryable, saveNotice, invoiceSeqNotice, acknowledgeInvoiceSeqNotice, retryLoadStorage: performStorageLoad, retrySaveStorage, dismissSaveError, dismissSaveNotice, storageMode,
       applyRestoredState, dismissMigrationNotice,

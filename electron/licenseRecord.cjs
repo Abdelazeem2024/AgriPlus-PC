@@ -21,11 +21,61 @@ function recordPath(userDataDir) {
   return path.join(userDataDir, 'license-record.json');
 }
 
-function readFromDir(dir) {
+// M10 (1.7.52): كود التفعيل ما يتخزنش نصاً صريحاً بره القاعدة. يتشفر AES-256-GCM
+// بمفتاح سلامة الجهاز (DPAPI) لما متاح، وإلا بمفتاح مربوط ببصمة الجهاز المسجلة.
+// النص الصريح القديم (1.7.51) يُقرأ للترحيل ويُعاد كتابته مشفراً في أول كتابة.
+function recordKey(userDataDir, record) {
+  const sk = safetyKeyOf(userDataDir);
+  if (sk) return { key: crypto.createHash('sha256').update('agri-license-record|' + sk).digest(), keyId: crypto.createHash('sha256').update(sk).digest('hex').slice(0, 16) };
+  // Fallback: random per-install key file beside userData (0600), never derivable from the record itself.
+  try {
+    const keyPath = path.join(userDataDir, '.license-record-key');
+    let raw = '';
+    try { raw = fs.readFileSync(keyPath, 'utf8').trim(); } catch { /* create below */ }
+    if (!/^[0-9a-f]{64}$/.test(raw)) {
+      raw = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(keyPath, raw, { mode: 0o600 });
+      try { fs.chmodSync(keyPath, 0o600); } catch { /* windows */ }
+    }
+    return { key: Buffer.from(raw, 'hex'), keyId: 'install-key' };
+  } catch {
+    return { key: crypto.randomBytes(32), keyId: 'ephemeral' };
+  }
+}
+function encryptRecordCode(record, userDataDir) {
+  const out = { ...(record || {}) };
+  const code = String(out.licenseCode || '').trim();
+  delete out.licenseCode;
+  if (!code) { delete out.licenseCodeEnc; return out; }
+  try {
+    const { key, keyId } = recordKey(userDataDir, out);
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const ct = Buffer.concat([cipher.update(code, 'utf8'), cipher.final()]);
+    out.licenseCodeEnc = { v: 1, keyId, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: ct.toString('base64') };
+    out.recordSeal = crypto.createHmac('sha256', key).update('agri-record|' + String(out.machineIdHash || '') + '|' + String(out.licenseExpiresAt || '') + '|' + String(out.trialStart || '')).digest('hex');
+    out.recordSealKey = keyId;
+  } catch { out.licenseCode = code; }
+  return out;
+}
+function decryptRecordCode(record, userDataDir) {
+  const out = { ...(record || {}) };
+  if (out.licenseCode) return out; // ترحيل من نص صريح قديم
+  const enc = out.licenseCodeEnc;
+  if (!enc || !enc.data) return out;
+  try {
+    const { key } = recordKey(userDataDir, out);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(enc.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(enc.tag, 'base64'));
+    out.licenseCode = Buffer.concat([decipher.update(Buffer.from(enc.data, 'base64')), decipher.final()]).toString('utf8');
+  } catch { /* مفتاح حساب تاني: الكود يفضل مشفراً ولا يُقرأ */ }
+  return out;
+}
+function readFromDir(dir, userDataDir) {
   if (!dir) return {};
   try {
     const raw = JSON.parse(fs.readFileSync(recordPath(dir), 'utf8'));
-    return raw && typeof raw === 'object' ? raw : {};
+    return raw && typeof raw === 'object' ? decryptRecordCode(raw, userDataDir || dir) : {};
   } catch {
     return {};
   }
@@ -147,17 +197,17 @@ function syncAcrossDirs(userDataDir, sharedDir, nowIso) {
 
   if (sharedCode && personalCode && sharedCode !== personalCode) {
     const merged = { ...sealLastSeen(mergeRecords(personal, shared), userDataDir), recordSync: { ...(shared.recordSync || {}), lastConflictAt: now, lastConflictKept: 'shared' } };
-    writeToDir(userDataDir, JSON.stringify(merged, null, 2));
+    writeToDir(userDataDir, JSON.stringify(encryptRecordCode(merged, userDataDir), null, 2));
     log.push({ at: now, action: 'conflict_shared_wins', personalCodeLen: personalCode.length });
     return { ok: true, action: 'conflict_shared_wins', log };
   }
   if (sharedCode) {
-    if (personalCode !== sharedCode) writeToDir(userDataDir, JSON.stringify(sealLastSeen(mergeRecords(personal, shared), userDataDir), null, 2));
+    if (personalCode !== sharedCode) writeToDir(userDataDir, JSON.stringify(encryptRecordCode(sealLastSeen(mergeRecords(personal, shared), userDataDir), userDataDir), null, 2));
     return { ok: true, action: 'shared_present', log };
   }
   if (personalCode) {
     const payload = { ...sealLastSeen(mergeRecords(personal, shared), userDataDir), recordSync: { ...(personal.recordSync || {}), migratedAt: now, migratedFrom: 'userData', migratedTo: 'shared' } };
-    const text = JSON.stringify(payload, null, 2);
+    const text = JSON.stringify(encryptRecordCode(payload, userDataDir), null, 2);
     if (writeToDir(sharedDir, text)) {
       writeToDir(userDataDir, text); // نسخة احتياطية في ملف الحساب، والمشترك هو المرجع
       log.push({ at: now, action: 'migrated_to_shared', from: 'userData', to: 'shared' });
@@ -198,7 +248,7 @@ function write(userDataDir, record, sharedDir) {
     lastSeenAt: maxLastSeenAt(record && record.lastSeenAt, existing.lastSeenAt, memory && memory.lastSeenAt)
   }, userDataDir);
   memory = { ...sealed };
-  const payload = JSON.stringify(sealed, null, 2);
+  const payload = JSON.stringify(encryptRecordCode(sealed, userDataDir), null, 2);
   // ١٢ ديسمبر: بنكتب في الاتنين — المشترك هو المرجع، وملف الحساب نسخة احتياطية (لو المشترك اتمسح
   // أو الصلاحيات اتغيّرت، الكود لسه موجود ويتُرحّل تاني في أول إقلاع). فشل واحد ما بيفشّلش التاني.
   const wroteShared = !!(sharedDir && writeToDir(sharedDir, payload));
@@ -241,4 +291,4 @@ function backfillLegacyPaidRow(record, row, opts) {
   return { patch, changed: true, reason: 'legacy_paid_without_code' };
 }
 
-module.exports = { read, write, backfillLegacyPaidRow, syncAcrossDirs, readFromDir, mergeRecords, maxLastSeenAt, sealLastSeen, recordPath, resetMemory, get lastWriteDir() { return lastWriteDir; } };
+module.exports = { read, write, encryptRecordCode, decryptRecordCode, backfillLegacyPaidRow, syncAcrossDirs, readFromDir, mergeRecords, maxLastSeenAt, sealLastSeen, recordPath, resetMemory, get lastWriteDir() { return lastWriteDir; } };

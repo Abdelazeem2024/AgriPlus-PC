@@ -23,7 +23,9 @@ import {
   getRepresentativeReturnValue,
   getInventoryValuation,
   isLineCostUnknown,
-  splitLineCostParts
+  splitLineCostParts,
+  documentTotalMismatches,
+  documentMismatchDetail
 } from '../accounting';
 import { totalExpenses } from '../expenses';
 import { countPhrase, type CountForms } from '../arabicCount';
@@ -125,7 +127,9 @@ const AR_INT_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 const AR_QTY_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 
 function money(n: number): string {
-  return AR_MONEY_FMT.format(Number(n || 0));
+  const v = Number(n);
+  if (!Number.isFinite(v)) return 'غير مقروء';
+  return AR_MONEY_FMT.format(v);
 }
 
 // P10: صياغة العدد — صفر/مفرد/مثنى/جمع/11+، والصفة بتطابق العدد.
@@ -738,6 +742,12 @@ export function executeParsedClause(
       let summary = `رصيد العميل ${cust.name} متزن حالياً (0 ${currency}).`;
       if (balance > 0) summary = `العميل ${cust.name} عليه مديونية قدرها ${money(balance)} ${currency}.`;
       else if (balance < 0) summary = `العميل ${cust.name} له رصيد دائن (زيادة مدفوعة) قدره ${money(Math.abs(balance))} ${currency}.`;
+      // اختلاف إجمالي مستند العميل يُسمّى (مخزَّن 9999 وسطوره 500) — الرصيد على
+      // المخزَّن، والاختلاف لا يمر صامتًا في رد المساعد.
+      const custMismatches = documentTotalMismatches({ invoices: invs, returns: rets });
+      if (custMismatches.length) {
+        summary += ` اختلاف إجمالي مستند: ${custMismatches.map((m) => `${m.label}: ${documentMismatchDetail(m)}`).join('؛ ')} — الرصيد محسوب على الإجمالي المخزَّن، راجع المستند.`;
+      }
 
       const stats = [
         ...(Math.abs(openingBal) > 0.0001
@@ -2026,6 +2036,11 @@ export function executeParsedClause(
             + (acc.unknownOpeningLines > 0
               ? `الرصيد مش شامل ${cnt(acc.unknownOpeningLines, CNT.line)} بضاعة أول مدة بتكلفة غير معروفة. `
               : '')
+            + ((acc as any).unknownOpeningBalance ? 'الرصيد الافتتاحي غير مقروء — الرقم جزئي ومش شامله. ' : '')
+            + ((acc as any).unknownPayments > 0 ? `${(acc as any).unknownPayments} دفعة مبلغها غير مقروء خارج الرقم. ` : '')
+            + ((acc as any).documentMismatches?.length
+              ? `اختلاف إجمالي مستند: ${(acc as any).documentMismatches.map((m: any) => `${m.label}: ${documentMismatchDetail(m)}`).join('؛ ')}. `
+              : '')
             + (acc.balance > 0
               ? `المحل مستحق عليه للمندوب ${rep.name} مبلغ ${money(acc.balance)} ${currency}.`
               : acc.balance < 0
@@ -2060,7 +2075,8 @@ export function executeParsedClause(
         .sort((a, b) => b.balance - a.balance);
 
       const totalOwed = rows.reduce((s, r) => s + Math.max(0, r.balance), 0);
-      const unknownRepDocs = rows.reduce((s, r) => s + (Number((r as any).unknownReceipts) || 0) + (Number((r as any).unknownReturns) || 0) + (Number((r as any).unknownOpeningLines) || 0), 0);
+      const unknownRepDocs = rows.reduce((s, r) => s + (Number((r as any).unknownReceipts) || 0) + (Number((r as any).unknownReturns) || 0) + (Number((r as any).unknownOpeningLines) || 0) + (Number((r as any).unknownPayments) || 0) + ((r as any).unknownOpeningBalance ? 1 : 0), 0);
+      const mismatchRepDocs = rows.reduce((s, r) => s + (((r as any).documentMismatches || []).length), 0);
       return {
         result: {
           understood: true,
@@ -2070,7 +2086,8 @@ export function executeParsedClause(
           // PC-054: نفس وسم القائمة — الرقم مش شامل مستندات غير مقروءة، ويتقال بالعدد.
           summary: rows.length
             ? `إجمالي المستحق للمندوبين على المحل: ${money(totalOwed)} ${currency} عبر ${cnt(rows.length, CNT.rep)}.`
-              + (unknownRepDocs > 0 ? ` الرصيد مش شامل ${cnt(unknownRepDocs, CNT.doc)} قيمته غير مقروءة.` : '')
+              + (unknownRepDocs > 0 ? ` الرقم جزئي: مش شامل ${cnt(unknownRepDocs, CNT.doc)} قيمته غير مقروءة.` : '')
+              + (mismatchRepDocs > 0 ? ` ${mismatchRepDocs} مستند إجماليه لا يطابق سطوره.` : '')
             : 'لا يوجد مندوبون مسجلون حالياً.',
           stats: [
             { label: 'عدد المندوبين', value: String(rows.length) },
@@ -2653,7 +2670,11 @@ const GREETING_PATTERNS: Array<{ re: RegExp; reply: string }> = [
   { re: /^(كل سنه وانت طيب|كل سنه وانتي طيبه|كل عام وانت بخير|رمضان كريم|عيد سعيد|عيد مبارك)$/, reply: 'وانت طيب وبخير دايماً 🌿 أقدر أساعدك في إيه النهارده؟' },
   { re: new RegExp('^(يا صباح الخير|يا مساء الخير|صباح الخير|مساء الخير|صباح الفل|مساء الفل|صباح الورد|مساء الورد|سلام عليكم ورحمه الله( وبركاته)?|السلام عليكم ورحمه الله وبركاته|اهلا بيك|اهلا وسهلا بيك|منور|نورت|نورتنا|حمد الله علي السلامه|حمدلله علي السلامه)' + VOCATIVE + '$'), reply: 'أهلاً بيك، منوّر 🌿 أقدر أساعدك في إيه النهارده؟' },
   { re: new RegExp('^(ازيك|عامل ايه|اخبارك ايه|اخبار الشغل ايه|ايه الدنيا|الدنيا عامله ايه|عامل ايه النهارده|اخبارك النهارده)' + VOCATIVE + '$'), reply: 'الحمد لله تمام، الشغل ماشي 😊 إنت عامل إيه؟ لو محتاج أي رقم من المحل أنا جاهز.' },
-  { re: new RegExp('^(مع السلامه|سلامات|تصبح علي خير|تصبح على خير|الي اللقاء|الى اللقاء|باي|اشوفك علي خير)' + VOCATIVE + '$'), reply: 'مع السلامة 👋 يومك سعيد، وأنا موجود وقت ما تحتاجني.' }
+  { re: new RegExp('^(مع السلامه|سلامات|تصبح علي خير|تصبح على خير|الي اللقاء|الى اللقاء|باي|اشوفك علي خير)' + VOCATIVE + '$'), reply: 'مع السلامة 👋 يومك سعيد، وأنا موجود وقت ما تحتاجني.' },
+  { re: /^(انت مين|مين انت|اسمك ايه|انت اسمك ايه|عرفني بنفسك|انت بتعمل ايه|تقدر تعمل ايه|بتعرف تعمل ايه)$/, reply: 'أنا مساعدك في أجري بلس 🌿 أسألني عن المبيعات والتحصيلات والمخزون والعملاء والمصروفات، وأجاوبك من بيانات المحل نفسها.' },
+  { re: /^(تمام كده|حلو|جميل|ممتاز|رائع|برافو|احسنت|عاش|الله ينور|ربنا يخليك|كتر خيرك|مشكور|شكرا اوي|شكرا جدا)$/, reply: 'العفو، تحت أمرك 🌿 لو محتاج أي رقم تاني قولي.' },
+  { re: /^(صباح الخيرات|مساء الخيرات|اهلا اهلا|سلامات يا غالي|يا اهلا|يا مرحبا|نورك|منور الدنيا|حمد الله ع السلامه|حمدلله ع السلامه)$/, reply: 'أهلاً بيك، منوّر 🌿 أقدر أساعدك في إيه النهارده؟' },
+  { re: /^(ايه ده|ايه الكلام ده|بجد|فعلا|معقول|يا سلام|يا نهار ابيض|الله)$/, reply: 'أيوه 🌿 تحب أوريك الرقم بالتفصيل من بيانات المحل؟' }
 ];
 
 function greetingReply(rawText: string, now: Date): AIResult | null {

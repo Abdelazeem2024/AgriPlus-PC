@@ -63,7 +63,7 @@ function restoreRowFromRecord(opts) {
 
   let written = false;
   try {
-    written = o.db.writeVerifiedLicenseRow(verified, o.machineId, code, String(record.licenseActivatedAt), record.licenseExpiresAt || null) === true;
+    written = o.db.writeVerifiedLicenseRow(verified, verified.matchedMachineId || o.machineId, code, String(record.licenseActivatedAt), record.licenseExpiresAt || null) === true;
   } catch {
     written = false;
   }

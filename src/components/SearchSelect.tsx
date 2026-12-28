@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useLayoutEffect } from 'react';
+import { useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { includesArabic, normalizeArabic } from '../lib/utils';
 
@@ -35,16 +35,18 @@ type Props = {
  *    الفأرة أو يستخدم الأسهم صراحة ليظهر أي تمييز.
  */
 
-const COLORS = {
-  border: '#cbd5e1',
-  bg: '#ffffff',
-  text: '#0f172a',
-  sub: '#64748b',
-  activeBg: '#eef2f7',
-  emptyText: '#94a3b8',
-  inputBorder: '#cbd5e1',
-  inputBorderFocus: '#059669'
-};
+function themeColors() {
+  const dark = typeof document !== 'undefined' && (document.documentElement.classList.contains('dark')
+    || document.body.classList.contains('dark')
+    || document.documentElement.dataset.theme === 'dark');
+  return dark ? {
+    border: '#334155', bg: '#0f172a', text: '#f1f5f9', sub: '#94a3b8',
+    activeBg: '#1e293b', emptyText: '#64748b', inputBorder: '#334155', inputBorderFocus: '#10b981'
+  } : {
+    border: '#cbd5e1', bg: '#ffffff', text: '#0f172a', sub: '#64748b',
+    activeBg: '#eef2f7', emptyText: '#94a3b8', inputBorder: '#cbd5e1', inputBorderFocus: '#059669'
+  };
+}
 
 export default function SearchSelect({ value, display, options, placeholder, onPick, onQueryChange, maxResults = 50 }: Props) {
   const [open, setOpen] = useState(false);
@@ -85,20 +87,22 @@ export default function SearchSelect({ value, display, options, placeholder, onP
     };
   }, [open]);
 
+  const COLORS = themeColors();
+  const normLabels = useMemo(() => options.map(o => normalizeArabic(o.label)), [options]);
   const filtered = (() => {
     const q = normalizeArabic(query || '');
-    const matches = options.filter(o =>
-      !query || includesArabic(o.label, query) || includesArabic(o.sub, query)
+    const matches = options.filter((o, oi) =>
+      !query || (q && normLabels[oi].includes(q)) || includesArabic(o.sub, query)
     );
     if (!q) return matches.slice(0, maxResults);
-    const rank = (o: SearchOption) => {
-      const label = normalizeArabic(o.label);
+    const rank = (o: SearchOption, oi: number) => {
+      const label = normLabels[oi] || normalizeArabic(o.label);
       if (label.startsWith(q)) return 0;
       if (label.split(' ').some(w => w.startsWith(q))) return 1;
       return 2;
     };
     return matches
-      .map((o, i) => ({ o, i, r: rank(o) }))
+      .map((o, i) => ({ o, i, r: rank(o, options.indexOf(o)) }))
       .sort((a, b) => a.r - b.r || a.i - b.i)
       .slice(0, maxResults)
       .map(x => x.o);
@@ -125,7 +129,8 @@ export default function SearchSelect({ value, display, options, placeholder, onP
       setActiveIndex(i => Math.max(i - 1, 0));
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (activeIndex >= 0 && filtered[activeIndex]) pick(filtered[activeIndex]);
+      const target = activeIndex >= 0 ? filtered[activeIndex] : filtered[0];
+      if (target) pick(target);
     } else if (e.key === 'Escape') {
       setOpen(false);
     }

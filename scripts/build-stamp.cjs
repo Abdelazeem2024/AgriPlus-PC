@@ -48,7 +48,11 @@ function srcHash() {
   for (const f of files) {
     h.update(path.relative(ROOT, f).split(path.sep).join('/'));
     h.update('\0');
-    h.update(fs.readFileSync(f));
+    // 1.7.53 (CRLF class): هوية البناء ما تتغيّرش بنهايات سطور الشيك أوت —
+    // .gitattributes بيفرض LF، والتطبيع هنا حزام تاني: نص CRLF ونفسه LF
+    // بصمة واحدة، فختم البوابة = ختم الشحنة. الثنائي (فيه NUL) خام كما هو.
+    const bytes = fs.readFileSync(f);
+    h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8'));
     h.update('\0');
   }
   return h.digest('hex');
@@ -91,4 +95,4 @@ if (require.main === module) {
   console.log('[build-stamp] ' + writeBuildId());
 }
 
-module.exports = { computeBuildId, writeBuildId };
+module.exports = { computeBuildId, writeBuildId, srcHash };

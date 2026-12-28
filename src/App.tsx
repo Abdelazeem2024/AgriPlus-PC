@@ -1,6 +1,7 @@
-import { useState, lazy, Suspense, Component, type ReactNode } from 'react';
+import React, { useState, lazy, Suspense, Component, type ReactNode } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AppProvider, useApp } from './store/AppContext';
+import { getLoadStage, onLoadStage } from './db/storage';
 import { licenseGateLocked, nextStartupLockDecision, TRIAL_ENDED_BAR_TEXT, trialExpiredLock } from './lib/licenseUi';
 import Layout from './components/Layout';
 import SplashScreen from './components/SplashScreen';
@@ -24,6 +25,7 @@ import Expenses from './pages/Expenses';
 import RepresentativeReturns from './pages/RepresentativeReturns';
 import RepresentativeStatement from './pages/RepresentativeStatement';
 import { SavingGate } from './components/SavingGate';
+import { ItemsGate } from './components/ItemsGate';
 import * as licenseLockMod from './lib/licenseLock';
 const AIAssistant = lazy(() => import('./pages/AIAssistant'));
 
@@ -42,12 +44,18 @@ declare global {
       dbSave: (data: any) => Promise<{ success: boolean; error?: string }>;
       dbNextInvoiceNumber?: () => Promise<{ success: boolean; number?: string; error?: string }>;
       dbIntegrityReport?: () => Promise<{ success: boolean; integrityOk?: boolean; foreignKeysOk?: boolean; foreignKeyOrphans?: any[]; relationsCheckedDocs?: number; relationsUnmeasured?: any[]; error?: string }>;
-      dbExportJson: () => Promise<{ success: boolean; data?: string; error?: string }>;
+      dbExportJson: (opts?: any) => Promise<{ success: boolean; data?: string; error?: string }>;
+      dbExportJsonFile?: (opts?: any) => Promise<any>;
+      dbImportJsonFile?: (opts?: any) => Promise<any>;
       dbImportJson: (json: string) => Promise<{ success: boolean; message?: string; warnings?: string[]; summary?: any }>;
       dbDismissMigrationNotice?: () => Promise<{ success: boolean; error?: string }>;
       authVerifyProfitPassword?: (password: string) => Promise<{ success: boolean; valid: boolean; hasPassword: boolean; error?: string }>;
-      authSetProfitPassword?: (oldPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string; hasProfitPassword?: boolean }>;
-      authClearAllData?: (password: string) => Promise<{ success: boolean; data?: any; error?: string; safetyCopyPath?: string }>;
+      authSetProfitPassword?: (oldPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string; hasProfitPassword?: boolean; recoveryCode?: string; hasRecoveryCode?: boolean }>;
+      authRegenerateProfitRecovery?: (password: string) => Promise<any>;
+      authResetProfitRecoveryCode?: (code: string, newPassword: string) => Promise<any>;
+      authResetProfitDeveloperCode?: (token: string, newPassword: string) => Promise<any>;
+      authProfitRecoveryDevice?: () => Promise<any>;
+      authClearAllData?: (password: string, opts?: any) => Promise<{ success: boolean; data?: any; error?: string; safetyCopyPath?: string }>;
       onRequestFlushBeforeClose?: (callback: () => void) => () => void;
       notifyFlushComplete?: () => void;
       backupConfigGet?: () => Promise<any>;
@@ -109,6 +117,8 @@ let startupLockDecision: boolean | null = null;
 
 export function LicenseGate({ children }: { children: React.ReactNode }) {
   const { licenseValid, trialDaysLeft, storageReady, storageError, retryLoadStorage, data } = useApp();
+  const [loadStage, setLoadStage] = React.useState(getLoadStage());
+  React.useEffect(() => onLoadStage(setLoadStage), []);
   const location = useLocation();
   if (storageError) {
     return (
@@ -144,7 +154,7 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
   if (!storageReady) {
     return (
       <div className="fixed inset-0 bg-primary dark:bg-slate-950 flex items-center justify-center z-50">
-        <p className="text-white text-lg">جاري تحميل البيانات...</p>
+        <p className="text-white text-lg">{loadStage || 'جاري تحميل البيانات...'}</p>
       </div>
     );
   }
@@ -272,17 +282,17 @@ function AppRoutes() {
           <Route path="/invoices" element={<Invoices />} />
           <Route path="/invoices/new" element={<SavingGate><NewInvoice /></SavingGate>} />
           <Route path="/representatives" element={<Representatives />} />
-          <Route path="/reports" element={<Reports />} />
-          <Route path="/profits" element={<Profits />} />
+          <Route path="/reports" element={<ItemsGate label="التقارير"><Reports /></ItemsGate>} />
+          <Route path="/profits" element={<ItemsGate label="الأرباح"><Profits /></ItemsGate>} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/sync" element={<Sync />} />
-          <Route path="/customer-returns" element={<CustomerReturns />} />
-          <Route path="/invoices/:id/edit" element={<SavingGate><EditInvoice /></SavingGate>} />
+          <Route path="/customer-returns" element={<ItemsGate label="مرتجعات العملاء"><CustomerReturns /></ItemsGate>} />
+          <Route path="/invoices/:id/edit" element={<ItemsGate label="تعديل الفاتورة" scope="invoice"><SavingGate><EditInvoice /></SavingGate></ItemsGate>} />
           <Route path="/rep-payments" element={<RepPayments />} />
           <Route path="/stock-receipts" element={<StockReceipts />} />
           <Route path="/collections" element={<Collections />} />
           <Route path="/expenses" element={<Expenses />} />
-          <Route path="/customers/:id/statement" element={<CustomerStatement />} />
+          <Route path="/customers/:id/statement" element={<ItemsGate label="كشف العميل" scope="customer"><CustomerStatement /></ItemsGate>} />
           <Route path="/representative-returns" element={<RepresentativeReturns />} />
           <Route path="/representatives/:id/statement" element={<RepresentativeStatement />} />
           <Route
@@ -295,7 +305,7 @@ function AppRoutes() {
                   </div>
                 }
               >
-                <AIAssistant />
+                <ItemsGate label="المساعد"><AIAssistant /></ItemsGate>
               </Suspense>
             }
           />

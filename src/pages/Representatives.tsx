@@ -6,7 +6,7 @@ import { Plus, Search, Pencil, Trash2, FileText, Phone } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import type { Representative } from '../types';
 import { formatCurrency, includesArabic } from '../lib/utils';
-import { getRepresentativeBalance } from '../lib/accounting';
+import { getRepresentativeBalance, documentMismatchDetail } from '../lib/accounting';
 import { appAlert } from '../lib/dialogs';
 import NumberInput from '../components/NumberInput';
 
@@ -107,6 +107,16 @@ export default function Representatives() {
                     {(bal.unknownReceipts > 0 || bal.unknownReturns > 0) && (
                       <span className="block text-[10px] font-normal text-amber-700 dark:text-amber-300" data-rep-unknown-docs="1">
                         الرصيد مش شامل {bal.unknownReceipts + bal.unknownReturns} مستند قيمته غير مقروءة ({bal.unknownReceipts} استلام، {bal.unknownReturns} مرتجع)
+                      </span>
+                    )}
+                    {(bal as any).unknownOpeningBalance && (
+                      <span className="block text-[11px] text-amber-600 dark:text-amber-400">
+                        رصيد افتتاحي غير مقروء «{(bal as any).openingBalanceRaw}» — الرصيد جزئي ومش شامل الافتتاحي
+                      </span>
+                    )}
+                    {(bal as any).documentMismatches?.length > 0 && (
+                      <span className="block text-[10px] font-normal text-amber-700 dark:text-amber-300" data-rep-mismatch="1">
+                        اختلاف إجمالي مستند: {(bal as any).documentMismatches.map((m: any) => `${m.label}: ${documentMismatchDetail(m)}`).join('؛ ')}
                       </span>
                     )}
                     {bal.unknownOpeningLines > 0 && (

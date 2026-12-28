@@ -397,7 +397,8 @@ function createWindow() {
     minHeight: 700,
     show: true,
     backgroundColor: '#0F172A',
-    icon: path.join(__dirname, '../public/logo.png'),
+    // Band B: الشعار من dist المشحون مرة واحدة (public لم يعد يُشحن مكرراً).
+    icon: (() => { const d = path.join(__dirname, '../dist/logo.png'); return require('fs').existsSync(d) ? d : path.join(__dirname, '../public/logo.png'); })(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -902,7 +903,7 @@ handle('export-html-to-pdf', async (_event, htmlContent, suggestedFileName, page
     });
     if (canceled || !filePath) return { success: false, canceled: true };
 
-    if (typeof htmlContent !== 'string' || htmlContent.length > 20 * 1024 * 1024) return { success: false, error: 'محتوى التقرير أكبر من الحد المسموح' };
+    if (typeof htmlContent !== 'string' || htmlContent.length > 20 * 1024 * 1024) return { success: false, error: 'محتوى التقرير أكبر من 20 ميجا — قلّل الفترة أو صدّر على دفعات. لم يُطبع ولم يُصدَّر شيء.', message: 'محتوى التقرير أكبر من 20 ميجا — قلّل الفترة أو صدّر على دفعات. لم يُطبع ولم يُصدَّر شيء.' };
     tmpFilePath = path.join(app.getPath('temp'), `agriplus-export-${require('node:crypto').randomUUID()}.html`);
     fs.writeFileSync(tmpFilePath, withReportCsp(htmlContent), { encoding: 'utf8', flag: 'wx' });
 
@@ -945,22 +946,32 @@ handle('print-html-report', async (_event, htmlContent, pageSpec) => {
   let hiddenWin = null;
   let tmpFilePath = null;
   try {
-    if (typeof htmlContent !== 'string' || htmlContent.length > 20 * 1024 * 1024) return { success: false, error: 'محتوى التقرير أكبر من الحد المسموح' };
+    if (typeof htmlContent !== 'string' || htmlContent.length > 20 * 1024 * 1024) return { success: false, error: 'محتوى التقرير أكبر من 20 ميجا — قلّل الفترة أو صدّر على دفعات. لم يُطبع ولم يُصدَّر شيء.', message: 'محتوى التقرير أكبر من 20 ميجا — قلّل الفترة أو صدّر على دفعات. لم يُطبع ولم يُصدَّر شيء.' };
     tmpFilePath = path.join(app.getPath('temp'), `agriplus-print-${require('node:crypto').randomUUID()}.html`);
     fs.writeFileSync(tmpFilePath, withReportCsp(htmlContent), { encoding: 'utf8', flag: 'wx' });
     hiddenWin = new BrowserWindow({
       show: false,
       webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true, javascript: false, devTools: false }
     });
+    // M21: المستمع قبل التحميل، وبلا تأخير ثابت — جاهزية الخطوط بمهلة قصوى فقط.
+    const loaded = new Promise((resolve) => hiddenWin.webContents.once('did-finish-load', resolve));
     await hiddenWin.loadFile(tmpFilePath);
-    await new Promise((resolve) => {
-      // ننتظر حِمل الصفحة والخطوط قبل فتح حوار الطابعة
-      hiddenWin.webContents.once('did-finish-load', resolve);
-      setTimeout(resolve, 2500);
-    });
+    await Promise.race([loaded, new Promise((r) => setTimeout(r, 3000))]);
+    try {
+      await Promise.race([
+        hiddenWin.webContents.executeJavaScript('document.fonts ? document.fonts.ready.then(() => true) : true'),
+        new Promise((r) => setTimeout(r, 1500))
+      ]);
+    } catch { /* الخطوط لا تمنع الطباعة */ }
     const printed = await new Promise((resolve) => {
-      hiddenWin.webContents.print({ silent: false, printBackground: true, landscape: !!(pageSpec && pageSpec.orientation === 'landscape'), pageSize: 'A4' }, (success, failureReason) => {
-        resolve({ success, failureReason: failureReason || null });
+      // M19: مقاس الورقة نفسه في الطباعة المباشرة كما في PDF (ميكرون).
+      const size = pageSpec && Number(pageSpec.widthMicrons) > 0 && Number(pageSpec.heightMicrons) > 0
+        ? { width: Math.round(Number(pageSpec.widthMicrons)), height: Math.round(Number(pageSpec.heightMicrons)) }
+        : 'A4';
+      hiddenWin.webContents.print({ silent: false, printBackground: true, landscape: !!(pageSpec && pageSpec.orientation === 'landscape'), pageSize: size }, (success, failureReason) => {
+        // M20: نجاح/إلغاء/خطأ حالات مميزة.
+        const canceled = !success && /cancel/i.test(String(failureReason || ''));
+        resolve({ success, canceled, failureReason: failureReason || null, message: success ? null : (canceled ? 'أُلغيت الطباعة — لم يُطبع شيء.' : ('تعذّرت الطباعة: ' + (failureReason || 'سبب غير معروف'))) });
       });
     });
     return printed;
@@ -1175,7 +1186,7 @@ handle('license-validate', (_, code, machineId) => {
     try {
       const liveDb = getDb();
       licenseRowPersisted = typeof liveDb.writeVerifiedLicenseRow === 'function'
-        ? liveDb.writeVerifiedLicenseRow(verified, idRes.machineId, String(code || '').replace(/\s+/g, ''), recordPatch.licenseActivatedAt || null)
+        ? liveDb.writeVerifiedLicenseRow(verified, verified.matchedMachineId || idRes.machineId, String(code || '').replace(/\s+/g, ''), recordPatch.licenseActivatedAt || null)
         : false;
     } catch (e) {
       console.warn('تعذّر حفظ صف الترخيص بعد التحقق:', e && e.message);
@@ -1342,13 +1353,13 @@ handle('db-recovery-pick-file', async () => {
   }
 });
 
-handle('db-recovery-inspect-file', (_, filePath, password) => {
+handle('db-recovery-inspect-file', async (_, filePath, password) => {
   try {
     const mod = require('./db.cjs');
     const target = String(filePath || '');
     const isArchive = target.toLowerCase().endsWith('.agpbackup');
     const candidate = isArchive
-      ? mod.inspectRecoveryArchive(target, String(password || ''))
+      ? await mod.inspectRecoveryArchive(target, String(password || ''))
       : mod.inspectRecoveryFile(target, { kind: 'chosen', label: 'النسخة المختارة' });
     return { success: true, candidate };
   } catch (err) {
@@ -1377,7 +1388,7 @@ handle('db-load', () => {
     return { success: false, error: dbInitError };
   }
   try {
-    return { success: true, data: getDb().loadAllData() };
+    return { success: true, data: getDb().loadAllData({ invoiceHeadersOnly: true }) };
   } catch (err) {
     console.error(err);
     dbInitError = err?.message || 'فشل تحميل قاعدة البيانات';
@@ -1385,6 +1396,13 @@ handle('db-load', () => {
   }
 });
 
+handle('db-invoice-items', (_, ids) => {
+  try {
+    const r = getDb().getInvoiceItemsDetailed(ids);
+    return { success: true, items: r.items, missing: r.missing, damaged: r.damaged };
+  }
+  catch (err) { return { success: false, error: err?.message || 'تعذّرت قراءة بنود الفواتير' }; }
+});
 handle('db-resolve-money-mark', (_, table, id, field, value) => {
   try { return require('./db.cjs').resolveMoneyMark(table, id, field, value); }
   catch (e) { return { success: false, error: String(e && e.message ? e.message : e) }; }
@@ -1436,7 +1454,7 @@ function dbSaveInner(event, data, options) {
     delete safeOptions.replaceAll;
     delete safeOptions.preserveSecrets;
     delete safeOptions.intent;
-    const result = getDb().saveAllData(data, safeOptions);
+    const result = (data && data.__delta) ? getDb().saveDeltaData(data, safeOptions) : getDb().saveAllData(data, safeOptions);
     // ١٢ ديسمبر (قارئ L): التاب التاني كان بيفضل على الرقم القديم للأبد — البيانات بتتحمّل مرة
     // واحدة عند فتح الشاشة، ومفيش أي إشعار بين النوافذ ⇒ إدخال مزدوج في محل بأكتر من نافذة.
     // كل حفظ ناجح بيبلّغ باقي النوافذ (النافذة اللي حفظت مش محتاجة: عندها الحالة أصلاً).
@@ -1480,9 +1498,25 @@ handle('auth-set-profit-password', (_, oldPassword, newPassword) => {
   }
 });
 
-handle('auth-clear-all-data', (_, password) => {
+handle('auth-regenerate-profit-recovery', (_, password) => {
+  try { return getDb().regenerateProfitRecoveryCode(String(password || '')); }
+  catch (err) { return { success: false, error: err.message }; }
+});
+handle('auth-reset-profit-recovery-code', (_, code, newPassword) => {
+  try { return getDb().resetProfitPasswordWithRecoveryCode(String(code || ''), String(newPassword || '')); }
+  catch (err) { return { success: false, error: err.message }; }
+});
+handle('auth-reset-profit-developer-token', (_, token, newPassword) => {
+  try { return getDb().resetProfitPasswordWithDeveloperCode(String(token || ''), String(newPassword || '')); }
+  catch (err) { return { success: false, error: err.message }; }
+});
+handle('auth-profit-recovery-device', () => {
+  try { return { success: true, ...getDb().getProfitRecoveryDeviceCode() }; }
+  catch (err) { return { success: false, error: err.message }; }
+});
+handle('auth-clear-all-data', (_, password, opts) => {
   try {
-    return getDb().clearAllDataVerified(String(password || ''));
+    return getDb().clearAllDataVerified(String(password || ''), opts || {});
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -1497,17 +1531,61 @@ handle('db-acknowledge-pending-seal', async (_, password) => {
   }
 });
 
-handle('db-export-json', () => {
+handle('db-export-json', (_, opts) => {
   const refusal = licenseExportRefusal();
   if (refusal) return refusal;
   try {
-    return { success: true, data: getDb().exportJson() };
+    return { success: true, data: getDb().exportJson({ mode: opts && opts.mode === 'sanitized' ? 'sanitized' : 'full', uiPreferences: opts && opts.uiPreferences, backupConfig: (() => { try { return backupMod.loadConfig(app.getPath('userData')); } catch { return undefined; } })() }) };
   } catch (err) {
     return { success: false, error: err.message };
   }
 });
 
-handle('db-import-json', (_, jsonStr, absentFromFile) => {
+// Band A: تصدير/استيراد JSON بمسار ملف في العملية الرئيسية — الواجهة لا
+// تحمل محتوى الملف أبدًا (لا Blob ولا نص يعبر IPC)، مهما كبر عدد الفواتير.
+handle('db-export-json-file', async (_, opts) => {
+  const refusal = licenseExportRefusal();
+  if (refusal) return refusal;
+  try {
+    const mode = opts && opts.mode === 'sanitized' ? 'sanitized' : 'full';
+    const { filePath, canceled } = await dialog.showSaveDialog(mainWindow, {
+      title: mode === 'full' ? 'حفظ ملف JSON الكامل' : 'حفظ ملف JSON المنقّح',
+      defaultPath: (opts && typeof opts.defaultName === 'string' && opts.defaultName) || 'agri-plus.json',
+      filters: [{ name: 'JSON', extensions: ['json'] }]
+    });
+    if (canceled || !filePath) return { success: false, canceled: true };
+    return getDb().exportJsonToFile(filePath, {
+      mode,
+      uiPreferences: opts && opts.uiPreferences,
+      backupConfig: (() => { try { return backupMod.loadConfig(app.getPath('userData')); } catch { return undefined; } })()
+    });
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
+handle('db-import-json-file', async (_, opts) => {
+  try {
+    let filePath = opts && typeof opts.filePath === 'string' ? opts.filePath : '';
+    if (!filePath) {
+      const picked = await dialog.showOpenDialog(mainWindow, {
+        title: 'اختر ملف JSON للاستيراد',
+        properties: ['openFile'],
+        filters: [{ name: 'JSON', extensions: ['json'] }]
+      });
+      if (picked.canceled || !picked.filePaths[0]) return { success: false, canceled: true };
+      filePath = picked.filePaths[0];
+    }
+    return getDb().importJsonFromFile(filePath, {
+      destructiveConfirmed: !!(opts && opts.destructiveConfirmed),
+      dateDecisions: opts && opts.dateDecisions ? opts.dateDecisions : undefined
+    });
+  } catch (err) {
+    return { success: false, error: err.message, message: err.message };
+  }
+});
+
+handle('db-import-json', (_, jsonStr, absentFromFile, opts) => {
   try {
     // PC-001 (توصيل): الوسيط إلزامي. أي مسار بينده بدون قايمة الجداول الغايبة كان بيرجع
     // لسلوك «امسح كل حاجة» — فبنرفض النداء بدل ما نمسح بيانات المستخدم بصمت.
@@ -1517,7 +1595,7 @@ handle('db-import-json', (_, jsonStr, absentFromFile) => {
     // PC-001 (مقاس ١٤ ديسمبر): الواجهة بتطبّع الملف قبل الإرسال (بتحوّل الجداول الغايبة لقوائم
     // فاضية)، فالعملية الرئيسية ما كانتش شايفة الغياب أبداً — والاستيراد كان بيمسح مرتجعات
     // المندوبين والدفعات والطبقات والتحصيلات بصمت. الواجهة بقت تبعت أسماء الجداول الغايبة.
-    return getDb().importJson(jsonStr, absentFromFile);
+    return getDb().importJson(jsonStr, absentFromFile, opts && opts.preparedInternal === true ? { preparedInternal: true } : undefined);
   } catch (err) {
     return { success: false, message: err.message };
   }
@@ -1560,6 +1638,11 @@ handle('backup-config-get', () => buildBackupConfigResponse());
 
 handle('backup-set-auto-password', (_, password, enableEncryption) => {
   try {
+    if (enableEncryption) {
+      const check = getDb().verifyProfitPassword(String(password || ''));
+      if (!check || check.hasPassword === false) return { success: false, error: 'عيّن كلمة سر البرنامج (الأرباح) أولاً — النسخ التلقائي يتشفر بها.', config: buildBackupConfigResponse() };
+      if (!check.valid) return { success: false, error: 'كلمة سر النسخ التلقائي لازم تكون كلمة سر البرنامج نفسها.', config: buildBackupConfigResponse() };
+    }
     const res = backupMod.setAutoBackupPassword(password, !!enableEncryption, app.getPath('userData'));
     if (!res.success) {
       return { success: false, error: res.error, config: buildBackupConfigResponse() };
@@ -1666,6 +1749,11 @@ handle('backup-export-archive', async (_, options = {}) => {
     });
     if (canceled || !filePath) return { success: false, canceled: true };
 
+    if (options.password) {
+      const check = getDb().verifyProfitPassword(String(options.password));
+      if (!check || check.hasPassword === false) return { success: false, error: 'عيّن كلمة سر البرنامج (الأرباح) أولاً — التصدير المشفر يتشفر بها.' };
+      if (!check.valid) return { success: false, error: 'كلمة سر التصدير المشفر لازم تكون كلمة سر البرنامج نفسها.' };
+    }
     const cfg = backupMod.loadConfig(app.getPath('userData'));
     const res = await backupArchive.createBackupArchive(getBackupContext(), {
       destFilePath: filePath,
@@ -1674,6 +1762,7 @@ handle('backup-export-archive', async (_, options = {}) => {
       backupConfig: cfg,
       isAuto: false,
       reason: 'manual_export',
+      mode: options.mode === 'sanitized' ? 'sanitized' : 'full',
       onProgress: sendBackupProgress
     });
     return res;
@@ -1731,6 +1820,8 @@ handle('backup-restore-archive', async (_, options = {}) => {
       backupBeforeRestore: options.backupBeforeRestore !== undefined ? !!options.backupBeforeRestore : cfg.backupBeforeRestore !== false,
       currentUiPreferences: options.currentUiPreferences || {},
       currentBackupConfig: cfg,
+      openWallConfirmed: options.openWallConfirmed === true,
+      ownArchiveConfirmed: options.ownArchiveConfirmed === true,
       onProgress: sendBackupProgress
     });
     if (res && res.success && liveSeq !== null) {

@@ -1,4 +1,5 @@
 import { useWriteForm } from '../lib/useWriteForm';
+import { Pager, usePaged } from '../components/Pager';
 import { useUnsavedWork } from '../lib/useUnsavedWork';
 import { useMemo, useState } from 'react';
 import { Plus, Search, Trash2, Pencil, Receipt } from 'lucide-react';
@@ -46,6 +47,7 @@ export default function Expenses() {
   const list = expensesInPeriod(data.expenses || [], fromDate || undefined, toDate || undefined)
     .filter(e => includesArabic(e.category, search) || includesArabic(e.notes, search) || includesArabic(e.representativeName, search))
     .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const paged = usePaged(list, search);
 
   const today = todayLocalDate();
   const cashToday = useMemo(() => {
@@ -177,7 +179,7 @@ export default function Expenses() {
             </tr>
           </thead>
           <tbody>
-            {list.map(e => (
+            {paged.pageRows.map(e => (
               <tr key={e.id} className="border-b border-slate-50 dark:border-slate-800">
                 <td className="p-4">{formatDate(e.date)}</td>
                 <td className="p-4 font-medium">{e.category}</td>
@@ -201,6 +203,7 @@ export default function Expenses() {
         </table>
       </div>
 
+      <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
       {show && (
         <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4" onClick={() => setShow(false)}>
           <form onClick={e => e.stopPropagation()} onSubmit={submit} className="bg-surface rounded-2xl p-6 w-full max-w-md shadow-xl space-y-4">

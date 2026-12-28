@@ -3,6 +3,7 @@ const { app, ipcMain, net, powerMonitor, Notification } = require('electron');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { randomUUID } = require('node:crypto');
+const fs = require('node:fs');
 const { createController } = require('./controller.cjs');
 const { SignedNsisUpdater } = require('./updater.cjs');
 const pem = require('./trust.cjs');
@@ -43,8 +44,17 @@ function startDesktopUpdates(getWindow, safeToClose, trustedUpdateBoot, backupBe
     statePath: path.join(app.getPath('userData'), 'desktop-update-state.json'),
     send: (state) => {
       send('agri-update:state', state);
-      if (state && state.banner && state.phase === 'available' && Notification && Notification.isSupported()) {
-        try { new Notification({ title: 'Agri Plus', body: 'يوجد تحديث، هل تريد التحديث الآن؟' }).show(); } catch { /* إشعار */ }
+      if (state && state.banner && state.phase === 'available' && state.version && Notification && Notification.isSupported()) {
+        // M32: إشعار ويندوز مرة واحدة لكل نسخة، محفوظاً بين التشغيلات.
+        try {
+          const notifiedPath = path.join(app.getPath('userData'), 'update-notified-version.txt');
+          let notified = '';
+          try { notified = fs.readFileSync(notifiedPath, 'utf8').trim(); } catch { notified = ''; }
+          if (notified !== String(state.version)) {
+            new Notification({ title: 'Agri Plus', body: 'يوجد تحديث، هل تريد التحديث الآن؟' }).show();
+            fs.writeFileSync(notifiedPath, String(state.version));
+          }
+        } catch { /* إشعار */ }
       }
     }, online: () => net.isOnline(), prepareInstall,
     // «موافق» في الواجهة هي الموافقة الوحيدة: تنزيل وتثبيت مباشرة بلا حوار تاني.

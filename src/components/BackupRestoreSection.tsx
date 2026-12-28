@@ -6,7 +6,7 @@ import {
   FileArchive, Eye, EyeOff, X
 } from 'lucide-react';
 import { useApp } from '../store/AppContext';
-import { exportToJSONAsync, flushToSqlite, importFromJSONAsync, absentTablesInImportJson, importPreview } from '../db/storage';
+import { exportToJSONAsync, exportJsonFileAsync, flushToSqlite, importFromJSONAsync, absentTablesInImportJson, importPreview, WEB_JSON_MAX_BYTES } from '../db/storage';
 import { todayLocalDate } from '../lib/utils';
 import { hasUnsavedWork } from '../lib/unsavedWork';
 import { appAlert, appConfirm } from '../lib/dialogs';
@@ -87,6 +87,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
   // نافذة إعداد كلمة مرور التصدير
   const [showExportModal, setShowExportModal] = useState(false);
   const [useEncryption, setUseEncryption] = useState(true); // R-078 التشفير افتراضي
+  const [archiveMode, setArchiveMode] = useState<'full' | 'sanitized'>('full');
   const [exportPassword, setExportPassword] = useState('');
   const [exportPasswordConfirm, setExportPasswordConfirm] = useState('');
   const [showExportPwd, setShowExportPwd] = useState(false);
@@ -167,7 +168,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
   const handleStartArchiveExport = async () => {
     if (useEncryption) {
       if (exportPassword.length < 8) {
-        appAlert('اختر كلمة مرور من 8 أحرف/أرقام على الأقل لحماية النسخة المشفرة');
+        appAlert('اكتب كلمة سر البرنامج — التصدير المشفر يتشفر بها');
         return;
       }
       if (exportPassword !== exportPasswordConfirm) {
@@ -186,8 +187,10 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
         appAlert('تعذّر مزامنة البيانات قبل التصدير: ' + (flushRes.error || ''));
         return;
       }
+      if (!useEncryption && archiveMode === 'full' && !appConfirm('تحذير: نسخة كاملة غير مشفرة تشمل كل شيء — التكاليف والأرباح وكود التفعيل وكلمة سر البرنامج وتوكنات الربط. أي حد ياخد الملف يقدر يقرأها. متأكد؟')) return;
       const res = await api.backupExportArchive({
-        defaultFileName: `agri-plus-backup-${todayLocalDate()}.agpbackup`,
+        mode: archiveMode,
+        defaultFileName: archiveMode === 'sanitized' ? `agri-plus-sanitized-share-${todayLocalDate()}.agpbackup` : `agri-plus-full-backup-${todayLocalDate()}.agpbackup`,
         password: useEncryption ? exportPassword : '',
         uiPreferences: uiPreferencesPayload()
       });
@@ -219,23 +222,40 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
     }
   };
 
-  // ── التصدير النصي JSON (تصدير متوافق قديم + متصفح) ──
-  const handleLegacyJsonExport = async () => {
-    const proceed = appConfirm(
-      'تنبيه أمان: التصدير بصيغة JSON نصي يكون غير مشفّر ولا يتضمن فحص سلامة SHA-256.\n' +
-      'وكمان **مش نسخة احتياطية كاملة**: أسعار التكلفة (`costAtSale`) مش بتخرج في الملف، فلو استعدت منه\n' +
-      'الأرباح هتقرا «تكلفة غير معروفة» والأرقام مش هتطابق.\n' +
-      'للحماية الكاملة والرجوع الحرفي: استخدم (.agpbackup).\n\n' +
-      'هل تريد المتابعة بالتصدير النصي؟'
-    );
+  // ── التصدير النصي JSON: كامل حرفي أو منقّح للمشاركة (اختيار صريح) ──
+  const handleLegacyJsonExport = async (mode: 'full' | 'sanitized' = 'full') => {
+    const proceed = appConfirm(mode === 'full'
+      ? 'تحذير: ملف JSON كامل غير مشفر يشمل كل شيء — التكاليف والأرباح وكود التفعيل وكلمة سر البرنامج وتوكنات الربط. أي حد ياخد الملف يقدر يقرأها. متأكد؟'
+      : 'ملف منقّح للمشاركة: منزوع التكلفة والأسرار وكود التفعيل. مش نسخة كاملة، والأرباح منه هتقرا «تكلفة غير معروفة». نكمل؟');
     if (!proceed) return;
     await flushToSqlite();
-    const json = await exportToJSONAsync();
+    const defaultName = mode === 'full' ? `agri-plus-full-${todayLocalDate()}.json` : `agri-plus-sanitized-share-${todayLocalDate()}.json`;
+    // Band A: في Electron الملف يُكتب بالتدفق من العملية الرئيسية لمسار
+    // يختاره المحل — الواجهة لا تحمل محتواه مهما كبر عدد الفواتير.
+    const fileRes = await exportJsonFileAsync(mode, uiPreferencesPayload(), defaultName);
+    if (fileRes) {
+      if (fileRes.canceled) return;
+      if (!fileRes.success) { appAlert('فشل تصدير JSON: ' + (fileRes.error || 'سبب غير معروف')); return; }
+      const counts = fileRes.sectionCounts || {};
+      appAlert(
+        `تم تصدير ملف JSON ${mode === 'full' ? 'الكامل' : 'المنقّح'} ونجح فحص بصمات أقسامه ✓\n` +
+        `المسار: ${fileRes.filePath}\n` +
+        `الحجم: ${formatBytesAr(fileRes.fileSize || 0)}\n` +
+        `عملاء: ${counts.customers || 0} | أصناف: ${counts.products || 0} | فواتير: ${counts.invoices || 0}` +
+        (fileRes.safeMode ? '\nتنبيه: البرنامج في الوضع الآمن، والملف اتكتب من قاعدة البيانات نفسها كاملة لا من الشاشة.' : '')
+      );
+      return;
+    }
+    if ((data?.invoices?.length || 0) > 20000) {
+      appAlert('عدد الفواتير كبير على مسار المتصفح (بيحمل الملف كله في الذاكرة). استخدم نسخة سطح المكتب: التصدير هناك بالتدفق وبلا سقف عملي.');
+      return;
+    }
+    const json = await exportToJSONAsync(mode, uiPreferencesPayload());
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `agri-plus-data-${todayLocalDate()}.json`;
+    a.download = defaultName;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -251,22 +271,6 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
       let res = await api.backupInspectArchive(filePath, pwd, ownConfirmed);
       // AG-P1-س2: أرشيف فوق السقف لا يطابق سجلات هذا الجهاز — نسأل المحل بدل الرفض الصامت.
       // «لا» أو لا جواب: يبقى عند 512 كما اليوم. «نعم»: يُفكّ بعدّ حيوي بسقف 1.5 جيجابايت.
-      if (res?.needsOwnArchiveConfirmation) {
-        // AG-P1-س2: السقف بعد التأكيد قدرة هذا الجهاز، والرسالة تقول الرقم الحقيقي للمحل.
-        const ceilingMb = Number(res.deviceCeilingMb) || 0;
-        const question = ceilingMb > 0
-          ? `هل هذا الملف نسخة هذا المحل التي أنشأها البرنامج؟\nهذا الجهاز يقدر على أرشيف مفكوك حتى ${ceilingMb.toLocaleString('en-US')} ميجابايت.`
-          : 'هل هذا الملف نسخة هذا المحل التي أنشأها البرنامج؟';
-        const isOurs = appConfirm(question);
-        if (!isOurs) {
-          appAlert(ceilingMb > 0
-            ? `لا يمكن استعادة هذا الملف:\nحجم الأرشيف المفكوك أكبر من قدرة هذا الجهاز (${ceilingMb.toLocaleString('en-US')} ميجابايت).`
-            : 'لا يمكن استعادة هذا الملف:\nحجم الأرشيف المفكوك يتجاوز الحد المسموح به (512 ميجابايت)');
-          return;
-        }
-        res = await api.backupInspectArchive(filePath, pwd, true);
-        ownConfirmed = true;
-      }
       if (res?.needsPassword) {
         setPendingRestorePath(filePath);
         setNeedsPasswordModal(true);
@@ -343,7 +347,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
     setBusy(true);
     setProgressInfo({ progress: 10, message: 'جارٍ بدء الاستعادة الذرية الآمنة...' });
     try {
-      const res = await api.backupRestoreArchive({
+      let res = await api.backupRestoreArchive({
         filePath: inspectPreview.filePath,
         password: inspectPasswordUsed,
         ownArchiveConfirmed: !!inspectPreview.ownArchiveConfirmed,
@@ -351,6 +355,16 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
         currentUiPreferences: uiPreferencesPayload(),
         dateDecisions: { acceptFuture: acceptFutureDates, dropInvalid: true }
       });
+      if (res?.needsOpenWallConfirmation) {
+        const okWall = appConfirm(`${res.error || 'عدد الفواتير كبير على هذا الجهاز.'}\n\nأكمل الاستعادة رغم ذلك؟`);
+        if (!okWall) { setRestoreError(res.error || ''); return; }
+        res = await api.backupRestoreArchive({
+          filePath: inspectPreview.filePath, password: inspectPasswordUsed,
+          ownArchiveConfirmed: !!inspectPreview.ownArchiveConfirmed, openWallConfirmed: true,
+          backupBeforeRestore: confirmSafetyBackup, currentUiPreferences: uiPreferencesPayload(),
+          dateDecisions: { acceptFuture: acceptFutureDates, dropInvalid: true }
+        });
+      }
       if (!res?.success) {
         // البند ١٨:٢٠ — نص V8 الخام (Expected ',' … position 27) ما يوصلش للشاشة. الرسالة عربي
         // مسمّاة، والنص الخام يفضل في اللوج بس.
@@ -435,6 +449,10 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
     if (!file) return;
     if (file.name.endsWith('.agpbackup')) {
       appAlert('ملفات .agpbackup الكاملة مخصصة لنسخة سطح المكتب Windows.');
+      return;
+    }
+    if (file.size > WEB_JSON_MAX_BYTES) {
+      appAlert('ملف JSON أكبر من 32 ميجا — مسار المتصفح بيحمله كله في الذاكرة فمش آمن. استخدم نسخة سطح المكتب: الاستيراد هناك بالتدفق من مسار الملف وبلا سقف عملي.');
       return;
     }
     const reader = new FileReader();
@@ -588,9 +606,10 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
             <h3 className="font-bold flex items-center gap-2 text-slate-900 dark:text-slate-100">
               <ShieldCheck className="w-5 h-5 text-secondary" /> النسخ الاحتياطي الكامل والاستعادة الآمنة
             </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            <details className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              <summary className="cursor-pointer">تفاصيل النسخة الكاملة</summary>
               يحفظ قاعدة SQLite كاملة مع حركات المخزون والتدقيق وبضاعة أول المدة وشعار الشركة وتفضيلات المظهر، مع فحص SHA-256 وسلامة العلاقات.
-            </p>
+            </details>
           </div>
         </div>
 
@@ -676,21 +695,29 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleLegacyJsonExport}
+                onClick={() => handleLegacyJsonExport('full')}
                 className="flex items-center gap-2 bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 px-3.5 py-2.5 rounded-xl text-xs hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50"
                 title="تصدير نصي غير مشفر للتوافق القديم"
               >
-                <Download className="w-3.5 h-3.5" /> تصدير JSON نصي
+                <Download className="w-3.5 h-3.5" /> JSON كامل
+              </button>
+              <button type="button" disabled={busy} onClick={() => handleLegacyJsonExport('sanitized')}
+                className="flex items-center gap-2 bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 px-3.5 py-2.5 rounded-xl text-xs hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50">
+                <Download className="w-3.5 h-3.5" /> JSON منقّح للمشاركة
               </button>
             </>
           ) : (
             <>
               <button
                 type="button"
-                onClick={handleLegacyJsonExport}
+                onClick={() => handleLegacyJsonExport('full')}
                 className="flex items-center gap-2 bg-slate-800 text-white px-4 py-2.5 rounded-xl text-sm hover:bg-slate-700"
               >
-                <Download className="w-4 h-4" /> تصدير JSON
+                <Download className="w-4 h-4" /> JSON كامل
+              </button>
+              <button type="button" onClick={() => handleLegacyJsonExport('sanitized')}
+                className="flex items-center gap-2 bg-slate-100 dark:bg-slate-700 px-4 py-2.5 rounded-xl text-sm hover:bg-slate-200 dark:hover:bg-slate-600">
+                <Download className="w-4 h-4" /> JSON منقّح للمشاركة
               </button>
               {!exportOnly && (
               <label className="flex items-center gap-2 bg-slate-100 dark:bg-slate-700 px-4 py-2.5 rounded-xl text-sm cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-600">
@@ -725,10 +752,17 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
             </label>
           </div>
 
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          <details className="text-xs text-slate-500 dark:text-slate-400">
+            <summary className="cursor-pointer">تفاصيل النسخ التلقائي</summary>
             يأخذ البرنامج نسخة احتياطية كاملة (.agpbackup) وفق الجدول المحدد، ولا يحذف النسخ الأقدم من الحد المختار إلا بعد نجاح فحص تلف النسخة الجديدة (SHA-256 يكشف التلف، ولا يثبت مصدر الملف — التشفير بكلمة مرور هو الحماية).
-          </p>
+          </details>
           {/* 41: المفتاح مُفعَّل بلا مجلد حالة تالتة — الشاشة بتقول الناقص بدل «مُفعَّل» اللي مش صحيح. */}
+          {(config as any)?.autoBackupState === 'enabled-needs-password' && (
+            <p className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 rounded-xl px-3 py-2" data-auto-backup-migration="1">
+              {(config as any)?.autoBackupHint}
+              <button type="button" onClick={() => setShowAutoEncryptModal(true)} className="mr-2 underline font-bold">تعيين كلمة سر البرنامج وتفعيل التشفير</button>
+            </p>
+          )}
           {(config as any)?.autoBackupState === 'enabled-no-path' && (
             <p className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 rounded-xl px-3 py-2">
               {(config as any)?.autoBackupHint || 'النسخ التلقائي مُفعَّل بس مفيش مجلد حفظ متحدد، فمفيش نسخة بتتاخد. اختار مجلد الحفظ عشان الجدول يشتغل.'}
@@ -993,6 +1027,11 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
               ملف حساس: يحمل كل شيء بما فيه كود التفعيل والصور — لا يُشارك علنًا.
             </p>
 
+            <select value={archiveMode} onChange={e => setArchiveMode(e.target.value as 'full' | 'sanitized')}
+              className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-surface text-sm">
+              <option value="full">نسخة كاملة تشمل كل شيء</option>
+              <option value="sanitized">منقّحة للمشاركة (بلا تكلفة/أسرار)</option>
+            </select>
             <label className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50">
               <input
                 type="checkbox"
@@ -1021,7 +1060,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
                     type={showExportPwd ? 'text' : 'password'}
                     value={exportPassword}
                     onChange={e => setExportPassword(e.target.value)}
-                    placeholder="كلمة مرور حماية النسخة (8 أحرف على الأقل)"
+                    placeholder="كلمة سر البرنامج"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-sm outline-none focus:ring-2 focus:ring-secondary"
                   />
                   <button
@@ -1232,9 +1271,10 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
               إنشاء نسخة أمان تلقائية لبياناتي الحالية قبل الاستبدال (موصى به جداً)
             </label>
 
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            <details className="text-[11px] text-slate-500 dark:text-slate-400">
+              <summary className="cursor-pointer">تفاصيل الاستعادة</summary>
               ملاحظة: تتم الاستعادة بنظام الاستبدال الكامل الآمن لضمان تناسق الأرصدة والكميات وعدم خلط أرقام الفواتير، مع التراجع التلقائي الفوري في حال أي خطأ.
-            </p>
+            </details>
 
             <div className="flex justify-end gap-2 pt-2">
               <button

@@ -106,6 +106,20 @@ export function getCustomerBalance(customer: Customer, data: AccountingDataSlice
  * AG-P2: ما استُبعد من رصيد عميل واحد بسبب مبلغ غير مقروء — بالعدد والنص، لكل جدول على حدة،
  * حتى تقول شاشة الرصيد ما الذي تغطيه (تحصيلات؟ فواتير؟ مرتجعات؟).
  */
+export function getCustomerBalanceMap(customers: Customer[], data: AccountingDataSlice): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const c of customers || []) map.set(String(c.id), toAmount(c.openingBalance));
+  const add = (id: any, v: number) => { const k = String(id); if (map.has(k)) map.set(k, (map.get(k) || 0) + v); };
+  for (const i of data.invoices || []) if (!invoiceHasUnreadableAmount(i)) add(i.customerId, toAmount(i.total));
+  for (const c of data.collections || []) if (!collectionHasUnreadableAmount(c)) add(c.customerId, -toAmount(c.amount));
+  for (const r of liveReturns(data.returns)) {
+    if (!returnHasUnreadableAmount(r)) add(r.customerId, -toAmount(r.total) + toAmount(r.refundAmount));
+  }
+  for (const r of data.returns || []) add(r.customerId, cashKeptOf(r));
+  for (const [k, v] of map) map.set(k, roundMoney(v));
+  return map;
+}
+
 export function collectCustomerUnreadableAmounts(customer: Customer, data: AccountingDataSlice) {
   // بيانات ناقصة (نسخة قديمة/كائن مبني في اختبار) ما توقعش الطبع: المصفوفة الغايبة = فاضية.
   // كانت `data.returns.filter` بترمي على أي `data` بلا `returns`، فالفاتورة ما تتطبعش خالص.
@@ -377,7 +391,9 @@ export function getRepresentativeBalance(repId: string, data: AccountingDataSlic
   const unknownPayments = payments.filter(p => isAmountUnreadable((p as any).amount)).length;
   // N2-17: رصيد افتتاحي للمندوب/المورد (موجب = مستحق له على المحل).
   const repRow = ((data as any).representatives || []).find((r: any) => String(r?.id || '') === String(repId));
-  const openingBalance = roundMoney(toAmount(repRow?.openingBalance));
+  // M12: رصيد افتتاحي غير مقروء = مجهول مسمّى، مش صفر صامت؛ الرصيد جزئي صراحة.
+  const unknownOpeningBalance = !!(repRow && isAmountUnreadable(repRow.openingBalance));
+  const openingBalance = unknownOpeningBalance ? 0 : roundMoney(toAmount(repRow?.openingBalance));
   // M4: بضاعة أول المدة باسم المندوب دَين على المحل له — من المستندات المعتمدة مباشرة.
   const openingStock = getRepresentativeOpeningStock(repId, data);
 
@@ -390,6 +406,15 @@ export function getRepresentativeBalance(repId: string, data: AccountingDataSlic
     unknownReceipts: receivedValues.filter((v) => typeof v !== 'number').length,
     unknownReturns: returnedValues.filter((v) => typeof v !== 'number').length,
     unknownPayments,
+    documentMismatches: documentTotalMismatches({
+      stockReceipts: receipts, representativeReturns: returns
+    }),
+    unknownOpeningBalance,
+    openingBalanceRaw: unknownOpeningBalance ? String(repRow.openingBalance) : undefined,
+    partial: unknownOpeningBalance || openingStock.unknownLines > 0
+      || receivedValues.some((v) => typeof v !== 'number')
+      || returnedValues.some((v) => typeof v !== 'number')
+      || unknownPayments > 0,
     openingBalance,
     returnedValue: roundMoney(returnedValue),
     paid: roundMoney(paid),
@@ -1199,6 +1224,93 @@ export function excludedTotalsNote(scope: MoneyTotalScope, what: string): string
   return `${scope.excludedRecords} ${what} مستبعد من الإجمالي أعلاه (${scope.excludedFields} حقل غير مقروء). لم يُحسب صفراً؛ صحّح المبلغ ليعود.`;
 }
 
+// M11: إجمالي مستند مخزَّن لا يطابق سطوره — علم مسمّى، لا تخمين أيهما الصح ولا رفض كلي.
+// D5 (1.7.53): إجمالي سطر يكذب على كمية×سعر علمٌ بنفس القائمة وبنفس الأسطح —
+// باب الاستيراد/القديم كان يمرّره صامتًا لأن مجموع السطور وافق الإجمالي المخزَّن.
+export interface DocumentTotalMismatch {
+  kind: string; id: string; label: string; stored: number; lines: number;
+  /** سطور إجماليها لا يساوي كمية×سعر — الرقمان مسمّيان لكل سطر */
+  lineMismatches?: Array<{ index: number; name: string; stored: number; expected: number }>;
+}
+const mismatchMemo = new WeakMap<object, { loaded: number; out: DocumentTotalMismatch[] }>();
+export function documentTotalMismatches(data: any): DocumentTotalMismatch[] {
+  // Band B: نفس تخزين الوسوم — هوية البيانات + عدد البنود المحمّلة.
+  if (data && typeof data === 'object') {
+    const loaded = Number((data as any).__itemsVersion) || 0;
+    const hit = mismatchMemo.get(data);
+    if (hit && hit.loaded === loaded) return hit.out;
+    const out = computeDocumentTotalMismatches(data);
+    mismatchMemo.set(data, { loaded, out });
+    return out;
+  }
+  return computeDocumentTotalMismatches(data);
+}
+function computeDocumentTotalMismatches(data: any): DocumentTotalMismatch[] {
+  const out: DocumentTotalMismatch[] = [];
+  const check = (kind: string, rows: any[], totalOf: (r: any) => any, labelOf: (r: any) => string) => {
+    for (const r of rows || []) {
+      if (!r || r.itemsLoaded === false || !Array.isArray(r.items) || r.items.length === 0 || r.dataDamaged === true) continue;
+      const stored = Number(totalOf(r));
+      if (!Number.isFinite(stored)) continue;
+      let lines = 0; let bad = false;
+      const lineMismatches: Array<{ index: number; name: string; stored: number; expected: number }> = [];
+      r.items.forEach((it: any, index: number) => {
+        const t = Number(it?.total);
+        const q = Number(it?.quantity); const u = Number(it?.unitPrice ?? it?.unitCost);
+        if (Number.isFinite(t)) {
+          lines += t;
+          // نفس قاعدة بوابة الحفظ (invoiceLineTotalMismatch): صفر مع سعر موجب = مشتق
+          // لم يُرسل، وغير المقروء له وسومه — ما عدا ذلك كمية×سعر هي الحقيقة المعلَّمة.
+          if (Number.isFinite(q) && q > 0 && Number.isFinite(u)
+            && !isAmountUnreadable(it?.total) && !isAmountUnreadable(it?.unitPrice ?? it?.unitCost)
+            && !(roundMoney(t) === 0 && u > 0)) {
+            const expected = roundMoney(q * u);
+            if (Math.abs(roundMoney(t) - expected) > 0.05) {
+              lineMismatches.push({ index, name: String(it?.productName || `سطر ${index + 1}`), stored: roundMoney(t), expected });
+            }
+          }
+        } else if (Number.isFinite(q) && Number.isFinite(u)) lines += q * u;
+        else bad = true;
+      });
+      if (bad) continue;
+      lines = Math.round((lines - (Number(r.discount) || 0)) * 100) / 100;
+      if (Math.abs(lines - stored) > 0.05 || lineMismatches.length > 0) {
+        out.push({ kind, id: String(r.id || ''), label: labelOf(r), stored: roundMoney(stored), lines, ...(lineMismatches.length ? { lineMismatches } : {}) });
+      }
+    }
+  };
+  check('invoice', data?.invoices, (r) => r.total, (r) => `فاتورة ${r.number || r.id}`);
+  check('return', liveReturns(data?.returns || []), (r) => r.total, (r) => `مرتجع ${r.number || r.id}`);
+  check('stockReceipt', data?.stockReceipts, (r) => r.totalValue, (r) => `استلام ${r.date || r.id}`);
+  check('representativeReturn', data?.representativeReturns, (r) => r.totalValue, (r) => `مرتجع مندوب ${r.date || r.id}`);
+  return out;
+}
+
+/**
+ * D2 (1.7.53): نص علم الاختلاف الواحد لكل سطح يعرض رقم المستند — لوحة/عملاء/
+ * كشف عميل/أرباح/تقارير/مندوبون. الرقم المعروض على المخزَّن، والعلم يسمّي
+ * الفرق بدل ما يمرّ صامتًا على سطح ويظهر على غيره.
+ */
+/** تفصيل اختلاف مستند واحد: إجمالي مخزَّن/سطور + سطور كاذبة على كمية×سعر */
+export function documentMismatchDetail(m: DocumentTotalMismatch): string {
+  const parts: string[] = [];
+  if (Math.abs(m.lines - m.stored) > 0.05) parts.push(`مخزَّن ${m.stored} وسطوره ${m.lines}`);
+  for (const lm of m.lineMismatches || []) {
+    parts.push(`سطر «${lm.name}» إجماليه ${lm.stored} وكمية×سعر ${lm.expected}`);
+  }
+  return parts.join('؛ ');
+}
+
+export function documentMismatchNoteText(mismatches: DocumentTotalMismatch[]): string {
+  if (!mismatches || mismatches.length === 0) return '';
+  const rows = mismatches.map((m) => `${m.label}: ${documentMismatchDetail(m)}`);
+  return `اختلاف إجمالي مستند (${mismatches.length}) — الرقم المعروض على الإجمالي المخزَّن، راجع المستند: ${rows.join(' · ')}`;
+}
+// M28: تحصيلات غير مقروءة معدودة ومسمّاة، والإجمالي جزئي صراحة.
+export function unreadableCollections(collections: any[]): { count: number; names: string[] } {
+  const bad = (collections || []).filter((c) => c && isAmountUnreadable(c.amount));
+  return { count: bad.length, names: bad.slice(0, 5).map((c) => `تحصيل ${c.date || ''} «${String(c.amount)}»`) };
+}
 export function getProfitSummary(invoices: Invoice[], returns: Return[], products: Product[], expensesTotal = 0) {
   // «المرتجع الملغي» (مقاس): شاشة الأرباح والتقارير كانت بتاخد القايمة الخام، فمرتجع ملغي كان
   // لسه بيخصم إيراده من الربح (٥٠٠ فاتورة · ٢٥٠ مرتجع ملغي ⇒ ربح ٠ والصح ٣٠٠) بينما الرصيد
@@ -1402,6 +1514,17 @@ export function getProfitSummary(invoices: Invoice[], returns: Return[], product
     estimatedCostReturns: roundMoney(estimatedCostReturnsAmount),
     estimatedCostSales: roundMoney(estimatedCostSales),
     estimatedCostValue: roundMoney(estimatedCostValue),
+    // M29: مقام الهامش = صافي مبيعات معروفة التكلفة بعد المرتجعات.
+    knownNetSales: roundMoney(Math.max(0, sales - returnsTotal - unknownCostSales - estimatedCostSales + unknownCostReturns + estimatedCostReturnsAmount)),
+    // M40: التكلفة مقاسة + تقديرية = الإجمالي المعروض.
+    estimatedCostTotal: roundMoney(estimatedCostValue + estimatedCostReturnsValue),
+    estimatedCostSalesValue: roundMoney(estimatedCostValue),
+    estimatedCostReturnsValue: roundMoney(estimatedCostReturnsValue),
+    measuredCost: roundMoney(cost - estimatedCostValue),
+    // D6 (1.7.53): تكلفة المرتجعات مقاسة/تقديرية منفصلتين زي تكلفة البيع —
+    // الكرت كان يعرض الإجمالي والتقديرية مخفية جواه.
+    measuredReturnsCost: roundMoney(returnsCost - estimatedCostReturnsValue),
+    documentMismatches: documentTotalMismatches({ invoices, returns: live }),
     // M-70: عدّاد الصفر على صفحة الأرباح — البنود اللي تكلفتها المخزَّنة صفر، ومبيعاتها، وأسماؤها
     zeroCostLines: zeroCost.count,
     zeroCostStamped: zeroCost.stamped,
@@ -2290,27 +2413,62 @@ export function explainedShortfallByProduct(invoices: any[] = [], returns: any[]
 export function repricedInvoiceMoves(before: any[] = [], after: any[] = []): Array<{
   id: string; number: string; beforeCost: number; afterCost: number; delta: number;
   unknownBefore: number; unknownAfter: number;
+  profitBefore: number; profitAfter: number; unknownSalesBefore: number; unknownSalesAfter: number;
+  unknownQtyBefore: number; unknownQtyAfter: number;
+  estimatedSalesBefore: number; estimatedSalesAfter: number;
+  estimatedQtyBefore: number; estimatedQtyAfter: number;
 }> {
   const measure = (inv: any) => {
-    let cost = 0; let unknown = 0;
-    for (const it of (inv?.items || [])) {
-      if (isLineCostUnknown(it)) unknown += 1;
-      else cost += toAmount(it.costAtSale) * toAmount(it.quantity);
-    }
-    return { cost: roundMoney(cost), unknown };
+    let cost = 0; let unknown = 0; let knownSales = 0; let unknownSales = 0; let unknownQty = 0;
+    let estimatedSales = 0; let estimatedQty = 0;
+    // أساس صافي الخصم: ربح المعاينة على صافي بيع الفاتورة بعد خصمها، لا الإجمالي
+    // قبل الخصم.
+    // D1 (1.7.53): القياس بنفس تقسيم ملخص الربح (`splitLineCostParts`) حرفيًا —
+    // سطر مختلط معروف/مجهول كان بيتحسب كله مجهولًا في المعاينة والتدقيق بينما
+    // المطبَّق بيحتفظ بجزئه المعروف، فالمالك يؤكد على أرقام غير التي تحدث.
+    // التكلفة المعروفة = مقاسة الأجزاء المعروفة، والمقدَّرة خارج المؤكد باسمها،
+    // والإيراد بيتقسم بنسبة الكمية زي الملخص بالضبط.
+    const netLines = netLineSales(inv?.items || [], inv);
+    (inv?.items || []).forEach((it: any, idx: number) => {
+      const qty = toAmount(it.quantity);
+      const lineSales = netLines[idx] ?? roundMoney(qty * toAmount(it.unitPrice));
+      const split = splitLineCostParts(it, 'sale');
+      cost += split.knownCost;
+      if (split.hasUnknown) unknown += 1;
+      unknownQty += split.unknownQty;
+      estimatedQty += split.estimatedQty;
+      if (qty > 0) {
+        knownSales += lineSales * (split.knownQty / qty);
+        unknownSales += lineSales * (split.unknownQty / qty);
+        estimatedSales += lineSales * (split.estimatedQty / qty);
+      }
+    });
+    return { cost: roundMoney(cost), unknown, profit: roundMoney(knownSales - cost),
+      unknownSales: roundMoney(unknownSales), unknownQty: Math.round(unknownQty * 10000) / 10000,
+      estimatedSales: roundMoney(estimatedSales), estimatedQty: Math.round(estimatedQty * 10000) / 10000 };
   };
   const beforeById = new Map((before || []).map((inv: any) => [String(inv?.id || ''), inv]));
-  const out: Array<{ id: string; number: string; beforeCost: number; afterCost: number; delta: number; unknownBefore: number; unknownAfter: number }> = [];
+  const out: Array<{ id: string; number: string; beforeCost: number; afterCost: number; delta: number; unknownBefore: number; unknownAfter: number; profitBefore: number; profitAfter: number; unknownSalesBefore: number; unknownSalesAfter: number; unknownQtyBefore: number; unknownQtyAfter: number; estimatedSalesBefore: number; estimatedSalesAfter: number; estimatedQtyBefore: number; estimatedQtyAfter: number }> = [];
   for (const inv of after || []) {
     const prev = beforeById.get(String(inv?.id || ''));
     if (!prev) continue;
     const b = measure(prev); const a = measure(inv);
     const delta = roundMoney(a.cost - b.cost);
-    if (Math.abs(delta) < 0.005 && a.unknown === b.unknown) continue;
+    if (Math.abs(delta) < 0.005 && a.unknown === b.unknown
+      && Math.abs(a.unknownSales - b.unknownSales) < 0.005
+      && Math.abs(a.unknownQty - b.unknownQty) < 0.000001
+      && Math.abs(a.estimatedSales - b.estimatedSales) < 0.005
+      && Math.abs(a.estimatedQty - b.estimatedQty) < 0.000001
+      && Math.abs(a.profit - b.profit) < 0.005) continue;
     out.push({
       id: String(inv.id || ''), number: String(inv.number || inv.id || ''),
       beforeCost: b.cost, afterCost: a.cost, delta,
-      unknownBefore: b.unknown, unknownAfter: a.unknown
+      unknownBefore: b.unknown, unknownAfter: a.unknown,
+      profitBefore: b.profit, profitAfter: a.profit,
+      unknownSalesBefore: b.unknownSales, unknownSalesAfter: a.unknownSales,
+      unknownQtyBefore: b.unknownQty, unknownQtyAfter: a.unknownQty,
+      estimatedSalesBefore: b.estimatedSales, estimatedSalesAfter: a.estimatedSales,
+      estimatedQtyBefore: b.estimatedQty, estimatedQtyAfter: a.estimatedQty
     });
   }
   return out.sort((x, y) => x.number.localeCompare(y.number));
@@ -2773,7 +2931,7 @@ export function getInventoryValuationAsOf(params: {
   for (const r of params.receipts || []) if (r && r.id) addDoc(String(r.id), r);
   for (const d of params.openingDocs || []) if (d && d.id && (!d.status || d.status === 'approved')) addDoc(String(d.id), d);
 
-  type Ev = { date: string; order: number; kind: 'in' | 'out'; productId: string; qty: number; cost: number; unknown: boolean; layerId?: string; sortDate?: string };
+  type Ev = { date: string; order: number; kind: 'in' | 'out'; productId: string; qty: number; cost: number; unknown: boolean; layerId?: string; sortDate?: string; tie?: string };
   const events: Ev[] = [];
   // ١٢ ديسمبر (مراجعة 1.7.33): نفس عيب بادئة `opening:` اللي اتصلح في getStockLayerDrift،
   // لسه هنا. طبقة أول المدة بتتكتب بـ`receiptId = 'opening:' + doc.id`، والمقارنة كانت بالمفتاح
@@ -2840,7 +2998,8 @@ export function getInventoryValuationAsOf(params: {
       // فما ينفعش الاستلام يتخطى لما يلاقي طبقة مطابقة ولا يتضاف جنبها.
       const cost = toAmount(it?.unitCost);
       const unknown = (it as any)?.costUnknown === true || !(cost > 0);
-      events.push({ date: String((r as any).date || '').slice(0, 10), order: 0, kind: 'in', productId: pid, qty, cost, unknown });
+      const layerSeqs = layers.filter((l) => String((l as any).receiptId || '') === String((r as any).id) && String(l.productId || '') === pid && Number.isFinite(Number((l as any).seq))).map((l) => Number((l as any).seq));
+      events.push({ date: String((r as any).date || '').slice(0, 10), order: layerSeqs.length ? Math.min(...layerSeqs) : 0, kind: 'in', productId: pid, qty, cost, unknown, tie: `${String((r as any).createdAt || '')}|${String((r as any).id || '')}` });
     }
   }
   // tip30-١١ (حكم المالك، 11 ديسمبر): مستند أول المدة اللي **مالوش طبقة** كان قيمته بتضيع في صمت
@@ -2937,17 +3096,18 @@ export function getInventoryValuationAsOf(params: {
   }
   events.sort((a, b) => (a.date || '').localeCompare(b.date || '')
     || (a.kind === b.kind ? a.order - b.order : (a.kind === 'in' ? -1 : 1))
+    || (a.tie || '').localeCompare(b.tie || '')
     || (a.layerId || '').localeCompare(b.layerId || ''));
 
-  const queues = new Map<string, Array<{ qty: number; cost: number; unknown: boolean; productId: string; sortDate: string }>>();
+  const queues = new Map<string, Array<{ qty: number; cost: number; unknown: boolean; productId: string; sortDate: string; tie: string }>>();
   let reconstructedUnits = 0;
   let fifoCostOfSales = 0;
   for (const ev of events) {
     if (day && ev.date && (boundary === 'start' ? ev.date >= day : ev.date > day)) continue;
     const q = queues.get(ev.productId) || [];
     if (ev.kind === 'in') {
-      q.push({ qty: ev.qty, cost: ev.cost, unknown: ev.unknown, productId: ev.productId, sortDate: ev.sortDate || ev.date });
-      q.sort((a, b) => a.sortDate.localeCompare(b.sortDate)); // R-058
+      q.push({ qty: ev.qty, cost: ev.cost, unknown: ev.unknown, productId: ev.productId, sortDate: ev.sortDate || ev.date, tie: ev.tie || '' });
+      q.sort((a, b) => a.sortDate.localeCompare(b.sortDate) || a.tie.localeCompare(b.tie)); // R-058
       reconstructedUnits += ev.qty;
     } else {
       let left = ev.qty;

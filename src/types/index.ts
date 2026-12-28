@@ -144,6 +144,7 @@ export interface Return {
   /** بنود بأسعار الفاتورة الأصلية + costAtSale للربح الدقيق */
   items: InvoiceItem[];
   total: number;
+  discount?: number;
   /** تكلفة الوحدات المرتجعة (مجموع costAtSale * qty) */
   totalCost: number;
   /** المبلغ الذي دُفع فعلياً نقداً للعميل عند هذا المرتجع (اختياري) */

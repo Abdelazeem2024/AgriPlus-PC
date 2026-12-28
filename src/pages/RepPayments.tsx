@@ -1,4 +1,5 @@
 import { useWriteForm } from '../lib/useWriteForm';
+import { Pager, usePaged } from '../components/Pager';
 import { useUnsavedWork } from '../lib/useUnsavedWork';
 import { useState } from 'react';
 import { Plus, Search, Trash2, Banknote, Pencil } from 'lucide-react';
@@ -28,6 +29,7 @@ export default function RepPayments() {
   const list = (data.payments || [])
     .filter(p => includesArabic(p.representativeName, search) || includesArabic(p.notes, search))
     .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+  const paged = usePaged(list, search);
 
   const resetForm = () => {
     setEditing(null);
@@ -134,7 +136,7 @@ export default function RepPayments() {
           <tbody>
             {list.length === 0 ? (
               <tr><td colSpan={5} className="p-8 text-center text-slate-400">لا توجد مدفوعات</td></tr>
-            ) : list.map(p => (
+            ) : paged.pageRows.map(p => (
               <tr key={p.id} className="border-t border-slate-100 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/50">
                 <td className="p-4 font-medium">
                   <div className="flex items-center gap-2">
@@ -161,6 +163,7 @@ export default function RepPayments() {
         </table>
       </div>
 
+      <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
       {show && (
         <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4" onClick={() => { setShow(false); resetForm(); }}>
           <form onClick={e => e.stopPropagation()} onSubmit={submit} className="bg-surface rounded-2xl p-6 w-full max-w-md shadow-xl space-y-4">

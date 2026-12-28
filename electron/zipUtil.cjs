@@ -562,12 +562,17 @@ async function inflateEntryToFile(buf, entry, destPath, budget = DEFAULT_MAX_UNC
     } else {
       throw new Error(`طريقة ضغط غير مدعومة (${entry.method}) للملف "${entry.safeName}"`);
     }
-  } finally {
-    fs.closeSync(out);
+  } catch (e) {
+    // M16: رفض/فشل = لا بقايا جزئية على القرص.
+    try { fs.closeSync(out); } catch { /* ignore */ }
+    try { fs.unlinkSync(destPath); } catch { /* ignore */ }
+    throw e;
   }
-  if (!sizeFieldWrong && size !== entry.uncompSize) throw new Error(`حجم الملف "${entry.safeName}" لا يطابق السجل المتوقع`);
+  fs.closeSync(out);
+  if (!sizeFieldWrong && size !== entry.uncompSize) { try { fs.unlinkSync(destPath); } catch { /* ignore */ } throw new Error(`حجم الملف "${entry.safeName}" لا يطابق السجل المتوقع`); }
   const actualCrc = (crc ^ 0xffffffff) >>> 0;
   if (actualCrc !== entry.expectedCrc) {
+    try { fs.unlinkSync(destPath); } catch { /* ignore */ }
     throw new Error(sizeFieldWrong
       ? ENTRY_LIE_MESSAGE
       : `فشل التحقق من سلامة "${entry.safeName}" (CRC-32 غير مطابق)`);
@@ -723,13 +728,18 @@ async function inflateEntryToFileFromFile(srcPath, entry, destPath, budget = DEF
     } else {
       throw new Error(`طريقة ضغط غير مدعومة (${entry.method}) للملف "${entry.safeName}"`);
     }
-  } finally {
-    fs.closeSync(inFd);
-    fs.closeSync(out);
+  } catch (e) {
+    try { fs.closeSync(inFd); } catch { /* ignore */ }
+    try { fs.closeSync(out); } catch { /* ignore */ }
+    try { fs.unlinkSync(destPath); } catch { /* ignore */ }
+    throw e;
   }
-  if (!sizeFieldWrong && size !== entry.uncompSize) throw new Error(`حجم الملف "${entry.safeName}" لا يطابق السجل المتوقع`);
+  fs.closeSync(inFd);
+  fs.closeSync(out);
+  if (!sizeFieldWrong && size !== entry.uncompSize) { try { fs.unlinkSync(destPath); } catch { /* ignore */ } throw new Error(`حجم الملف "${entry.safeName}" لا يطابق السجل المتوقع`); }
   const actualCrc = (crc ^ 0xffffffff) >>> 0;
   if (actualCrc !== entry.expectedCrc) {
+    try { fs.unlinkSync(destPath); } catch { /* ignore */ }
     throw new Error(sizeFieldWrong
       ? ENTRY_LIE_MESSAGE
       : `فشل التحقق من سلامة "${entry.safeName}" (CRC-32 غير مطابق)`);
@@ -785,8 +795,57 @@ async function readOwnArchiveStreamedEntry(input, opts = {}, entryName = '', des
     totalUncompressed: dir.totalUncompressed - target.uncompSize
   };
   const entries = inflateZipEntries(buf, rest, allowance, opts);
-  const streamed = await inflateEntryToFile(buf, target, destPath, allowance, opts);
+  // M16: ميزانية تراكمية واحدة للأرشيف كله — الباقي استهلك جزءاً منها.
+  let used = 0; for (const v of entries.values()) used += v.length;
+  if (used > allowance) throw new Error(CAP_ERROR_MESSAGE);
+  const streamed = await inflateEntryToFile(buf, target, destPath, allowance - used, opts);
   return { entries, streamed };
+}
+
+/**
+ * M02/M16 (1.7.52): فكّ أرشيف من ملفه على القرص بلا تحميله كله في الذاكرة.
+ * المداخل المسماة في streamEntries تُفكّ متدفقة لملفاتها، والباقي في الذاكرة بسقف لكل مدخل،
+ * وكلها من ميزانية تراكمية واحدة (allowanceBytes أو الافتراضي). أي فشل ينظّف الملفات الجزئية.
+ */
+async function readOwnArchiveStreamedEntriesFromFile(srcPath, opts = {}, streamEntries = {}) {
+  const hardCeiling = opts.hardCeiling || HARD_CEILING_BYTES;
+  const wanted = typeof opts.allowanceBytes === 'number' && Number.isFinite(opts.allowanceBytes) && opts.allowanceBytes > 0 ? opts.allowanceBytes : 0;
+  const allowance = wanted > 0 ? Math.min(hardCeiling, Math.max(DEFAULT_MAX_UNCOMPRESSED_TOTAL, wanted)) : DEFAULT_MAX_UNCOMPRESSED_TOTAL;
+  const perEntryMemoryCap = opts.perEntryMemoryCap || 64 * 1024 * 1024;
+  const memoryCap = opts.memoryCap || 128 * 1024 * 1024;
+  let memoryUsed = 0;
+  const dir = parseZipDirectoryFromFile(srcPath);
+  if (dir.totalUncompressed > allowance && opts.trustSizeField !== true) throw new Error(CAP_ERROR_MESSAGE);
+  const entries = new Map();
+  const streamed = {};
+  let used = 0;
+  const tmpDir = opts.tmpDir || path.dirname(srcPath);
+  try {
+    for (const entry of dir.entries) {
+      const remaining = allowance - used;
+      if (remaining <= 0) throw new Error(CAP_ERROR_MESSAGE);
+      const dest = streamEntries[entry.safeName];
+      if (dest) {
+        const res = await inflateEntryToFileFromFile(srcPath, entry, dest, remaining, opts);
+        streamed[entry.safeName] = res;
+        used += res.size;
+      } else {
+        if (entry.uncompSize > perEntryMemoryCap) throw new Error('مدخل داخل الأرشيف أكبر من حد الذاكرة المسموح لغير قاعدة البيانات: ' + entry.safeName);
+        if (memoryUsed + entry.uncompSize > memoryCap) throw new Error('حجم الأرشيف المفكوك يتجاوز الحد المسموح به (مداخل ذاكرة تراكمية)');
+        const tmpPath = path.join(tmpDir, 'agri-entry-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+        try {
+          const res = await inflateEntryToFileFromFile(srcPath, entry, tmpPath, Math.min(remaining, perEntryMemoryCap), opts);
+          entries.set(entry.safeName, fs.readFileSync(tmpPath));
+          used += res.size; memoryUsed += res.size;
+        } finally { try { fs.unlinkSync(tmpPath); } catch { /* ignore */ } }
+      }
+      if (used > allowance) throw new Error(CAP_ERROR_MESSAGE);
+    }
+  } catch (e) {
+    for (const res of Object.values(streamed)) { try { fs.unlinkSync(res.path); } catch { /* ignore */ } }
+    throw e;
+  }
+  return { entries, streamed, usedBytes: used, allowanceBytes: allowance };
 }
 
 module.exports = {
@@ -798,6 +857,9 @@ module.exports = {
   inflateEntryToFile,
   inflateEntryToFileFromFile,
   readOwnArchiveStreamedEntry,
+  readOwnArchiveStreamedEntriesFromFile,
+  inflateZipEntry,
+  inflateZipEntries,
   crc32File,
   readZipArchive,
   readOwnArchive,

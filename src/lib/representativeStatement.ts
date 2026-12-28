@@ -1,6 +1,6 @@
 // كشف حساب المندوب: الحساب نفسه في مكان واحد، خارج الصفحة — عشان الحارس يقيسه بمُدخل حقيقي
 // بدل ما يقيس نص الشاشة. الصفر والنص غير المقروء هما اللي كانوا بيضيّعوا الحكم على الورق.
-import { getStockReceiptValueBreakdown, getRepresentativeReturnValueBreakdown, getRepresentativeOpeningStock } from './accounting';
+import { getStockReceiptValueBreakdown, getRepresentativeReturnValueBreakdown, getRepresentativeOpeningStock, documentTotalMismatches, documentMismatchDetail } from './accounting';
 import { readMoney } from './amounts';
 
 export type RepresentativeStatementRow = {
@@ -23,6 +23,8 @@ export type RepresentativeStatement = {
   /** رصيد ما قبل الفترة — الفلتر بيخفي الحركة مش بيلغيها. */
   openingBalance: number;
   unknownRows: number;
+  documentMismatches: Array<{ kind: string; id: string; label: string; stored: number; lines: number }>;
+  partial: boolean;
   unknownDebit: number;
   unknownCredit: number;
   verdictText: string;
@@ -65,6 +67,14 @@ export function buildRepresentativeStatement(
   };
 
   const rows: Row[] = [];
+  const allMismatches = documentTotalMismatches({
+    stockReceipts: (data.stockReceipts || []).filter((x: any) => x.representativeId === rep.id),
+    representativeReturns: (data.representativeReturns || []).filter((x: any) => x.representativeId === rep.id)
+  });
+  const mismatchNote = (doc: any, kind: string) => {
+    const m = allMismatches.find((x) => x.kind === kind && x.id === String(doc.id || ''));
+    return m ? ` | اختلاف إجمالي مستند: ${documentMismatchDetail(m)}` : '';
+  };
 
   // R-049/R-126: الرصيد الافتتاحي للمندوب (النواة بتحسبه في getRepresentativeBalance) كان غايباً
   // من الكشف شاشةً وورقاً، فالكشف بيخالف النواة بمقداره. سطر مؤرَّخ بتاريخ الافتتاحي (أو قبل كل
@@ -124,7 +134,7 @@ export function buildRepresentativeStatement(
       ref: docRef(rec, 'استلام'),
       debit: val,
       credit: 0,
-      notes: rec.items.map((i: any) => `${i.productName}×${i.quantity}`).join('، ') + (rec.notes ? ` | ${rec.notes}` : '') + excludedNote
+      notes: rec.items.map((i: any) => `${i.productName}×${i.quantity}`).join('، ') + (rec.notes ? ` | ${rec.notes}` : '') + excludedNote + mismatchNote(rec, 'stockReceipt')
     });
   }
 
@@ -142,7 +152,7 @@ export function buildRepresentativeStatement(
       ref: docRef(ret, 'مرتجع'),
       debit: 0,
       credit: retBreakdown.value,
-      notes: ret.items.map((i: any) => `${i.productName}×${i.quantity}`).join('، ') + (ret.notes ? ` | ${ret.notes}` : '') + retExcluded
+      notes: ret.items.map((i: any) => `${i.productName}×${i.quantity}`).join('، ') + (ret.notes ? ` | ${ret.notes}` : '') + retExcluded + mismatchNote(ret, 'representativeReturn')
     });
   }
 
@@ -243,6 +253,8 @@ export function buildRepresentativeStatement(
     balance: closing,
     openingBalance,
     unknownRows,
+    documentMismatches: allMismatches,
+    partial: unknownRows > 0,
     unknownDebit,
     unknownCredit
   };

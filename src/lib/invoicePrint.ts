@@ -616,10 +616,13 @@ export async function printInvoiceSheet(inv: Invoice, data: AppData): Promise<{ 
   }
   // إعداد المقاس الغلط ما يعدّيش في السكات: المحل لازم يعرف إن الورقة مش بالمقاس اللي فاكره.
   if (built.pageSizeWarning) appAlert(built.pageSizeWarning);
-  const res = await api.printHtmlReport(built.html);
-  if (res && res.success === false && res.message) {
-    appAlert(res.message);
-    return { ok: false, message: res.message };
+  const spec = INVOICE_PAGE_SPECS[built.pageSize || INVOICE_PAGE_SIZE];
+  const res = await api.printHtmlReport(built.html, pageMicrons(spec, built.sheetOptions));
+  if (res && res.canceled) return { ok: false, message: 'أُلغيت الطباعة — لم يُطبع شيء.' };
+  if (res && res.success === false) {
+    const message = res.message || res.failureReason || 'تعذّرت الطباعة.';
+    appAlert(message);
+    return { ok: false, message };
   }
   return { ok: true };
 }
@@ -640,9 +643,10 @@ export async function exportInvoiceSheetPdf(inv: Invoice, data: AppData): Promis
   const spec = INVOICE_PAGE_SPECS[built.pageSize || INVOICE_PAGE_SIZE];
   const pageSpec = pageMicrons(spec, built.sheetOptions);
   const res = await api.exportHtmlToPdf(built.html, built.fileName, pageSpec);
-  if (res && res.success === false && !res.canceled) {
-    appAlert('تعذّر تصدير الملف: ' + (res.message || 'خطأ غير معروف'));
-    return { ok: false, message: res.message };
+  if (res && res.canceled) return { ok: false, message: 'أُلغي التصدير — لم يُحفظ ملف.' };
+  if (res && res.success === false) {
+    appAlert('تعذّر تصدير الملف: ' + (res.message || res.error || 'خطأ غير معروف'));
+    return { ok: false, message: res.message || res.error };
   }
   return { ok: true };
 }

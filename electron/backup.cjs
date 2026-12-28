@@ -299,11 +299,21 @@ function getAutoBackupState(cfg) {
       hint: 'النسخ التلقائي مُفعَّل بس مفيش مجلد حفظ متحدد، فمفيش نسخة بتتاخد. اختار مجلد الحفظ عشان الجدول يشتغل.'
     };
   }
+  if (!cfg.encryptAutoBackup || !cfg.autoBackupPasswordEnc) {
+    // Existing plain config migration: named prompt state, config preserved, no silent refusal/loss.
+    return {
+      state: 'enabled-needs-password',
+      label: 'مُفعَّل — يحتاج كلمة سر البرنامج',
+      scheduling: false,
+      hint: 'النسخ التلقائي مُفعَّل من إعداد قديم بلا تشفير. لن تُؤخذ نسخة مكشوفة ولن يُلغى إعدادك: عيّن كلمة سر البرنامج وفعّل تشفير النسخ التلقائي بها ليكمل الجدول.'
+    };
+  }
   return { state: 'enabled', label: 'مُفعَّل', scheduling: true, hint: '' };
 }
 
 function isBackupDue(cfg, now = new Date()) {
   if (!cfg || !cfg.enabled || !cfg.backupPath) return false;
+  if (!cfg.encryptAutoBackup || !cfg.autoBackupPasswordEnc) return false;
   if (!isTimeWindowReached(cfg.scheduledTime, now)) return false;
 
   const today = todayStr(now);
@@ -338,7 +348,9 @@ function getNextScheduledBackupInfo(cfg, now = new Date()) {
     return {
       nextDateText: autoState.state === 'enabled-no-path'
         ? 'النسخ التلقائي مُفعَّل بس مفيش مجلد حفظ — الجدول مش هيشتغل'
-        : 'النسخ التلقائي غير مُفعَّل',
+        : autoState.state === 'enabled-needs-password'
+          ? 'النسخ التلقائي مُفعَّل بس يحتاج كلمة سر البرنامج — الجدول مش هيشتغل لحد ما تتعيّن'
+          : 'النسخ التلقائي غير مُفعَّل',
       nextIso: null,
       state: autoState.state
     };
@@ -528,6 +540,11 @@ async function runAutoBackupNow(ctx, options = {}) {
 
   try {
     const autoPassword = decryptAutoBackupPassword(cfg);
+    if (!autoPassword) {
+      const errMsg = 'النسخ التلقائي مرفوض: مفيش كلمة سر برنامج محفوظة لتشفيره. عيّن كلمة سر البرنامج من الإعدادات أولاً — النسخة التلقائية كاملة ومشفرة بها، ومش هتطلع منزوعة ولا مكشوفة.';
+      cfg.lastBackupOk = false; cfg.lastError = errMsg; cfg.lastBackupStatus = 'فشل: ' + errMsg;
+      return { ran: false, success: false, error: errMsg, config: saveConfig(cfg, userDataDir) };
+    }
     const res = await backupArchive.createBackupArchive(
       { ...ctx, userDataDir },
       {

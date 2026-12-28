@@ -140,8 +140,14 @@ export const PRODUCT_CATEGORIES: Record<string, string> = {
 };
 
 /** يوحّد أشكال الحروف العربية (الألف، التاء المربوطة، الياء، الهمزات) للبحث والمطابقة */
+const normalizeCache = new Map<string, string>();
 export function normalizeArabic(text: string): string {
-  return (text || '')
+  const raw = text || '';
+  const hit = normalizeCache.get(raw);
+  if (hit !== undefined) return hit;
+  const out = raw
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
     .replace(/[أإآا]/g, 'ا')
     .replace(/ة/g, 'ه')
     .replace(/[ىي]/g, 'ي')
@@ -151,11 +157,17 @@ export function normalizeArabic(text: string): string {
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
+  if (normalizeCache.size > 20000) normalizeCache.clear();
+  normalizeCache.set(raw, out);
+  return out;
 }
 
 export function includesArabic(haystack: string | undefined | null, needle: string): boolean {
   if (!needle.trim()) return true;
-  return normalizeArabic(haystack || '').includes(normalizeArabic(needle));
+  const hay = normalizeArabic(haystack || '');
+  const tokens = normalizeArabic(needle).split(' ').filter(Boolean);
+  // M23: كل كلمات البحث موجودة بأي ترتيب.
+  return tokens.every((t) => hay.includes(t));
 }
 
 /** تاريخ اليوم بصيغة YYYY-MM-DD حسب التوقيت المحلي للجهاز */

@@ -10,6 +10,8 @@ import { getInvoiceUnreadablePriceLines } from '../lib/accounting';
 import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
 import { appAlert } from '../lib/dialogs';
 import { printInvoiceSheet, exportInvoiceSheetPdf } from '../lib/invoicePrint';
+import { Pager, usePaged } from '../components/Pager';
+import { ensureInvoiceItems } from '../db/storage';
 
 export default function Invoices() {
   const submitWrite = useWriteForm();
@@ -21,11 +23,13 @@ export default function Invoices() {
   // قرار المالك (١١/١٢): بعد نجاح الطبع بنختم وقت الطبع — فتعديل بعده يبان على الورق
   // («نسخة معدّلة — استبدل القديمة»). الختم ما بيحصلش لو الطبع فشل.
   const handlePrintInvoice = (inv: (typeof data.invoices)[number]) => submitWrite('markPrinted:' + inv.id, async write => {
+    try { await ensureInvoiceItems([inv.id], data); } catch (e: any) { appAlert(String(e?.message || e)); return; }
     const res = await printInvoiceSheet(inv, data);
     if (res?.ok) await write(() => markInvoicePrinted(inv.id));
     return res;
   });
   const handleExportInvoicePdf = (inv: (typeof data.invoices)[number]) => submitWrite('markPrintedPdf:' + inv.id, async write => {
+    try { await ensureInvoiceItems([inv.id], data); } catch (e: any) { appAlert(String(e?.message || e)); return; }
     const res: any = await exportInvoiceSheetPdf(inv, data);
     if (!res || res.ok !== false) await write(() => markInvoicePrinted(inv.id));
     return res;
@@ -34,6 +38,7 @@ export default function Invoices() {
   const filtered = data.invoices.filter(i =>
     includesArabic(i.number, search) || includesArabic(i.customerName, search)
   ).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const paged = usePaged(filtered, search);
 
   return (
     <div className="space-y-6">
@@ -86,7 +91,7 @@ export default function Invoices() {
           <tbody>
             {filtered.length === 0 ? (
               <tr><td colSpan={5} className="p-8 text-center text-slate-400">لا توجد فواتير</td></tr>
-            ) : filtered.map(inv => (
+            ) : paged.pageRows.map(inv => (
               <tr key={inv.id} className="border-t border-slate-100 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/50">
                 <td className="p-4 font-medium flex items-center gap-2"><FileText className="w-4 h-4 text-secondary" />{inv.number}{(inv as any).dataDamaged && (<span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 font-bold">بنودها لا تُقرأ</span>)}{getInvoiceUnreadablePriceLines(inv).count > 0 && (<span title="سطر بسعر غير مقروء — القيمة غير معروفة" className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 font-bold">سطر بسعر غير مقروء — القيمة غير معروفة ({getInvoiceUnreadablePriceLines(inv).count})</span>)}{Array.isArray((data as any).duplicateNumberIds) && (data as any).duplicateNumberIds.includes(inv.id) && (
                   <span
@@ -122,6 +127,7 @@ export default function Invoices() {
           </tbody>
         </table>
       </div>
+      <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
     </div>
   );
 }

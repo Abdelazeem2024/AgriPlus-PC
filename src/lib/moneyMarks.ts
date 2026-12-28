@@ -30,16 +30,21 @@ interface FieldSpec {
 
 const FIELD_SPECS: Record<string, FieldSpec> = {
   customers: { money: ['openingBalance'] },
+  // D7 (1.7.53): جداول كانت خارج الوسوم فلوحة التحكم لا تعدّها — افتتاحي المندوب
+  // «كلام» كان يختفي من عدّاد اللوحة، والمصروف غير المقروء بلا وسم، وtotalValue
+  // الاستلام/مرتجع المندوب (الحقل اللي الأرصدة بتقراه) ما كانش في المواصفة.
+  representatives: { money: ['openingBalance'] },
+  expenses: { money: ['amount'] },
   products: { rate: ['purchasePrice', 'salePrice'] },
   invoices: { money: ['subtotal', 'discount', 'total'], items: { rate: ['unitPrice'], money: ['total'] } },
   returns: { money: ['subtotal', 'discount', 'total'], items: { rate: ['unitPrice'], money: ['total'] } },
   collections: { money: ['amount'] },
   payments: { money: ['amount'] },
   stockReceipts: {
-    money: ['subtotal', 'discount', 'total', 'paidAmount', 'totalCost', 'totalValuedAmount'],
+    money: ['subtotal', 'discount', 'total', 'paidAmount', 'totalCost', 'totalValuedAmount', 'totalValue'],
     items: { rate: ['unitCost'], money: ['total'] }
   },
-  representativeReturns: { money: ['total', 'refundAmount'], items: { rate: ['unitPrice'], money: ['total'] } },
+  representativeReturns: { money: ['total', 'refundAmount', 'totalValue', 'paidAmount'], items: { rate: ['unitPrice'], money: ['total'] } },
   inventoryLayers: { rate: ['unitCost'], money: ['totalValue'] },
   openingInventoryDocs: { money: ['totalValuedAmount', 'totalCost'], items: { rate: ['unitCost'] } },
   // م8/§18: بنود التسوية اللاحقة كانت خارج الجدول خالص (لا مبلغ ولا معدَّل) فما كانش ليها وسم.
@@ -113,11 +118,27 @@ export function deriveMoneyMarks(data: any): MoneyMark[] {
 }
 
 /** المخزَّن أولاً ثم المشتق، بلا تكرار (جدول + معرّف + حقل) */
+const moneyMarksMemo = new WeakMap<object, { loaded: number; marks: MoneyMark[] }>();
 export function allMoneyMarks(data: any): MoneyMark[] {
   // AG-P2-D3c2/T6: الوسم مشتق من السجل وحده — مصدره النص الغامض المحفوظ في الحقل نفسه.
   // الوسوم المخزَّنة تُقرأ لتعيد النص الخام إلى السجل عند التحميل (electron/db.cjs)، ولا تُعرض من نفسها:
   // وسم قديم على حقل صار رقمه مقروءاً لا يُعاد إلى أي شاشة.
-  return deriveMoneyMarks(data);
+  // Band B: تخزين بهوية البيانات + عدد البنود المحمّلة (الجلب الكسول يعدّل
+  // الصفوف في مكانها) — نداء لكل صف معروض كان يمسح المحل كله لكل صف.
+  if (!data || typeof data !== 'object') return deriveMoneyMarks(data);
+  // نسخة البنود تُختم عند كل جلب كسول (storage) — إبطال O(1) لا مسح 500 ألف.
+  const loaded = Number((data as any).__itemsVersion) || 0;
+  const hit = moneyMarksMemo.get(data);
+  if (hit && hit.loaded === loaded) return hit.marks;
+  const marks = deriveMoneyMarks(data);
+  moneyMarksMemo.set(data, { loaded, marks });
+  return marks;
+}
+/** فواتير بنودها لم تُحمَّل بعد: وسوم/اختلافات سطورها غير مكتملة وتُسمّى. */
+export function unloadedInvoiceCount(data: any): number {
+  let n = 0;
+  for (const inv of data?.invoices || []) if (inv && inv.itemsLoaded === false) n += 1;
+  return n;
 }
 
 

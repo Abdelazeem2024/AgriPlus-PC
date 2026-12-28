@@ -37,11 +37,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   dbInitStatus: () => ipcRenderer.invoke('db-init-status'),
   dbLoad: () => ipcRenderer.invoke('db-load'),
   dbSave: (data, options) => ipcRenderer.invoke('db-save', data, options),
+  dbInvoiceItems: (ids) => ipcRenderer.invoke('db-invoice-items', ids),
   dbResolveMoneyMark: (table, id, field, value) => ipcRenderer.invoke('db-resolve-money-mark', table, id, field, value),
   dbIntegrityReport: () => ipcRenderer.invoke('db-integrity-report'),
   dbNextInvoiceNumber: () => ipcRenderer.invoke('db-next-invoice-number'),
-  dbExportJson: () => ipcRenderer.invoke('db-export-json'),
-  dbImportJson: (json, absentFromFile) => ipcRenderer.invoke('db-import-json', json, absentFromFile),
+  dbExportJson: (opts) => ipcRenderer.invoke('db-export-json', opts || {}),
+  // Band A: مسار ملف فقط — محتوى JSON لا يعبر للواجهة
+  dbExportJsonFile: (opts) => ipcRenderer.invoke('db-export-json-file', opts || {}),
+  dbImportJsonFile: (opts) => ipcRenderer.invoke('db-import-json-file', opts || {}),
+  dbImportJson: (json, absentFromFile, opts) => ipcRenderer.invoke('db-import-json', json, absentFromFile, opts && opts.preparedInternal === true ? { preparedInternal: true } : undefined),
   // (ب-٢): تحضير الاستيراد بلا كتابة — الواجهة تعيد تخصيص التكلفة في الذاكرة ثم تحفظ مرة واحدة.
   dbPrepareImportJson: (json, absentFromFile) => ipcRenderer.invoke('db-prepare-import-json', json, absentFromFile),
   dbDismissMigrationNotice: () => ipcRenderer.invoke('db-dismiss-migration-notice'),
@@ -54,7 +58,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   dbRecoverFromArchive: (filePath, password) => ipcRenderer.invoke('db-recover-from-archive', filePath, password),
   authVerifyProfitPassword: (password) => ipcRenderer.invoke('auth-verify-profit-password', password),
   authSetProfitPassword: (oldPassword, newPassword) => ipcRenderer.invoke('auth-set-profit-password', oldPassword, newPassword),
-  authClearAllData: (password) => ipcRenderer.invoke('auth-clear-all-data', password),
+  authRegenerateProfitRecovery: (password) => ipcRenderer.invoke('auth-regenerate-profit-recovery', password),
+  authResetProfitRecoveryCode: (code, newPassword) => ipcRenderer.invoke('auth-reset-profit-recovery-code', code, newPassword),
+  authResetProfitDeveloperCode: (token, newPassword) => ipcRenderer.invoke('auth-reset-profit-developer-token', token, newPassword),
+  authProfitRecoveryDevice: () => ipcRenderer.invoke('auth-profit-recovery-device'),
+  authClearAllData: (password, opts) => ipcRenderer.invoke('auth-clear-all-data', password, opts || {}),
   // D2: إقرار الختم المعلّق (قطع كهرباء) بكلمة سر الأرباح — لقطة وتدقيق في القاعدة.
   dbAcknowledgePendingSeal: (password) => ipcRenderer.invoke('db-acknowledge-pending-seal', password),
 

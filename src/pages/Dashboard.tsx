@@ -3,7 +3,7 @@ import { liveReturns } from '../lib/returnCancel';
 import { useApp } from '../store/AppContext';
 import { formatCurrency, formatDate, todayLocalDate } from '../lib/utils';
 import { sumAmounts } from '../lib/amounts';
-import { getNetCollections, netCollectionsWarning, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines, } from '../lib/accounting';
+import { getNetCollections, netCollectionsWarning, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines, unreadableCollections, documentTotalMismatches, documentMismatchNoteText } from '../lib/accounting';
 import { totalExpenses } from '../lib/expenses';
 import { cashKeptOf } from '../lib/returnCancel';
 import { Link } from 'react-router-dom';
@@ -81,12 +81,22 @@ export default function Dashboard() {
     { label: 'المندوبين', value: data.representatives.length, icon: UserCheck, color: 'bg-indigo-500' },
     { label: 'الأصناف', value: data.products.length, icon: Package, color: 'bg-emerald-500' },
     { label: 'إجمالي المبيعات', value: formatCurrency(totalSales), icon: TrendingUp, color: 'bg-green-600' },
-    { label: 'صافي التحصيلات', value: formatCurrency(totalCollections), icon: Wallet, color: 'bg-teal-500', ...(netCollectionsWarning(totalCollections) ? { note: netCollectionsWarning(totalCollections) } : {}) },
+    { label: 'صافي التحصيلات', value: formatCurrency(totalCollections), icon: Wallet, color: 'bg-teal-500', note: [netCollectionsWarning(totalCollections), unreadableCollections(data.collections).count ? `${unreadableCollections(data.collections).count} تحصيل غير مقروء مستبعد — الإجمالي جزئي: ${unreadableCollections(data.collections).names.join(' · ')}` : ''].filter(Boolean).join(' ') || undefined },
     { label: 'إجمالي المرتجعات', value: formatCurrency(totalReturns), icon: RotateCcw, color: 'bg-orange-500' },
     { label: 'المصروفات', value: formatCurrency(expensesAll.total), icon: Wallet, color: 'bg-rose-500' }
   ];
 
-  const recentInvoices = [...data.invoices].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
+  // Band B: أحدث 5 بمسح واحد بلا نسخ/فرز كل الفواتير في كل عرض.
+  const recentInvoices = (() => {
+    const top: typeof data.invoices = [];
+    for (const inv of data.invoices || []) {
+      if (top.length < 5) { top.push(inv); continue; }
+      let minIdx = 0;
+      for (let i = 1; i < top.length; i++) if (String(top[i].createdAt) < String(top[minIdx].createdAt)) minIdx = i;
+      if (String(inv.createdAt) > String(top[minIdx].createdAt)) top[minIdx] = inv;
+    }
+    return top.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  })();
 
   return (
     <div className="space-y-6">
@@ -165,6 +175,19 @@ export default function Dashboard() {
           </div>
         ))}
       </div>
+
+      {/* D2 (1.7.53): علم اختلاف الإجمالي على اللوحة — مبيعاتها على المخزَّن والفرق مسمّى. */}
+      {(data as any).invoiceItemsReady === false && (
+        <p className="text-xs text-amber-700 dark:text-amber-400" data-items-incomplete="dashboard">
+          بنود الفواتير تُحمَّل عند الحاجة — إجماليات اللوحة من رؤوس الفواتير، وفحص سطورها (وسوم/اختلافات) يكتمل في التقارير والأرباح.
+        </p>
+      )}
+      {(() => {
+        const mm = documentTotalMismatches(data);
+        return mm.length > 0 ? (
+          <p className="text-xs text-amber-700 dark:text-amber-400" data-document-mismatch="dashboard">{documentMismatchNoteText(mm)}</p>
+        ) : null;
+      })()}
 
       {(salesScope.excludedRecords > 0 || returnsScope.excludedRecords > 0) && (
         <p className="text-xs text-amber-700 dark:text-amber-400">

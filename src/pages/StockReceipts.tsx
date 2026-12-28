@@ -1,4 +1,5 @@
 import { useWriteForm } from '../lib/useWriteForm';
+import { Pager, usePaged } from '../components/Pager';
 import { useUnsavedWork } from '../lib/useUnsavedWork';
 import { useState, lazy, Suspense } from 'react';
 import { Plus, Search, Trash2, PackagePlus, Edit2 } from 'lucide-react';
@@ -9,6 +10,7 @@ import { getStockReceiptValueBreakdown } from '../lib/accounting';
 import { appAlert, appConfirm } from '../lib/dialogs';
 import SearchSelect from '../components/SearchSelect';
 import NumberInput from '../components/NumberInput';
+import { useProfitUnlock } from '../components/ProfitGate';
 import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
 import {
   readRate,
@@ -27,6 +29,7 @@ type Line = { productId: string; productName: string; quantity: number; unitCost
 export default function StockReceipts() {
   const submitWrite = useWriteForm();
   const { data, addStockReceipt, updateStockReceipt, deleteStockReceipt } = useApp();
+  const profitGate = useProfitUnlock();
   const [search, setSearch] = useState('');
   const [show, setShow] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -51,6 +54,7 @@ export default function StockReceipts() {
   const list = (data.stockReceipts || [])
     .filter(r => includesArabic(r.representativeName, search) || includesArabic(r.notes, search))
     .sort((a, b) => b.date.localeCompare(a.date));
+  const paged = usePaged(list, search);
 
   const linesTotal = items.reduce((s, i) => s + i.quantity * i.unitCost, 0);
 
@@ -244,6 +248,7 @@ export default function StockReceipts() {
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
           <h2 className="text-2xl font-bold">فواتير الشراء (استلام ودفع)</h2>
+          {profitGate.bar}
           <p className="text-sm text-slate-500">استلام أصناف من المندوب + تسجيل المبلغ المسدد في نفس الفاتورة</p>
         </div>
         {/* حاوية الإجراءات في الجهة اليسرى الفعلية: اتجاه LTR يضمن أن زر "بضاعة أول المدة" في أقصى أعلى يسار الشاشة */}
@@ -292,7 +297,7 @@ export default function StockReceipts() {
           <tbody>
             {list.length === 0 ? (
               <tr><td colSpan={6} className="p-8 text-center text-slate-400">لا توجد فواتير شراء</td></tr>
-            ) : list.map(r => (
+            ) : paged.pageRows.map(r => (
               <tr key={r.id} className="border-t border-slate-100 dark:border-slate-700">
                 <td className="p-4 font-medium"><span className="flex items-center gap-2"><PackagePlus className="w-4 h-4 text-secondary" />{r.representativeName}</span></td>
                 <td className="p-4">{formatDate(r.date)}</td>
@@ -303,7 +308,7 @@ export default function StockReceipts() {
                     // «بلا تكلفة» للحقل الغائب أو الموسوم فقط — لا نصٍّ كتبه المحل ولا صفرٍ كتبه بيده.
                     const rawCost: any = (i as any).unitCost;
                     const absent = (i as any).costUnknown === true || rawCost === null || rawCost === undefined || String(rawCost).trim() === '';
-                    return `${i.productName} (${i.quantity}×${absent ? 'بلا تكلفة' : rawCost})`;
+                    return `${i.productName} (${i.quantity}×${!profitGate.unlocked ? 'مقفول' : absent ? 'بلا تكلفة' : rawCost})`;
                   }).join('، ')}
                 </td>
                 <td className="p-4 font-bold">
@@ -317,7 +322,7 @@ export default function StockReceipts() {
                     // «غير مقروء» مش مجموع جزئي ولا صفراً.
                     return (
                       <>
-                        <span>{v.value === null ? 'غير مقروء' : formatCurrency(v.value)}</span>
+                        <span>{!profitGate.unlocked ? 'مقفول' : v.value === null ? 'غير مقروء' : formatCurrency(v.value)}</span>
                         {(v.source === 'damaged' || (r as any).dataDamaged === true) && (
                           <span className="block text-[10px] font-normal text-amber-700 dark:text-amber-300" data-receipt-damaged="1">
                             بنود المستند لا تُقرأ — القيمة غير معروفة، ولا تدخل حساب الأرباح ولا رصيد المندوب
@@ -362,6 +367,7 @@ export default function StockReceipts() {
         </table>
       </div>
 
+      <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
       {show && (
         <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4 overflow-y-auto" onClick={() => setShow(false)}>
           <form onClick={e => e.stopPropagation()} onSubmit={submit} className="bg-surface rounded-2xl p-6 w-full max-w-2xl shadow-xl space-y-4 my-6">
@@ -439,9 +445,9 @@ export default function StockReceipts() {
                                 className="w-24 px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-transparent outline-none"
                               />
                             </span>
-                          ) : formatCurrency(i.unitCost)}
+                          ) : profitGate.unlocked ? formatCurrency(i.unitCost) : 'مقفول'}
                         </td>
-                        <td className="p-2 font-medium">{formatCurrency(i.quantity * i.unitCost)}</td>
+                        <td className="p-2 font-medium">{profitGate.unlocked ? formatCurrency(i.quantity * i.unitCost) : 'مقفول'}</td>
                         <td className="p-2">
                           <button type="button" onClick={() => setItems(items.filter((_, j) => j !== idx))} className="text-danger text-xs">حذف</button>
                         </td>
@@ -451,7 +457,7 @@ export default function StockReceipts() {
                   <tfoot>
                     <tr className="font-bold border-t">
                       <td className="p-2" colSpan={3}>إجمالي الأصناف</td>
-                      <td className="p-2 text-secondary">{formatCurrency(linesTotal)}</td>
+                      <td className="p-2 text-secondary">{profitGate.unlocked ? formatCurrency(linesTotal) : 'مقفول'}</td>
                       <td></td>
                     </tr>
                   </tfoot>

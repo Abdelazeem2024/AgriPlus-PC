@@ -46,6 +46,7 @@ export interface AppData {
   auditLogsTotal?: number;
   auditLogsTruncated?: boolean;
   trialStart: string;
+  invoiceItemsReady?: boolean;
   openCapacityNotice?: {
     state: string;
     count: number;
@@ -131,7 +132,8 @@ function buildMirrorPayload(data: AppData): Record<string, unknown> {
       collections: count((data as any).collections),
       stockMovements: count((data as any).stockMovements)
     },
-    settings: (data as any).settings,
+    // M44: الشعار والحقول الضخمة خارج الملخّص — سقف 1MB لا يبتلع المرآة كلها.
+    settings: (() => { const st = { ...((data as any).settings || {}) }; delete st.profitPassword; delete st.logo; return st; })(),
     license: (data as any).license,
     trialStart: (data as any).trialStart
   };
@@ -141,12 +143,16 @@ function writeLocalMirror(data: AppData): void {
   try {
     const raw = isElectron() ? JSON.stringify(buildMirrorPayload(data)) : JSON.stringify(data);
     if (isElectron() && raw.length > MIRROR_MAX_BYTES) {
-      console.error('[localStorage] النسخة المحلية أكبر من الحد — لم تُكتب. البيانات في قاعدة البيانات كما هي.');
+      const msg = 'النسخة المحلية (المرآة) أكبر من الحد — لم تُكتب. البيانات في قاعدة البيانات كما هي.';
+      console.error('[localStorage] ' + msg);
+      if (saveErrorListener) saveErrorListener(msg, false);
       return;
     }
     localStorage.setItem(STORAGE_KEY, raw);
   } catch (e) {
-    console.error('[localStorage] تعذّر حفظ النسخة المحلية. البيانات في قاعدة البيانات كما هي.', e);
+    const msg = '[localStorage] تعذّر حفظ النسخة المحلية (المرآة). البيانات في قاعدة البيانات كما هي.';
+    console.error(msg, e);
+    if (saveErrorListener) saveErrorListener(msg, false);
   }
 }
 
@@ -164,6 +170,130 @@ let sqliteLoadError: string | null = null;
 // AG-P1-ص (الرفض): الرفض بسبب البيانات لا ينجح بإعادة المحاولة — يُمرَّر ذلك إلى الواجهة كي لا يُعرض زر عبثي.
 let saveErrorListener: ((errMsg: string | null, retryable?: boolean) => void) | null = null;
 
+// Band B (500k): بنود الفواتير كسولة — الفتح بالرؤوس فقط، ولا جلب شامل إلا
+// عند دخول سطح يحتاجه (تقارير/أرباح/مساعد) أو عملية شاملة، ومحدود النطاق
+// للفاتورة/العميل. الحفظ لا ينتظر البنود: صف الرأس يحمل itemsLoaded:false
+// والقاعدة تبقي items_json المخزَّن حرفياً.
+let invoiceItemsReadyPromise: Promise<void> | null = null;
+let invoiceItemsLoadedFlag = true;
+let invoiceItemsError: string | null = null;
+const invoiceItemsListeners = new Set<() => void>();
+const invoiceItemsInFlight = new Map<string, Promise<void>>();
+let invoiceItemsSnapSeq = 0;
+export function areInvoiceItemsLoaded(): boolean { return invoiceItemsLoadedFlag; }
+export function invoiceItemsState(): { ready: boolean; error: string | null } {
+  return { ready: invoiceItemsLoadedFlag, error: invoiceItemsError };
+}
+export function whenInvoiceItemsReady(): Promise<void> {
+  return invoiceItemsReadyPromise || Promise.resolve();
+}
+let invoiceItemsDataRef: AppData | null = null;
+function notifyInvoiceItems(): void {
+  for (const fn of [...invoiceItemsListeners]) { try { fn(); } catch { /* مستمع */ } }
+}
+function refreshInvoiceItemsFlag(data: any): void {
+  const pending = (data?.invoices || []).some((inv: any) => inv && inv.itemsLoaded === false);
+  invoiceItemsLoadedFlag = !pending;
+  if (data) data.invoiceItemsReady = !pending;
+}
+/** تسجيل أحدث لقطة كمرجع للبنود الكسولة (تحميل/استعادة/حفظ مؤكد). */
+export function registerInvoiceItemsData(data: AppData): void {
+  invoiceItemsDataRef = data;
+  invoiceItemsError = null;
+  refreshInvoiceItemsFlag(data);
+  notifyInvoiceItems();
+}
+export async function ensureInvoiceItems(ids?: string[], dataOverride?: AppData): Promise<void> {
+  const data: any = dataOverride || invoiceItemsDataRef || memoryCache;
+  if (!data) return;
+  invoiceItemsDataRef = data;
+  // ids معرّفة (حتى فارغة) = نطاق محدود؛ undefined فقط = الكل. قائمة فارغة لا
+  // تعني أبداً جلب 500 ألف بند لعميل بلا فواتير.
+  const wanted = ids !== undefined ? Array.from(new Set((ids || []).map(String))) : null;
+  const wantedSet = wanted ? new Set(wanted) : null;
+  const pendingRows = (data.invoices || []).filter((inv: any) => inv && inv.itemsLoaded === false
+    && (!wantedSet || wantedSet.has(String(inv.id))));
+  if (!pendingRows.length) { refreshInvoiceItemsFlag(data); return; }
+  const api = (window as any).electronAPI;
+  if (!api || typeof api.dbInvoiceItems !== 'function') {
+    // ويب/بلا قاعدة: البنود في الذاكرة أصلاً؛ رأس بلا بنود هنا خطأ مسمّى لا [].
+    throw new Error('بنود الفواتير غير محمّلة ولا توجد قاعدة بيانات لجلبها — أعد فتح البرنامج.');
+  }
+  // مفتاح الإزالة المكررة مربوط بهوية اللقطة: نفس المعرّفات على لقطة منسوخة
+  // أخرى يجب أن تُجلب لها هي، لا أن تعود بوعد لقطة غيرها.
+  const snapId = ((data as any).__snapId ??= ++invoiceItemsSnapSeq);
+  const key = snapId + ':' + (wanted ? 'ids:' + wanted.slice().sort().join(',') : 'all');
+  const existing = invoiceItemsInFlight.get(key);
+  if (existing) return existing;
+  const run = (async () => {
+    const byIdInv = new Map<string, any>(pendingRows.map((inv: any) => [String(inv.id), inv] as [string, any]));
+    const list: string[] = [...byIdInv.keys()];
+    const missing: string[] = [];
+    const damaged: string[] = [];
+    for (let i = 0; i < list.length; i += 2000) {
+      const chunk = list.slice(i, i + 2000);
+      const res = await api.dbInvoiceItems(chunk);
+      if (!res || res.success === false) throw new Error(res?.error || 'تعذّرت قراءة بنود الفواتير');
+      for (const [id, items] of Object.entries((res.items || {}) as Record<string, unknown>)) {
+        const inv: any = byIdInv.get(String(id));
+        if (inv) { inv.items = items; inv.itemsLoaded = true; }
+      }
+      if (Array.isArray(res.missing)) missing.push(...res.missing.map((x: any) => String(x)));
+      if (Array.isArray(res.damaged)) damaged.push(...res.damaged.map((x: any) => String(x)));
+      // توافق مع رد قديم بلا missing: الغائب من الرد مفقود مسمّى.
+      if (!Array.isArray(res.missing)) {
+        for (const id of chunk) {
+          if (!res.items || !Object.prototype.hasOwnProperty.call(res.items, id)) missing.push(id);
+        }
+      }
+    }
+    for (const id of damaged) {
+      const inv: any = byIdInv.get(id);
+      if (inv) inv.dataDamaged = true;
+    }
+    data.__itemsVersion = (Number(data.__itemsVersion) || 0) + 1;
+    refreshInvoiceItemsFlag(data);
+    notifyInvoiceItems();
+    if (missing.length) {
+      throw new Error('بنود ' + missing.length + ' فاتورة غير موجودة في قاعدة البيانات (المعرّفات: '
+        + missing.slice(0, 5).join('، ') + (missing.length > 5 ? '…' : '') + ') — لم يُحسب شيء على بنود فارغة.');
+    }
+  })();
+  invoiceItemsInFlight.set(key, run);
+  if (!wanted) invoiceItemsReadyPromise = run;
+  try {
+    await run;
+    invoiceItemsError = null;
+  } catch (e: any) {
+    invoiceItemsError = String(e?.message || e || 'تعذّرت قراءة بنود الفواتير');
+    notifyInvoiceItems();
+    throw e;
+  } finally {
+    invoiceItemsInFlight.delete(key);
+    if (!wanted && invoiceItemsReadyPromise === run) invoiceItemsReadyPromise = null;
+  }
+}
+export function onInvoiceItemsLoaded(fn: () => void): () => void {
+  invoiceItemsListeners.add(fn);
+  return () => { invoiceItemsListeners.delete(fn); };
+}
+function startInvoiceItemsFetch(data: AppData): void {
+  // Band B: تسجيل فقط — لا جلب شامل عند الفتح.
+  registerInvoiceItemsData(data);
+  setLoadStage('');
+}
+
+let loadStage = '';
+const loadStageListeners = new Set<(stage: string) => void>();
+export function getLoadStage(): string { return loadStage; }
+export function onLoadStage(fn: (stage: string) => void): () => void {
+  loadStageListeners.add(fn);
+  return () => { loadStageListeners.delete(fn); };
+}
+function setLoadStage(stage: string): void {
+  loadStage = stage;
+  for (const fn of [...loadStageListeners]) { try { fn(stage); } catch { /* مستمع */ } }
+}
 export function setSaveErrorListener(fn: ((errMsg: string | null, retryable?: boolean) => void) | null): void {
   saveErrorListener = fn;
 }
@@ -375,8 +505,10 @@ export async function loadDataAsync(): Promise<AppData> {
       }
     }
 
-    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('انتهت مهلة قراءة قاعدة البيانات SQLite (15 ثانية)')), 15000));
-    const res: any = await Promise.race([api.dbLoad(), timeout]);
+    // M09: لا مهلة قاتلة — قرص بطيء يفتح بتقدّم مرحلي، والخطأ الحقيقي يُسمّى.
+    setLoadStage('جاري فتح قاعدة البيانات…');
+    const res: any = await api.dbLoad();
+    setLoadStage('جاري تجهيز البيانات…');
     if (!res?.success || !res.data) {
       throw new Error(res?.error || 'تعذّر تحميل البيانات من قاعدة البيانات SQLite');
     }
@@ -401,12 +533,15 @@ export async function loadDataAsync(): Promise<AppData> {
         throw new Error(saveRes.error || 'فشل ترحيل البيانات المحلية إلى قاعدة البيانات');
       }
       memoryCache = localCandidate;
+      confirmedBaseline = null;
       sqliteLoadState = 'ready';
       sqliteLoadError = null;
       return localCandidate;
     }
 
     memoryCache = sqliteData;
+    confirmedBaseline = sqliteData;
+    startInvoiceItemsFetch(sqliteData);
     sqliteLoadState = 'ready';
     sqliteLoadError = null;
     // R-135: الوضع الآمن يفتح للواجهة كما هو، ولا يكتب مرآة فارغة فوق مرشح محلي، ولا يرحّله.
@@ -480,6 +615,86 @@ const WRITER_ID: string = (() => {
   catch { return Math.random().toString(36).slice(2); }
 })();
 
+// M08: خط الأساس المؤكد من القاعدة — الفرق يُحسب ضده، ولا يتقدّم إلا بعد نجاح الحفظ.
+let confirmedBaseline: AppData | null = null;
+function valueChangedShallow(a: any, b: any): boolean {
+  if (a === b) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return true;
+    for (let i = 0; i < a.length; i++) if (valueChangedShallow(a[i], b[i])) return true;
+    return false;
+  }
+  if (a && b && typeof a === 'object' && typeof b === 'object') {
+    const ka = Object.keys(a); const kb = Object.keys(b);
+    if (ka.length !== kb.length) return true;
+    for (const k of ka) if (valueChangedShallow(a[k], b[k])) return true;
+    return false;
+  }
+  return true;
+}
+function rowChangedShallow(prev: any, row: any): boolean { return valueChangedShallow(prev, row); }
+const DELTA_TABLES = [...REPLACEABLE_TABLES, 'stockMovements', 'auditLogs'];
+// Band B: خرائط خط الأساس تُبنى مرة لكل مصفوفة جدول وتُعاد (WeakMap بهوية
+// المصفوفة)؛ جدول لم تتغيّر هويته يُتخطى كلياً بلا خرائط ولا مسح.
+const baselineMapCache = new WeakMap<any[], Map<string, any>>();
+function baselineMapFor(before: any[]): Map<string, any> {
+  let map = baselineMapCache.get(before);
+  if (!map) {
+    map = new Map(before.map((r) => [String(r && r.id), r]));
+    baselineMapCache.set(before, map);
+  }
+  return map;
+}
+function buildDeltaPayload(data: AppData): any | null {
+  const base: any = confirmedBaseline;
+  if (!base) return null;
+  const tables: Record<string, { upsert: any[]; deleteIds: string[]; total: number }> = {};
+  for (const t of DELTA_TABLES) {
+    const before: any[] = Array.isArray(base[t]) ? base[t] : [];
+    const after: any[] = Array.isArray((data as any)[t]) ? (data as any)[t] : [];
+    if (before === after) {
+      tables[t] = { upsert: [], deleteIds: [], total: after.length };
+      continue;
+    }
+    const beforeById = baselineMapFor(before);
+    const afterIds = new Set<string>();
+    const upsert: any[] = [];
+    for (const row of after) {
+      const id = String(row && row.id);
+      afterIds.add(id);
+      const prev = beforeById.get(id);
+      if (!prev) { upsert.push(row); continue; }
+      if (prev === row) continue;
+      if (rowChangedShallow(prev, row)) upsert.push(row);
+    }
+    const deleteIds: string[] = [];
+    if (t !== 'auditLogs') {
+      for (const r of before) {
+        const id = String(r && r.id);
+        if (!afterIds.has(id)) deleteIds.push(id);
+      }
+    }
+    tables[t] = { upsert, deleteIds, total: after.length };
+  }
+  // Band B: لا عتبة استبدال كامل — فرق كبير يبقى تفاضلياً ذرياً في معاملة
+  // واحدة بالقاعدة (تعديل وحذف معاً)، بدل إعادة كتابة كل الجداول.
+  return {
+    __delta: {
+      tables,
+      settings: (() => { const st = { ...((data as any).settings || {}) }; delete st.logo; delete st.profitPassword; return st; })(),
+      license: (data as any).license,
+      trialStart: (data as any).trialStart,
+      moneyMarks: (data as any).moneyMarks
+    },
+    __writerId: WRITER_ID,
+    __loadRevision: (data as any).__loadRevision,
+    ...((data as any).__audit ? { __audit: (data as any).__audit } : {})
+  };
+}
+function asSavePayload(data: AppData): any {
+  return buildDeltaPayload(data) || asReplaceSnapshot(data);
+}
+
 function asReplaceSnapshot(data: AppData): AppData & { __replaceTables: string[]; __writerId?: string } {
   // AG-P2-M10: هوية كاتب مستقلة لكل نافذة/سياق. بها تفرّق القاعدة بين «نفس الشاشة بتحفظ تاني»
   // و«شاشة تانية محمّلة من قبل تعديل أحدث» — الرمز نفسه بيتبعت مع كل حفظ.
@@ -533,7 +748,7 @@ async function runQueuedSave(): Promise<void> {
   }, 10000);
   saveInFlight = (async () => {
     try {
-      const res = await (window as any).electronAPI.dbSave(asReplaceSnapshot(snapshot), options);
+      const res = await (window as any).electronAPI.dbSave(asSavePayload(snapshot), options);
       settled = true;
       clearTimeout(unconfirmed);
       if (epochAtStart !== saveEpoch) return; // استعادة وقعت أثناء الطيران: لا تلمس حالة ما بعدها
@@ -559,7 +774,7 @@ async function runQueuedSave(): Promise<void> {
       } else {
         if (saveErrorListener) saveErrorListener(null);
         // لا نرجع بالذاكرة لورا لو وصل أحدث أثناء الطيران.
-        if (saveGeneration === genAtStart) memoryCache = snapshot;
+        if (saveGeneration === genAtStart) { memoryCache = snapshot; confirmedBaseline = snapshot; registerInvoiceItemsData(snapshot); }
         if (pendingCache === snapshot) pendingCache = null;
         try { clearUnsavedMarker(); } catch { /* لا وسيط كتابة */ }
         try { writeLocalMirror(snapshot); } catch { /* ignore quota */ }
@@ -674,7 +889,7 @@ export async function flushToSqlite(explicitData?: AppData): Promise<{ success: 
   // القاعدة بتكتب العلامة بناءً على الراية دي، فمصدرها الوحيد لازم يكون نتيجة انتظار الطابور.
   const closePending = !drained;
   try {
-    const res = await (window as any).electronAPI.dbSave(asReplaceSnapshot(flushPayload), { closeFlush: true, closePending });
+    const res = await (window as any).electronAPI.dbSave(asSavePayload(flushPayload), { closeFlush: true, closePending });
     if (res && res.success === false) {
       const err = res.error || 'فشل الحفظ في قاعدة البيانات';
       if (saveErrorListener) saveErrorListener(err);
@@ -683,6 +898,8 @@ export async function flushToSqlite(explicitData?: AppData): Promise<{ success: 
     }
     if (saveErrorListener) saveErrorListener(null);
     memoryCache = flushPayload;
+    confirmedBaseline = flushPayload;
+    registerInvoiceItemsData(flushPayload);
     if (pendingCache === flushPayload) pendingCache = null;
     // م9 (مصحَّح بعد حكم القارئ على N2): العلامة بتتمسح بس لو الطابور فرغ فعلاً.
     if (drained) { try { clearUnsavedMarker(); } catch { /* ignore */ } }
@@ -728,6 +945,8 @@ export function setRestoredDataInMemory(
   lastRestoreDateReport = prepared.report;
   const normalized = prepared.data as AppData;
   memoryCache = normalized;
+  confirmedBaseline = normalized;
+  registerInvoiceItemsData(normalized);
   sqliteLoadState = 'ready';
   sqliteLoadError = null;
   if (saveErrorListener) saveErrorListener(null);
@@ -763,17 +982,52 @@ function writeAuditRow(action: string, entity: string, entityId: string, details
   saveData(data);
 }
 
-export function exportToJSON(): string {
-  return JSON.stringify(loadData(), null, 2);
+export function exportToJSON(mode: 'full' | 'sanitized' = 'full'): string {
+  const data: any = loadData();
+  if ((data.invoices || []).some((inv: any) => inv && inv.itemsLoaded === false)) {
+    throw new Error('بنود بعض الفواتير غير محمّلة — التصدير من الذاكرة كان سيكتب بنوداً فارغة. استخدم تصدير قاعدة البيانات.');
+  }
+  if (mode === 'full') return JSON.stringify({ ...data, exportMeta: { kind: 'full-json', mode: 'full', label: 'نسخة كاملة تشمل كل شيء (غير مشفرة)', sensitive: true } }, null, 2);
+  const strip = (rows: any[]) => (rows || []).map((r: any) => ({ ...r, totalValue: undefined, totalCost: undefined, items: Array.isArray(r?.items) ? r.items.map((it: any) => { const { costAtSale, unitCost, purchasePrice, ...rest } = it || {}; return rest; }) : r?.items }));
+  // D2: تفاصيل التدقيق نص حر فيه سعر الشراء — تُحجب في المنقّح وحده.
+  const redactDetails = (text: any) => String(text ?? '')
+    .replace(/(enc1:[A-Za-z0-9+/=.]+|scrypt:[0-9a-fA-F:]+)/g, '[محذوف]')
+    .replace(/((?:سعر الشراء|سعر التكلفة|تكلفة الوحدة|تكلفة المبيعات|التكلفة المعروفة|التكلفة|صافي الربح[^:|]*|الربح المعروف|الربح|كود التفعيل|كلمة سر[^:|]*|purchasePrice|unitCost|costAtSale|totalCost|profitPassword|settingsPasswordHash|licenseCode)\s*[:：]\s*)(\{[^{}]*\}|[^\s|،؛]+(?:\s*[←→]\s*[^\s|،؛]+)?)/g, '$1[محذوف]');
+  return JSON.stringify({ ...data,
+    exportMeta: { kind: 'sanitized-json', mode: 'sanitized', label: 'ملف منقّح للمشاركة (منزوع التكلفة والأسرار)', sensitive: false },
+    products: (data.products || []).map((p: any) => ({ ...p, purchasePrice: undefined })),
+    invoices: strip(data.invoices), returns: strip(data.returns), stockReceipts: strip(data.stockReceipts),
+    representativeReturns: strip(data.representativeReturns), openingInventoryDocs: strip(data.openingInventoryDocs),
+    inventoryLayers: (data.inventoryLayers || []).map((l: any) => ({ ...l, unitCost: undefined })),
+    auditLogs: (data.auditLogs || []).map((a: any) => ({ ...a, details: redactDetails(a?.details) })),
+    license: data.license ? { ...data.license, licenseCode: undefined, machineId: undefined } : data.license,
+    settings: { ...data.settings, profitPassword: '', settingsPasswordHash: undefined }
+  }, null, 2);
 }
 
-export async function exportToJSONAsync(): Promise<string> {
+// Band A: سقف مسار الويب الاحتياطي — المتصفح يحمل الملف كله في الذاكرة
+// أكثر من مرة، فالأكبر من كده يُرفض بالاسم ويُوجَّه لنسخة سطح المكتب
+// اللي بتكتب/تقرأ بالتدفق بلا سقف عملي.
+export const WEB_JSON_MAX_BYTES = 32 * 1024 * 1024;
+
+/** تصدير JSON لملف بمسار في العملية الرئيسية. null = مش Electron (ويب). */
+export async function exportJsonFileAsync(
+  mode: 'full' | 'sanitized' = 'full', uiPreferences?: any, defaultName?: string
+): Promise<any | null> {
+  const api = (window as any).electronAPI;
+  if (isElectron() && api && typeof api.dbExportJsonFile === 'function') {
+    return api.dbExportJsonFile({ mode, uiPreferences, defaultName });
+  }
+  return null;
+}
+
+export async function exportToJSONAsync(mode: 'full' | 'sanitized' = 'full', uiPreferences?: any): Promise<string> {
   if (isElectron()) {
-    const res = await (window as any).electronAPI.dbExportJson();
+    const res = await (window as any).electronAPI.dbExportJson({ mode, uiPreferences });
     if (res?.success) return res.data;
     throw new Error(res?.error || 'تعذّر تصدير قاعدة البيانات');
   }
-  return exportToJSON();
+  return exportToJSON(mode);
 }
 
 function validateImportedJsonShape(raw: any): { ok: boolean; error?: string } {
@@ -872,6 +1126,12 @@ export function reallocateImportCosts(data: any): { data: any; fixedLines: numbe
 }
 
 export async function importFromJSONAsync(json: string): Promise<{ success: boolean; message: string; warnings?: string[]; summary?: any }> {
+  if (typeof json === 'string' && json.length > WEB_JSON_MAX_BYTES) {
+    return {
+      success: false,
+      message: 'ملف JSON أكبر من 32 ميجا — مسار المتصفح بيحمله كله في الذاكرة فمش آمن. استخدم نسخة سطح المكتب: الاستيراد هناك بالتدفق من مسار الملف وبلا سقف عملي.'
+    };
+  }
   try {
     const raw = JSON.parse(json);
     const check = validateImportedJsonShape(raw);
@@ -901,10 +1161,14 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
       // (ب-٢): تحضير بلا كتابة ⇒ إعادة تخصيص التكلفة في الذاكرة ⇒ **حفظة واحدة**.
       // لو المسار الجديد مش متاح (عملية رئيسية أقدم) بنكمّل بالمسار القديم زي ما هو.
       let payload: any = incoming;
+      // D1: الملف الكامل يُرسل حرفيًا كما هو — بصمته تُصادق على بايتاته هو، لا على
+      // حمولة أعيد بناؤها في الواجهة (كانت digest تُحذف فتُرفض النسخة السليمة كمعبث بها).
+      let payloadJson: string | null = null;
+      let importOpts: any = undefined;
       let costNote: string | null = null;
       let prepareWarnings: string[] = [];
       if (typeof (window as any).electronAPI?.dbPrepareImportJson === 'function') {
-        const prep = await (window as any).electronAPI.dbPrepareImportJson(JSON.stringify(incoming), absentFromFile);
+        const prep = await (window as any).electronAPI.dbPrepareImportJson(json, absentFromFile);
         if (prep && prep.success === false) {
           return { success: false, message: prep.message || 'فشل تحضير البيانات المستوردة' };
         }
@@ -928,11 +1192,25 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
               }
             } catch { /* لو القراءة الحية فشلت، نكمّل بالحمولة زي ما هي */ }
           }
-          const re = reallocateImportCosts(reallocInput);
-          // اللي بيتحسب هو **سطور الفواتير** بس — الجداول اللي جت من القاعدة الحية للحساب
-          // ما بترجعش للحمولة، فما تتكتبش على القرص من مسار الاستيراد.
-          re.data = { ...prep.data, invoices: re.data.invoices };
-          payload = re.data;
+          const isFullFile = raw?.exportMeta?.mode === 'full';
+          let reallocStats: any = { fixedLines: 0, unknownLines: 0 };
+          if (isFullFile) {
+            // التحضير صادق على بصمة الملف الأصلي؛ الحفظ يأخذ الملف نفسه حرفيًا
+            // (ترخيص/جداول خام/تفضيلات/هاش كما هي) فتطابق البصمة في القاعدة.
+            payloadJson = json;
+            payload = prep.data;
+          } else {
+            const re = reallocateImportCosts(reallocInput);
+            // اللي بيتحسب هو **سطور الفواتير** بس — الجداول اللي جت من القاعدة الحية للحساب
+            // ما بترجعش للحمولة، فما تتكتبش على القرص من مسار الاستيراد.
+            re.data = { ...prep.data, invoices: re.data.invoices };
+            payload = re.data;
+            // الحمولة المعاد بناؤها داخلية: الملف الأصلي صودق على بصمته في التحضير،
+            // فلا تُعاد مصادقتها كبصمة ملف (إعادة التخصيص غيّرت سطورها قصدًا).
+            if (raw?.exportMeta?.mode === 'sanitized') importOpts = { preparedInternal: true };
+            reallocStats = re;
+          }
+          const re = reallocStats;
           prepareWarnings = Array.isArray(prep.warnings) ? prep.warnings : [];
           costNote = re.fixedLines + re.unknownLines > 0
             ? `اتحسبت التكلفة من طبقات المخزون (الملف مش نسخة احتياطية كاملة): ${re.fixedLines} سطر`
@@ -940,7 +1218,7 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
             : null;
         }
       }
-      const res = await (window as any).electronAPI.dbImportJson(JSON.stringify(payload), absentFromFile);
+      const res = await (window as any).electronAPI.dbImportJson(payloadJson ?? JSON.stringify(payload), absentFromFile, importOpts);
       if (res && res.success === false) {
         return { success: false, message: res.message || 'فشل حفظ البيانات المستوردة' };
       }
@@ -958,7 +1236,7 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
         || String(importedSettings.profitPassword || '').trim()
         || String(importedSettings.settingsPasswordHash || '').trim()));
       const passwordNotice = importedHasPassword ? null
-        : 'النسخة المستوردة مفيهاش كلمة سر أرباح (الأسرار مش بتتصدّر). عيّن كلمة سر جديدة الآن من صفحة الأرباح.';
+        : 'النسخة المستوردة مفيهاش كلمة سر أرباح (ملف منقّح/قديم). عيّن كلمة سر جديدة الآن من صفحة الأرباح.';
       return {
         success: true,
         message: 'تم الاستيراد بنجاح',

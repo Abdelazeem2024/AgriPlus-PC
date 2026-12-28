@@ -2,18 +2,19 @@ import { useEffect, useState } from 'react';
 
 interface Props {
   onFinish: () => void;
+  ready?: boolean;
 }
 
-export default function SplashScreen({ onFinish }: Props) {
+export default function SplashScreen({ onFinish, ready = true }: Props) {
   const [visible, setVisible] = useState(true);
 
+  // M25: بلا حد أدنى ثابت — تختفي فور جاهزية البيانات.
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setVisible(false);
-      setTimeout(onFinish, 300);
-    }, 1500);
+    if (!ready) return undefined;
+    setVisible(false);
+    const timer = setTimeout(onFinish, 0);
     return () => clearTimeout(timer);
-  }, [onFinish]);
+  }, [onFinish, ready]);
 
   if (!visible) return null;
 
@@ -21,7 +22,7 @@ export default function SplashScreen({ onFinish }: Props) {
     <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-primary transition-opacity duration-300">
       <div className="splash-anim flex flex-col items-center">
         <img
-          src="/logo.png"
+          src="./logo.png"
           alt="Agri Plus"
           className="w-48 h-48 object-contain mb-6 drop-shadow-2xl"
         />

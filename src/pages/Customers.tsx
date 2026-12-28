@@ -1,17 +1,18 @@
 import { useWriteForm } from '../lib/useWriteForm';
 import { useUnsavedWork } from '../lib/useUnsavedWork';
 import { Link } from 'react-router-dom';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Plus, Search, Pencil, Trash2, Phone, MapPin, FileText } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import type { Customer } from '../types';
 import { formatCurrency, includesArabic } from '../lib/utils';
 // فحص التكرار بيقارن الأسماء والأرقام بعد التطبيع (عربي/أرقام هندية/مسافات)
 import { deepNormalizeArabic, toWesternDigits } from '../lib/ai/arabicNormalizer';
-import { getCustomerBalance, collectCustomerUnreadableAmounts } from '../lib/accounting';
+import { getCustomerBalanceMap, collectCustomerUnreadableAmounts, documentTotalMismatches, documentMismatchNoteText } from '../lib/accounting';
 import { moneyMarkNodes } from '../components/MoneyMarkList';
 import { allMoneyMarks } from '../lib/moneyMarks';
 import NumberInput from '../components/NumberInput';
+import { Pager, usePaged } from '../components/Pager';
 import { readMoney } from '../lib/amounts';
 import { appAlert, appConfirm } from '../lib/dialogs';
 
@@ -30,6 +31,22 @@ export default function Customers() {
   const filtered = data.customers.filter(c =>
     includesArabic(c.name, search) || includesArabic(c.phone, search) || includesArabic(c.region, search)
   );
+  const paged = usePaged(filtered, search);
+  const balanceMap = useMemo(() => getCustomerBalanceMap(data.customers, data), [data]);
+  // D2 (1.7.53): علم اختلاف الإجمالي جنب رصيد العميل نفسه — الرصيد على المخزَّن والفرق مسمّى.
+  const mismatchByCustomer = useMemo(() => {
+    const ownerOf = new Map<string, string>();
+    for (const inv of data.invoices || []) ownerOf.set('invoice:' + String(inv.id), String(inv.customerId));
+    for (const ret of data.returns || []) ownerOf.set('return:' + String(ret.id), String(ret.customerId));
+    const byCustomer = new Map<string, ReturnType<typeof documentTotalMismatches>>();
+    for (const m of documentTotalMismatches({ invoices: data.invoices, returns: data.returns })) {
+      const cid = ownerOf.get(m.kind + ':' + m.id);
+      if (!cid) continue;
+      if (!byCustomer.has(cid)) byCustomer.set(cid, []);
+      byCustomer.get(cid)!.push(m);
+    }
+    return byCustomer;
+  }, [data]);
 
   const openAdd = () => {
     setEditing(null);
@@ -138,8 +155,8 @@ export default function Customers() {
           <tbody>
             {filtered.length === 0 ? (
               <tr><td colSpan={6} className="p-8 text-center text-slate-400">لا يوجد عملاء</td></tr>
-            ) : filtered.map(c => {
-              const balance = getCustomerBalance(c, data);
+            ) : paged.pageRows.map(c => {
+              const balance = balanceMap.get(String(c.id)) ?? 0;
               const unreadable = collectCustomerUnreadableAmounts(c, data);
               return (
               <tr key={c.id} className="border-t border-slate-100 dark:border-slate-700 customer-row transition-colors duration-100">
@@ -158,6 +175,11 @@ export default function Customers() {
                           </li>
                         ))}
                       </ul>
+                    </div>
+                  )}
+                  {(mismatchByCustomer.get(String(c.id)) || []).length > 0 && (
+                    <div className="text-[11px] font-normal text-amber-700 dark:text-amber-400 mt-0.5" data-document-mismatch="customers">
+                      {documentMismatchNoteText(mismatchByCustomer.get(String(c.id)) || [])}
                     </div>
                   )}
                   {balance > 0 ? (
@@ -188,6 +210,8 @@ export default function Customers() {
           </tbody>
         </table>
       </div>
+
+      <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
 
       {showForm && (
         <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4" onClick={() => setShowForm(false)}>

@@ -5,7 +5,7 @@ import { useApp } from '../store/AppContext';
 import { useNavigate } from 'react-router-dom';
 import { includesArabic, formatRemainingDaysAr } from '../lib/utils';
 import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
-import { fetchAnnouncements, type Announcement } from '../lib/announcements';
+import { fetchAnnouncements, announcementsEnabled, type Announcement } from '../lib/announcements';
 import { getDesktopUpdates, type UpdateState } from '../lib/desktopUpdates';
 import { notifyNewArrivals } from '../lib/notificationSound';
 import { countUnreadNotifications, markNotificationsRead } from '../lib/notificationBadge';
@@ -308,12 +308,15 @@ export default function TopBar() {
                   <span className="font-bold block">تحديث متاح{updateState?.version ? ` — ${updateState.version}` : ''}</span>
                 </button>
               )}
+              {!announcementsEnabled() && (
+                <p className="px-4 py-2.5 text-xs text-slate-500 border-b border-slate-50 dark:border-slate-800">الإعلانات غير مهيأة</p>
+              )}
               {announcements.map(a => (
                 <button type="button" key={a.id} data-announcement-item="1" onClick={() => setSelectedAnnouncement(a)}
                   className="w-full px-4 py-2.5 text-xs text-right border-b border-slate-50 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800">
                   {a.imageUrl && (
                     <img src={a.imageUrl} alt="" loading="lazy" referrerPolicy="no-referrer"
-                      className="w-full rounded-xl mb-2 object-cover max-h-40" />
+                      className="w-full rounded-xl mb-2 object-contain max-h-40 bg-slate-100 dark:bg-slate-900" />
                   )}
                   <span className="font-bold block">{a.title}</span>
                   {a.body && <span className="text-slate-500 block mt-0.5">{a.body}</span>}

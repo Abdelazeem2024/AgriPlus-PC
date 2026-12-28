@@ -90,6 +90,13 @@ function lockDiagnostics() {
   return { inProgress: !!st.activeOperation, holder: st.activeOperation ? st.activeOperation.name : null, refusedReleases: st.refusedReleases, lastRefusal: st.lastRefusal };
 }
 
+function fileHeadLooksLikeZip(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try { const b = Buffer.alloc(4); const n = fs.readSync(fd, b, 0, 4, 0); return n === 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04; }
+    finally { fs.closeSync(fd); }
+  } catch { return false; }
+}
 function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
@@ -429,7 +436,7 @@ function rememberOwnArchive(userDataDir, filePath) {
   if (!userDataDir || !filePath) return;
   try {
     const st = fs.statSync(filePath);
-    const sha256 = sha256Buffer(fs.readFileSync(filePath));
+    const sha256 = sha256FileStream(filePath);
     const key = path.resolve(filePath);
     const items = loadOwnArchives(userDataDir).filter(it => path.resolve(it.path) !== key);
     items.unshift({ path: key, size: st.size, sha256, at: new Date().toISOString() });
@@ -588,10 +595,13 @@ function archiveAllowanceCeiling(confirmed) {
       free = Number(st.bavail) * Number(st.bsize);
     }
   } catch { free = 0; }
-  const base = confirmed ? ABSURD_CAP : zipUtil.DEFAULT_MAX_UNCOMPRESSED_TOTAL;
-  if (free <= 0) return base;
-  // هامش 10% لأن الأرشيف والملفات المؤقتة تُكتب معاً أثناء الاستعادة.
-  return Math.min(base, Math.floor(free * 0.9));
+  void confirmed;
+  // M02 (1.7.52): لا سقف 512MB ثابت ولا سؤال «دي نسختك؟» — نسخة المحل المنقولة تُستعاد.
+  // الحاكم: مساحة القرص الحرة ناقص احتياطي (10% + 64MB)، وسقف أمان 100GB ضد بيان كاذب،
+  // والعدّ التراكمي الفعلي أثناء الفك المتدفق هو الضمانة ضد zip-bomb.
+  if (free <= 0) return zipUtil.DEFAULT_MAX_UNCOMPRESSED_TOTAL;
+  const reserve = Math.floor(free * 0.1) + 64 * 1024 * 1024;
+  return Math.max(0, Math.min(ABSURD_CAP, free - reserve));
 }
 
 function trustedAllowanceForFile(userDataDir, filePath, buffer) {
@@ -600,9 +610,10 @@ function trustedAllowanceForFile(userDataDir, filePath, buffer) {
   const rec = loadOwnArchives(userDataDir).find(it => path.resolve(it.path) === key);
   if (!rec) return 0;
   try {
-    const buf = buffer || fs.readFileSync(filePath);
-    if (buf.length !== rec.size) return 0;
-    if (sha256Buffer(buf) !== rec.sha256) return 0;
+    const size = buffer ? buffer.length : fs.statSync(filePath).size;
+    if (size !== rec.size) return 0;
+    const sha = buffer ? sha256Buffer(buffer) : sha256FileStream(filePath);
+    if (sha !== rec.sha256) return 0;
     // AG-P1-س2: أرشيفنا نحن أيضاً محكوم بقدرة الجهاز — 1,536 م.ب ثابتة تقتل جهاز 2 جيجا.
     return archiveAllowanceCeiling(true);
   } catch { return 0; }
@@ -1245,15 +1256,45 @@ async function createBackupArchive(ctx, options = {}) {
     // والتكاليف لكن **منزوع الأسرار**: لا كود تفعيل ولا هاش كلمة سر أرباح ولا
     // توكنات ربط موبايل. النزع في اللقطة وحدها؛ القاعدة الحية لا تُمسّ.
     const internalArchive = !!isAuto || /^(auto|pre_)/.test(String(reason || ''));
-    const exportMode = internalArchive ? 'internal-secret-stripped' : 'full';
+    // M05 (1.7.52): التلقائي/الداخلي كامل حرفياً (مشفر بكلمة سر البرنامج/مفتاح الجهاز)؛
+    // المنقّح اختيار صريح وحده ينزع التكلفة والأسرار.
+    const sanitizedArchive = options.mode === 'sanitized';
+    const exportMode = sanitizedArchive ? 'sanitized' : 'full';
     try {
       repLinkReport = dbMod.clearOrphanRepresentativeLinks(snapDb);
-      if (internalArchive) {
+      if (sanitizedArchive) {
         const strip = (sql) => { try { snapDb.exec(sql); } catch { /* جدول/عمود قديم غائب */ } };
         strip("UPDATE settings SET profit_password = '' WHERE id = 1");
         strip("UPDATE license SET license_code = '', hw_fingerprint = NULL WHERE id = 1");
         strip("UPDATE sync_devices SET token_hash = 'stripped-' || id, revoked_at = COALESCE(revoked_at, datetime('now'))");
         strip('DELETE FROM sync_pair_codes');
+        strip('UPDATE products SET purchase_price = NULL');
+        // D2: تفاصيل التدقيق في اللقطة المنقّحة تحمل سعر الشراء نصيًا — تُحجب هنا،
+        // والقاعدة الحية لا تُمسّ (الكامل يحتفظ بها).
+        try {
+          const redact = typeof dbMod.redactSanitizedAuditDetails === 'function'
+            ? dbMod.redactSanitizedAuditDetails
+            : (s) => String(s || '').replace(/سعر الشراء\s*[:：]\s*(\{[^{}]*\}|[^\s|]+)/g, 'سعر الشراء: [محذوف]');
+          const auditRows = snapDb.prepare('SELECT id, details FROM audit_logs').all();
+          const updAudit = snapDb.prepare('UPDATE audit_logs SET details = ? WHERE id = ?');
+          for (const r of auditRows) updAudit.run(redact(r.details || ''), r.id);
+        } catch { /* جدول تدقيق غائب في مخطط قديم */ }
+        strip('UPDATE inventory_layers SET unit_cost = NULL');
+        strip('UPDATE stock_receipts SET total_value = NULL');
+        strip('UPDATE representative_returns SET total_value = NULL');
+        // سطور JSON: نزع حقول التكلفة من كل مستند
+        for (const t of ['invoices','returns','stock_receipts','representative_returns','opening_inventory_docs','opening_inventory_adjustments']) {
+          try {
+            const rows = snapDb.prepare(`SELECT id, items_json FROM ${t}`).all();
+            const upd = snapDb.prepare(`UPDATE ${t} SET items_json = ? WHERE id = ?`);
+            for (const r of rows) {
+              let items; try { items = JSON.parse(r.items_json || '[]'); } catch { continue; }
+              if (!Array.isArray(items)) continue;
+              const clean = items.map((it) => { if (!it || typeof it !== 'object') return it; const { costAtSale, unitCost, purchasePrice, ...rest } = it; return rest; });
+              upd.run(JSON.stringify(clean), r.id);
+            }
+          } catch { /* جدول غائب */ }
+        }
         // VACUUM: الأسرار المنزوعة ما تفضلش في صفحات حرة جوه ملف اللقطة.
         try { snapDb.exec('VACUUM'); } catch { /* اللقطة صالحة حتى لو تعذّر */ }
         try { snapDb.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
@@ -1277,7 +1318,7 @@ async function createBackupArchive(ctx, options = {}) {
     const dbSize = fs.statSync(dbSnapshotPath).size;
     const dbSha = sha256FileStream(dbSnapshotPath);
     const prefsBuffer = Buffer.from(JSON.stringify(buildSanitizedPreferences(uiPreferences, backupConfig, {
-      includeSecrets: !internalArchive,
+      includeSecrets: !sanitizedArchive,
       autoUpdate: readAutoUpdatePreference(userDataDir)
     }), null, 2), 'utf8');
 
@@ -1318,6 +1359,7 @@ async function createBackupArchive(ctx, options = {}) {
     const createdAt = new Date().toISOString();
     const machineId = licenseMod?.getMachineId ? licenseMod.getMachineId() : '';
     const sourceMachineIdHash = machineId ? sha256String(machineId) : '';
+    const sourceMachineIdHashes = machineCandidateIds(licenseMod).map((id) => sha256String(id));
 
     const fullManifest = {
       format: ARCHIVE_FORMAT,
@@ -1332,10 +1374,11 @@ async function createBackupArchive(ctx, options = {}) {
       encrypted: !!password,
       // D3: الوضع مسمّى في البيان نفسه، لا يُستنتج من اسم الملف.
       exportMode,
-      exportModeLabel: internalArchive ? 'نسخة داخلية كاملة منزوعة الأسرار' : (password ? 'نسخة كاملة مشفرة تشمل كل شيء' : 'نسخة كاملة تشمل كل شيء (غير مشفرة)'),
-      includesSecrets: !internalArchive,
-      includesCosts: true,
+      exportModeLabel: sanitizedArchive ? 'نسخة منقّحة للمشاركة (منزوعة التكلفة والأسرار)' : (password ? 'نسخة كاملة مشفرة تشمل كل شيء' : 'نسخة كاملة تشمل كل شيء (غير مشفرة)'),
+      includesSecrets: !sanitizedArchive,
+      includesCosts: !sanitizedArchive,
       sourceMachineIdHash,
+      sourceMachineIdHashes,
       licenseDecision: LICENSE_DECISION,
       integrityVerified: true,
       foreignKeysVerified: true,
@@ -1372,11 +1415,12 @@ async function createBackupArchive(ctx, options = {}) {
         schemaVersion: sourceStats.schemaVersion,
         encrypted: true,
         exportMode,
-        exportModeLabel: internalArchive ? 'نسخة داخلية كاملة منزوعة الأسرار' : (password ? 'نسخة كاملة مشفرة تشمل كل شيء' : 'نسخة كاملة تشمل كل شيء (غير مشفرة)'),
-        includesSecrets: !internalArchive,
-        includesCosts: true,
+        exportModeLabel: sanitizedArchive ? 'نسخة منقّحة للمشاركة (منزوعة التكلفة والأسرار)' : (password ? 'نسخة كاملة مشفرة تشمل كل شيء' : 'نسخة كاملة تشمل كل شيء (غير مشفرة)'),
+        includesSecrets: !sanitizedArchive,
+        includesCosts: !sanitizedArchive,
         encryption: meta,
         sourceMachineIdHash,
+      sourceMachineIdHashes,
         licenseDecision: LICENSE_DECISION,
         complete: true
       };
@@ -1558,13 +1602,25 @@ function extractAndDecodeArchiveEntries(archiveBuffer, password, allowanceBytes 
  */
 async function extractAndDecodeArchiveEntriesStreamingDb(archiveBuffer, password, allowanceBytes, streamDbPath, trustSizeField = false) {
   let res;
+  const workDir0 = path.dirname(streamDbPath);
+  const encStreamPath = path.join(workDir0, 'payload-stream-' + process.pid + '-' + Date.now() + '.enc');
   try {
-    res = await zipUtil.readOwnArchiveStreamedEntry(
-      archiveBuffer,
-      { format: ARCHIVE_FORMAT, allowanceBytes, trustSizeField },
-      'database/agri-plus.db',
-      streamDbPath
-    );
+    if (typeof archiveBuffer === 'string') {
+      // M16: الأرشيف نفسه لا يُحمَّل كله — قاعدة البيانات والحزمة المشفرة تُفكّان متدفقتين لملفين.
+      const streamed = await zipUtil.readOwnArchiveStreamedEntriesFromFile(
+        archiveBuffer,
+        { format: ARCHIVE_FORMAT, allowanceBytes, trustSizeField, tmpDir: workDir0 },
+        { 'database/agri-plus.db': streamDbPath, 'payload.enc': encStreamPath }
+      );
+      res = { entries: streamed.entries, streamed: streamed.streamed['database/agri-plus.db'] || null, streamedEncPath: streamed.streamed['payload.enc'] ? encStreamPath : '' };
+    } else {
+      res = await zipUtil.readOwnArchiveStreamedEntry(
+        archiveBuffer,
+        { format: ARCHIVE_FORMAT, allowanceBytes, trustSizeField },
+        'database/agri-plus.db',
+        streamDbPath
+      );
+    }
   } catch (e) {
     const msg = e && typeof e.message === 'string' ? e.message : '';
     // AG-P1-س2 (ب): ZIP64 يُقال باسمه، لا ملفوفاً في «تالف أو ليس أرشيفاً قياسياً».
@@ -1591,16 +1647,17 @@ async function extractAndDecodeArchiveEntriesStreamingDb(archiveBuffer, password
   if (digestCheck.legacy) outerManifest.noManifestDigest = true;
   if (outerManifest.encrypted) {
     const encBuf = outerMap.get('payload.enc');
-    if (!encBuf) return { ok: false, error: 'النسخة المشفرة تفتقد الحزمة الداخلية payload.enc' };
+    if (!encBuf && !res.streamedEncPath) return { ok: false, error: 'النسخة المشفرة تفتقد الحزمة الداخلية payload.enc' };
     if (!password || !String(password).length) {
+      if (res.streamedEncPath) { try { fs.unlinkSync(res.streamedEncPath); } catch { /* ignore */ } }
       return { ok: false, needsPassword: true, encrypted: true, outerManifest, error: 'هذه النسخة مشفرة — أدخل كلمة المرور لفتحها' };
     }
-    const budget = allowanceBytes > 0 ? allowanceBytes : 512 * 1024 * 1024;
+    const budget = allowanceBytes > 0 ? allowanceBytes : archiveAllowanceCeiling(true);
     const workDir = path.dirname(streamDbPath);
-    const encPath = path.join(workDir, 'payload-' + process.pid + '-' + Date.now() + '.enc');
+    const encPath = res.streamedEncPath || path.join(workDir, 'payload-' + process.pid + '-' + Date.now() + '.enc');
     const innerZipPath = path.join(workDir, 'inner-' + process.pid + '-' + Date.now() + '.zip');
     try {
-      fs.writeFileSync(encPath, encBuf);
+      if (!res.streamedEncPath) fs.writeFileSync(encPath, encBuf);
       try {
         decryptFileToFile(encPath, innerZipPath, outerManifest.encryption, password);
       } catch (e) {
@@ -1632,15 +1689,27 @@ async function extractAndDecodeArchiveEntriesStreamingDb(archiveBuffer, password
       }
       const innerEntries = new Map();
       let streamedDb = null;
+      // Cumulative budget across ALL copies: outer entries + payload.enc + decrypted inner zip + inner entries.
+      let outerUsed = 0; for (const v of outerMap.values()) outerUsed += v.length;
+      try { outerUsed += fs.statSync(encPath).size + fs.statSync(innerZipPath).size; } catch { /* sizes counted below */ }
+      let innerUsed = outerUsed;
+      let innerMemoryUsed = 0;
       try {
+        if (innerDir.totalUncompressed > budget && !trustSizeField) throw new Error('حجم الأرشيف المفكوك يتجاوز الحد المسموح به');
         for (const entry of innerDir.entries) {
+          const remaining = budget - innerUsed;
+          if (remaining <= 0) throw new Error('حجم الأرشيف المفكوك يتجاوز الحد المسموح به');
           if (entry.safeName === 'database/agri-plus.db') {
-            streamedDb = await zipUtil.inflateEntryToFileFromFile(innerZipPath, entry, streamDbPath, budget);
+            streamedDb = await zipUtil.inflateEntryToFileFromFile(innerZipPath, entry, streamDbPath, remaining, { trustSizeField });
+            innerUsed += streamedDb.size;
             continue;
           }
+          if (entry.uncompSize > 64 * 1024 * 1024) throw new Error('مدخل داخل الأرشيف أكبر من حد الذاكرة المسموح لغير قاعدة البيانات: ' + entry.safeName);
+          if (innerMemoryUsed + entry.uncompSize > 128 * 1024 * 1024) throw new Error('حجم الأرشيف المفكوك يتجاوز الحد المسموح به (مداخل ذاكرة تراكمية)');
           const tmpPath = path.join(workDir, 'entry-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2));
           try {
-            await zipUtil.inflateEntryToFileFromFile(innerZipPath, entry, tmpPath, budget);
+            const r = await zipUtil.inflateEntryToFileFromFile(innerZipPath, entry, tmpPath, Math.min(remaining, 64 * 1024 * 1024), { trustSizeField });
+            innerUsed += r.size; innerMemoryUsed += r.size;
             innerEntries.set(entry.safeName, fs.readFileSync(tmpPath));
           } finally {
             try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
@@ -1678,15 +1747,15 @@ async function verifyBackupArchiveFile(ctx, filePath, password = '', allowanceOv
   let stageDir = '';
   try {
     if (!fs.existsSync(filePath)) return { ok: false, error: 'ملف النسخة غير موجود' };
-    const archiveBuffer = fs.readFileSync(filePath);
+    const archiveBuffer = null; // M16: يُفكّ من ملفه متدفقاً، لا يُحمَّل كله
     // AG-P1-س2: أرشيف أنشأناه الآن لم يُسجَّل بعد في السجل (التسجيل بعد النجاح فقط)، فقدرته
     // تُمرَّر صراحةً — وإلا رجع للسقف الافتراضي ورفض نسخته هو.
-    const allowance = allowanceOverride > 0 ? allowanceOverride : trustedAllowanceForFile(ctx.userDataDir, filePath, archiveBuffer);
+    const allowance = allowanceOverride > 0 ? allowanceOverride : (trustedAllowanceForFile(ctx.userDataDir, filePath, null) || archiveAllowanceCeiling(true));
     // AG-P1-س2: التحقق بعد التصدير متدفق. كان يفكّ قاعدة البيانات في الذاكرة للتحقق منها،
     // فقاعدة 900 م.ب كانت تُقتل بـexit 137 عند verify_archive 94% رغم أن الأرشيف 2 م.ب.
     stageDir = createStageDir('agriplus-verify-');
     const stagedDbPath = path.join(stageDir, 'verify.db');
-    const decoded = await extractAndDecodeArchiveEntriesStreamingDb(archiveBuffer, password, allowance, stagedDbPath, allowance > 0);
+    const decoded = await extractAndDecodeArchiveEntriesStreamingDb(filePath, password, allowance, stagedDbPath, allowance > 0);
     if (!decoded.ok) return { ok: false, error: decoded.error, needsPassword: decoded.needsPassword };
 
     const { manifest, entries } = decoded;
@@ -1742,14 +1811,14 @@ async function verifyBackupArchiveFile(ctx, filePath, password = '', allowanceOv
  * AG-P1-ص2: قراءة نسخة .agpbackup من شاشة الاستعادة بلا فتح القاعدة الحيّة.
  * تُرجع قاعدة النسخة كبايتات ليفحصها صاحب قاعدة البيانات، وتقول إن كانت محمية بكلمة مرور.
  */
-function extractArchiveDatabaseForInspection(filePath, password = '', userDataDir = '') {
-  let rawBuf;
-  try { rawBuf = fs.readFileSync(filePath); }
-  catch (e) { return { ok: false, error: formatFsError(e) }; }
-  const looksLikeZip = rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && rawBuf[2] === 0x03 && rawBuf[3] === 0x04;
-  if (!looksLikeZip) return { ok: false, error: 'هذا الملف ليس نسخة أجري بلس' };
-  const inspectAllowance = trustedAllowanceForFile(userDataDir, filePath, rawBuf);
-  const decoded = extractAndDecodeArchiveEntries(rawBuf, password, inspectAllowance, inspectAllowance > 0);
+async function extractArchiveDatabaseForInspection(filePath, password = '', userDataDir = '') {
+  if (!fileHeadLooksLikeZip(filePath)) return { ok: false, error: 'هذا الملف ليس نسخة أجري بلس' };
+  const inspectAllowance = archiveAllowanceCeiling(true);
+  const stageDir = createStageDir('agriplus-inspect-db-');
+  const streamedDbPath = path.join(stageDir, 'inspect.db');
+  const decoded = await extractAndDecodeArchiveEntriesStreamingDb(filePath, password, inspectAllowance, streamedDbPath, trustedAllowanceForFile(userDataDir, filePath, null) > 0);
+  if (!decoded.ok) { safeRmDir(stageDir); }
+  decoded._stageDir = stageDir; decoded._streamedDbPath = streamedDbPath;
   if (!decoded.ok) {
     return {
       ok: false,
@@ -1760,8 +1829,8 @@ function extractArchiveDatabaseForInspection(filePath, password = '', userDataDi
       error: decoded.error
     };
   }
-  const dbBuf = decoded.entries.get('database/agri-plus.db');
-  if (!dbBuf) {
+  if (!decoded.streamedDb) {
+    safeRmDir(decoded._stageDir);
     return { ok: false, encrypted: !!decoded.encrypted, createdAt: decoded.manifest?.createdAt || null, error: 'قاعدة البيانات مفقودة من هذه النسخة' };
   }
   return {
@@ -1770,7 +1839,9 @@ function extractArchiveDatabaseForInspection(filePath, password = '', userDataDi
     createdAt: decoded.manifest?.createdAt || null,
     appVersion: decoded.manifest?.appVersion || '',
     tableCounts: decoded.manifest?.tableCounts || null,
-    dbBuffer: dbBuf
+    dbPath: decoded._streamedDbPath,
+    stageDir: decoded._stageDir,
+    cleanup: () => safeRmDir(decoded._stageDir)
   };
 }
 
@@ -1853,6 +1924,37 @@ function resolveArchivePassword(ctx, filePath, password) {
  * فحص ومعاينة ملف نسخة احتياطية (.agpbackup أو .json قديم) في بيئة staging معزولة
  * دون أي مساس بقاعدة البيانات الحية.
  */
+// M03 (1.7.52): نفس الجهاز = أي بصمة مرشّحة محسوبة من هذا الجهاز الآن (عتاد/هوية قديمة/نظام)،
+// لا الأساسية وحدها. نسخة بهوية قديمة بعد ظهور العتاد لا تُعامل جهازاً آخر.
+function machineCandidateIds(licenseMod) {
+  const ids = [];
+  try {
+    if (licenseMod && typeof licenseMod.machineIdCandidates === 'function') {
+      for (const c of licenseMod.machineIdCandidates() || []) { const id = String((c && c.id) || c || '').trim(); if (id && !ids.includes(id)) ids.push(id); }
+    }
+  } catch { /* مرشّحون غير متاحين: الأساسية وحدها */ }
+  try { const primary = licenseMod && licenseMod.getMachineId ? String(licenseMod.getMachineId() || '').trim() : ''; if (primary && !ids.includes(primary)) ids.unshift(primary); } catch { /* ignore */ }
+  return ids;
+}
+function sourceHashMatchesAnyCandidate(licenseMod, sourceHash, manifest) {
+  const hashes = new Set();
+  if (sourceHash) hashes.add(String(sourceHash));
+  if (manifest && Array.isArray(manifest.sourceMachineIdHashes)) for (const h of manifest.sourceMachineIdHashes) if (h) hashes.add(String(h));
+  if (!hashes.size) return false;
+  return machineCandidateIds(licenseMod).some((id) => hashes.has(sha256String(id)));
+}
+function anchorCorroboratesAnyCandidate(licenseMod) {
+  return machineCandidateIds(licenseMod).some((id) => anchorCorroboratesCurrentMachine(id));
+}
+function verifyCodeForAnyCandidate(licenseMod, code) {
+  if (!code || !licenseMod) return false;
+  try {
+    if (typeof licenseMod.verifyLicenseCodeForDevice === 'function') return licenseMod.verifyLicenseCodeForDevice(code).valid === true;
+  } catch { return false; }
+  return machineCandidateIds(licenseMod).some((id) => {
+    try { return licenseMod.verifyLicenseCode(code, id).valid === true; } catch { return false; }
+  });
+}
 /** مرساة الجهاز تؤكد البصمة الحالية؟ نفس حكم الاستعادة — المعاينة ما توعدش بغيره (A6). */
 function anchorCorroboratesCurrentMachine(currentMachineId) {
   try {
@@ -1896,88 +1998,59 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
 
   try {
     const ext = path.extname(filePath).toLowerCase();
-    const rawBuf = fs.readFileSync(filePath);
-    const looksLikeZip = rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && rawBuf[2] === 0x03 && rawBuf[3] === 0x04;
-
+    const looksLikeZip = fileHeadLooksLikeZip(filePath);
     if (!looksLikeZip && ext === '.json') {
-      // محول معاينة للملفات النصية القديمة JSON
-      let parsed;
-      try {
-        parsed = JSON.parse(rawBuf.toString('utf8'));
-      } catch {
-        return { success: false, error: 'ملف JSON غير صالح أو تالف' };
+      // Band A: معاينة JSON بالتدفق والترحيل — لا قراءة ملف كامل ولا JSON.parse كامل.
+      // البصمة والتحقق والغائب/المجهول بنفس قواعد الاستيراد نفسه.
+      const info = dbMod.inspectJsonFileStreaming(filePath);
+      if (!info.success) return { success: false, error: info.error, tampered: !!info.tampered };
+      const counts = {};
+      for (const key of ['customers','representatives','products','invoices','collections','returns',
+        'stockReceipts','representativeReturns','payments','stockMovements','inventoryLayers','auditLogs',
+        'openingInventoryDocs','openingInventoryAdjustments','expenses']) {
+        counts[key] = info.counts[key] || 0;
       }
-      if (!parsed || !Array.isArray(parsed.customers) || !Array.isArray(parsed.products)) {
-        return { success: false, error: 'هذا الملف لا يطابق بنية بيانات Agri Plus' };
-      }
-      const counts = {
-        customers: parsed.customers?.length || 0,
-        representatives: parsed.representatives?.length || 0,
-        products: parsed.products?.length || 0,
-        invoices: parsed.invoices?.length || 0,
-        collections: parsed.collections?.length || 0,
-        returns: parsed.returns?.length || 0,
-        stockReceipts: parsed.stockReceipts?.length || 0,
-        representativeReturns: parsed.representativeReturns?.length || 0,
-        payments: parsed.payments?.length || 0,
-        stockMovements: parsed.stockMovements?.length || 0,
-        inventoryLayers: parsed.inventoryLayers?.length || 0,
-        auditLogs: parsed.auditLogs?.length || 0,
-        openingInventoryDocs: parsed.openingInventoryDocs?.length || 0,
-        openingInventoryAdjustments: parsed.openingInventoryAdjustments?.length || 0,
-        expenses: parsed.expenses?.length || 0
-      };
       const warnings = [
-        'هذه نسخة بصيغة JSON قديمة — سيتم اختبارها وعزلها أولاً مع حفظ نسخة أمان تلقائية قبل الاستعادة.'
+        info.digestVerified
+          ? 'ملف JSON ببصمة محتوى متحققة — سيتم اختباره وعزله أولاً مع حفظ نسخة أمان تلقائية قبل الاستعادة.'
+          : 'هذه نسخة بصيغة JSON قديمة — سيتم اختبارها وعزلها أولاً مع حفظ نسخة أمان تلقائية قبل الاستعادة.',
+        ...(info.warnings || [])
       ];
+      if (!info.validationOk && info.validationError) warnings.push(info.validationError);
       const currentTotalRecords = Object.values(currentStats.tableCounts).reduce((a, b) => a + b, 0);
       const backupTotalRecords = Object.values(counts).reduce((a, b) => a + b, 0);
       if (backupTotalRecords < currentTotalRecords) {
         warnings.push(`تحذير: عدد السجلات في النسخة (${backupTotalRecords}) أقل من البيانات الحالية (${currentTotalRecords}).`);
       }
-
       return {
         success: true,
         format: 'legacy-json',
         encrypted: false,
         filePath,
         fileSize: stat.size,
-        backupId: `json-${sha256Buffer(rawBuf).slice(0, 16)}`,
+        backupId: `json-${stat.size}-${counts.invoices}`,
         createdAt: new Date(stat.mtimeMs).toISOString(),
         appVersion: 'إصدار سابق',
         schemaVersion: '1',
-        companyName: parsed.settings?.name || '',
-        hasLogo: !!(parsed.settings?.logo),
+        companyName: info.companyName || '',
+        hasLogo: !!info.logo,
         currentHasLogo: !!currentStats.hasLogo,
-        settingsAbsent: !parsed.settings || typeof parsed.settings !== 'object',
-        dateReport: importDates.dateReportFromJson(parsed),
+        settingsAbsent: !info.settingsPresent,
+        dateReport: info.dateReport,
         attachmentsVerified: false,
-        integrityVerified: false,
+        integrityVerified: !!info.digestVerified,
         sameMachine: false,
-        // A6: الحقيقة كما تنفّذها الاستعادة — صف ترخيص الملف لا يُطبَّق إلا لو
-        // كوده اتحقق لهذا الجهاز؛ غير كده صف الجهاز الحالي يفضل زي ما هو
-        // (مش «هيتمسح التفعيل» كما كان النص القديم بيقول غلط).
-        licenseNotice: (() => {
-          const code = String((parsed.license && parsed.license.licenseCode) || '').trim();
-          if (!code) return 'الملف مفيهوش كود ترخيص: تفعيل الجهاز الحالي هيفضل زي ما هو بعد الاستعادة.';
-          let ok = false;
-          try {
-            ok = !!(licenseMod && typeof licenseMod.verifyLicenseCode === 'function'
-              && licenseMod.verifyLicenseCode(code, licenseMod.getMachineId()).valid === true);
-          } catch { ok = false; }
-          return ok
-            ? 'الملف فيه كود ترخيص صالح لهذا الجهاز: هيتطبّق بعد الاستعادة.'
-            : 'الملف فيه كود ترخيص مش صالح لهذا الجهاز: مش هيتطبّق، وتفعيل الجهاز الحالي هيفضل زي ما هو.';
-        })(),
+        licenseNotice: info.licenseNotice
+          || 'الملف مفيهوش كود ترخيص: تفعيل الجهاز الحالي هيفضل زي ما هو بعد الاستعادة.',
         tableCounts: counts,
         financialSummary: {
-          totalInvoicesSales: (parsed.invoices || []).reduce((s, i) => s + Number(i.total || 0), 0),
-          totalCollections: (parsed.collections || []).reduce((s, c) => s + Number(c.amount || 0), 0),
-          totalReturns: (parsed.returns || []).reduce((s, r) => s + Number(r.total || 0), 0),
-          totalProductsStock: (parsed.products || []).reduce((s, p) => s + Number(p.currentStock || 0), 0),
-          totalCustomersOpeningBalance: (parsed.customers || []).reduce((s, c) => s + Number(c.openingBalance || 0), 0),
-          totalStockReceiptsValue: (parsed.stockReceipts || []).reduce((s, r) => s + Number(r.totalValue || 0), 0),
-          totalPayments: (parsed.payments || []).reduce((s, p) => s + Number(p.amount || 0), 0)
+          totalInvoicesSales: info.financial.invoicesTotal,
+          totalCollections: info.financial.collectionsTotal,
+          totalReturns: info.financial.returnsTotal,
+          totalProductsStock: info.financial.productsStock || 0,
+          totalCustomersOpeningBalance: info.financial.customersOpeningBalance || 0,
+          totalStockReceiptsValue: info.financial.stockReceiptsTotal || 0,
+          totalPayments: info.financial.paymentsTotal
         },
         currentStats,
         warnings,
@@ -1986,24 +2059,20 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
     }
 
     // AG-P1-س2: السقف المرفوع لملف سجّلناه، أو لملف أكّد المحل أنه نسخته هو. العدّ هو الضمانة.
-    const allowance = trustedAllowanceForFile(userDataDir, filePath, rawBuf) || archiveAllowanceCeiling(!!ownArchiveConfirmed);
+    const allowance = archiveAllowanceCeiling(true);
     // AG-P1-size: نفس ثقة مسار الاستعادة — «دي نسختي» من المحل، أو الأرشيف مسجّل في سجل البرنامج.
     // من غير كده التسامح مع حجم معلن غلط ما بيتفعّلش، والمعاينة ترفض نسخة المحل.
-    const trustSizeField = !!ownArchiveConfirmed || trustedAllowanceForFile(userDataDir, filePath, rawBuf) > 0;
+    const trustSizeField = !!ownArchiveConfirmed || trustedAllowanceForFile(userDataDir, filePath, null) > 0;
     // ١٢ ديسمبر (بند بيانات، مقاس): المعاينة كانت بتفكّ الأرشيف كله في الذاكرة، فتأكيد المحل
     // على نسخة كبيرة (530 ميجا) كان بيقتل العملية بـOOM (exit 137) — محل بيقفل البرنامج وهو
     // بيستعيد. القاعدة بقت تُفكّ **بالتدفق** لملف في مجلد العمل (زي مسار الاستعادة بالحرف)،
     // والباقي (البيان والتفضيلات والشعار) كيلوبايتات في الذاكرة.
     const inspectStreamedDbPath = path.join(stageDir, 'inspect-streamed-db.tmp');
-    let decoded = await extractAndDecodeArchiveEntriesStreamingDb(rawBuf, password, allowance, inspectStreamedDbPath, trustSizeField);
+    let decoded = await extractAndDecodeArchiveEntriesStreamingDb(filePath, password, allowance, inspectStreamedDbPath, trustSizeField);
     // وبعد تأكيد المحل إن دي نسخته: إعادة الفك بسقف الجهاز المرفوع (كان بيرجع فاشل تاني).
-    if (!decoded.ok && decoded.capHit && ownArchiveConfirmed) {
-      const raised = archiveAllowanceCeiling(true);
-      if (raised > allowance) decoded = await extractAndDecodeArchiveEntriesStreamingDb(rawBuf, password, raised, inspectStreamedDbPath, trustSizeField);
-    }
     if (!decoded.ok) {
-      if (decoded.capHit && !ownArchiveConfirmed) {
-        return { success: false, needsOwnArchiveConfirmation: true, error: OWN_ARCHIVE_QUESTION, deviceCeilingMb: Math.round(archiveAllowanceCeiling(true) / (1024 * 1024)) };
+      if (decoded.capHit) {
+        return { success: false, capHit: true, error: 'حجم النسخة المفكوك أكبر من المساحة الحرة المتاحة على هذا الجهاز (مع احتياطي أمان). فرّغ مساحة ثم أعد المحاولة — لم تُمس أي بيانات.', deviceCeilingMb: Math.round(archiveAllowanceCeiling(true) / (1024 * 1024)) };
       }
       return {
         success: false,
@@ -2150,7 +2219,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
     // بند 8: نفس الجهاز لازم يتأكد ببصمة مطابقة. غياب البصمة = جهاز مجهول، مش «نفس الجهاز».
     const currentMachineHash = licenseMod?.getMachineId ? sha256String(licenseMod.getMachineId()) : '';
     const sourceHash = manifest.sourceMachineIdHash || '';
-    const sameMachine = !manifest.noManifestDigest && !!sourceHash && !!currentMachineHash && sourceHash === currentMachineHash;
+    const sameMachine = !manifest.noManifestDigest && sourceHashMatchesAnyCandidate(licenseMod, sourceHash, manifest);
     let licenseNotice;
     // A6: المعاينة تحسب نفس شروط الاستعادة بالحرف — مرساة الجهاز وتدقيق
     // الكود وصف حي موجود أم لا — فلا توعد بدمج لن يحدث.
@@ -2166,7 +2235,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
           : 'ومفيش صف ترخيص حالي على الجهاز ده، فهيتكتب صف تجربة وهتحتاج تدخل الكود تاني.');
     } else if (!sameMachine) {
       licenseNotice = 'هذه النسخة من جهاز آخر — البيانات والإعدادات هتُستعاد، لكن تفعيل الترخيص هيتمسح ويلزم كود تفعيل لهذا الجهاز. وكود الترخيص المحفوظ في النسخة هيفضل زي ما هو (مش مفعَّل هنا). ولو التفعيل مطلوب، البرنامج بيفتح على شاشة التفعيل اللي بتوجّهك للإعدادات بدل شاشات العمل.';
-    } else if (!anchorCorroboratesCurrentMachine(licenseMod?.getMachineId ? licenseMod.getMachineId() : '')) {
+    } else if (!anchorCorroboratesAnyCandidate(licenseMod)) {
       licenseNotice = 'النسخة بتقول إنها من نفس الجهاز، لكن مفيش مرساة جهاز على الجهاز ده تطابق بصمته الحالية — صف الترخيص اللي في النسخة مش هيتاخد (البيان مش موقّع، فأي هاش فيه مش دليل). '
         + (previewLiveRow
           ? 'صف الترخيص الحالي على الجهاز ده هيفضل زي ما هو.'
@@ -2177,8 +2246,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
       let codeOk = !stagedActivated;
       if (stagedActivated) {
         try {
-          codeOk = !!stagedCode && !!licenseMod && typeof licenseMod.verifyLicenseCode === 'function'
-            && licenseMod.verifyLicenseCode(stagedCode, licenseMod.getMachineId()).valid === true;
+          codeOk = !!stagedCode && verifyCodeForAnyCandidate(licenseMod, stagedCode);
         } catch { codeOk = false; }
       }
       if (!codeOk) {
@@ -2357,9 +2425,8 @@ async function restoreBackupArchive(ctx, options = {}) {
     lockToken = acquireLock('restore');
     stageDir = createStageDir('agriplus-restore-');
     onProgress({ step: 'inspect', progress: 15, message: 'جارٍ فحص النسخة والتحقق من سلامتها في بيئة معزولة...' });
-    const rawBuf = fs.readFileSync(safeFilePath);
     const ext = path.extname(safeFilePath).toLowerCase();
-    const looksLikeZip = rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && rawBuf[2] === 0x03 && rawBuf[3] === 0x04;
+    const looksLikeZip = fileHeadLooksLikeZip(safeFilePath);
 
     const stagedDbPath = path.join(stageDir, 'ready-to-swap.db');
     let expectedStats = null;
@@ -2377,139 +2444,60 @@ async function restoreBackupArchive(ctx, options = {}) {
     let licenseNotice = '';
 
     if (!looksLikeZip && ext === '.json') {
-      // تجهيز والتحقق من ملف JSON قديم في بيئة معزولة قبل لمس القاعدة الحية
-      let parsed;
-      try { parsed = JSON.parse(rawBuf.toString('utf8')); } catch { throw new Error('ملف JSON غير صالح'); }
-      // B3 (1.7.49): قرار التواريخ **قبل** المدقّق. المدقّق كان بيرفض
-      // الصف بتاريخ مستحيل قبل ما قرار «احذف الصفوف دي» يوصل، فتأكيد
-      // المحل في المعاينة كان بلا أثر والاستعادة بتفشل دايمًا على الملف ده.
-      // المستقبلي بلا تأكيد يرمي هنا برضه، والقاعدة الحية لم تُمس.
-      let droppedInvalidCount = 0;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const applied = importDates.applyDateDecisionsToJson(parsed, dateDecisions || {});
-        parsed = applied.data;
-        droppedInvalidCount = applied.report.invalid.length;
-      }
-      const validated = typeof dbMod.validateAndSanitizeImportPayload === 'function'
-        ? dbMod.validateAndSanitizeImportPayload(parsed)
-        : (parsed && Array.isArray(parsed.customers) ? { ok: true, data: parsed } : { ok: false, error: 'بنية ملف JSON غير صالحة' });
-      if (!validated.ok) throw new Error(validated.error || 'بنية ملف JSON غير صالحة');
-      sanitizedJsonPayload = validated.data;
-      if (droppedInvalidCount > 0) {
-        jsonWarnings.push(`اتحذف ${droppedInvalidCount} مستند بتاريخ غير صالح من الملف قبل الاستعادة (بقرارك في المعاينة).`);
-      }
-      // A6: إشعار ترخيص JSON يطابق التنفيذ — الكود لا يُطبَّق إلا لو تحقق لهذا الجهاز.
-      {
-        const code = String((sanitizedJsonPayload.license && sanitizedJsonPayload.license.licenseCode) || '').trim();
-        let ok = false;
-        if (code) {
-          try {
-            ok = !!(licenseMod && typeof licenseMod.verifyLicenseCode === 'function'
-              && licenseMod.verifyLicenseCode(code, licenseMod.getMachineId()).valid === true);
-          } catch { ok = false; }
-        }
-        licenseNotice = !code
-          ? 'تمت استعادة البيانات. الملف مفيهوش كود ترخيص، فتفعيل الجهاز الحالي فضل زي ما هو.'
-          : ok
-            ? 'تمت استعادة البيانات. كود الترخيص اللي في الملف صالح لهذا الجهاز واتطبّق.'
-            : 'تمت استعادة البيانات. كود الترخيص اللي في الملف مش صالح لهذا الجهاز فما اتطبّقش، وتفعيل الجهاز الحالي فضل زي ما هو.';
-      }
-      sanitizedJsonAbsentTables = Array.isArray(validated.absentTables) ? validated.absentTables : [];
-      // tip25: تحذيرات الملف تُقال للمحل مع نتيجة الاستعادة، لا تُرمى
-      jsonWarnings = [...jsonWarnings, ...(Array.isArray(validated.warnings) ? validated.warnings : [])];
-
-      // AG-P1-11/A2: ملف يحمل صفوفاً بمعرّف مكرر لا يمكن كتابته كما يعلن (الكتابة بمفتاح المعرّف
-      // تطوي المكرر)، فلا يُنفَّذ شيء أصلاً — رفض قبل أي كتابة، بالجدول وبالعددين.
-      const dupReport = [];
-      for (const [table, rows] of Object.entries(sanitizedJsonPayload)) {
-        if (!Array.isArray(rows) || rows.length === 0) continue;
-        const ids = rows.map((r) => String(r && r.id !== undefined && r.id !== null ? r.id : ''));
-        const distinct = new Set(ids).size;
-        if (ids.length !== distinct) dupReport.push(`${table}: ${ids.length} صفوف، ${distinct} معرّفات مختلفة`);
-      }
-      if (dupReport.length > 0) {
-        throw new Error('ملف النسخة لا يمكن كتابته كما هو — صفوف بمعرّف مكرر: ' + dupReport.join('؛ ') + '. لم يُستبدل شيء ولم تُمس بياناتك.');
-      }
-
-      // tip25: علاقة عميل مكسورة تُرفض قبل أي كتابة، بالاسم والعدد — لا بعد الاستبدال.
-      const linkRefusal = typeof dbMod.missingCustomerLinkRefusal === 'function'
-        ? dbMod.missingCustomerLinkRefusal(sanitizedJsonPayload)
-        : null;
-      if (linkRefusal) throw new Error(linkRefusal);
-
-      // AG-P2-N01: نفس فحص الاستيراد على مسار الاستعادة من JSON — الجداول الغايبة عن الملف
-      // بتفضل، ولو صفوفها بتشاور على سجلات الملف مش حاملها تبقى يتيمة بعد الاستعادة.
-      if (typeof dbMod.danglingRefsAfterImport === 'function') {
-        const dangling = dbMod.danglingRefsAfterImport(sanitizedJsonPayload, sanitizedJsonAbsentTables);
-        if (dangling && Array.isArray(dangling.problems) && dangling.problems.length > 0) {
-          const parts = dangling.problems.map((p) => `${p.count} صف في ${p.table} (${p.field}) بيشاور على ${p.parent} مش موجود`);
-          throw new Error('الاستعادة لم تُنفَّذ: ' + dangling.orphans + ' صف قديم هيفضل مربوط بسجلات الملف مش حاملها (' + parts.join('؛ ') + '). لم يُستبدل شيء.');
-        }
-      }
-
-      const stagedDb = new dbMod.Database(stagedDbPath);
-      try {
-        dbMod.applySchemaAndMigrations(stagedDb);
-      } finally {
-        stagedDb.close();
-      }
-      // التوقّع يُبنى من الملف قبل الكتابة (لا من القاعدة الحية بعدها)، والجداول الغائبة عن الملف
-      // يُتوقَّع لها ما كان فيها قبل الاستعادة لأنها تبقى كما هي (البند 11).
+      // Band A: باب JSON موحّد مع الاستيراد المتدفق — بصمة، غموض فلوس،
+      // تكلفة مجهولة/FIFO، أقسام مجهولة مسمّاة، تطبيق ذري بقطع. لا ملف كامل
+      // في الذاكرة. التوقع من معاينة متدفقة قبل الكتابة.
+      const info = dbMod.inspectJsonFileStreaming(safeFilePath);
+      if (!info.success) throw new Error(info.error || 'ملف JSON غير صالح');
+      if (!info.validationOk) throw new Error(info.validationError || 'بنية ملف JSON غير صالحة');
+      sanitizedJsonAbsentTables = info.absentSections || [];
+      jsonWarnings = [...(info.warnings || [])];
+      licenseNotice = info.licenseNotice
+        ? 'تمت استعادة البيانات. ' + info.licenseNotice
+        : 'تمت استعادة البيانات. الملف مفيهوش كود ترخيص، فتفعيل الجهاز الحالي فضل زي ما هو.';
       const preWriteStats = dbMod.inspectDatabaseIntegrityAndStats();
-      const expectedCount = (table, rows) => {
-        if (sanitizedJsonAbsentTables.includes(table)) return Number((preWriteStats.tableCounts || {})[table] || 0);
-        return new Set((rows || []).map((r) => String(r && r.id !== undefined && r.id !== null ? r.id : ''))).size;
-      };
+      const droppedInvalid = {};
+      if (!dateDecisions || dateDecisions.dropInvalid !== false) {
+        for (const issue of (info.dateReport && info.dateReport.invalid) || []) {
+          droppedInvalid[issue.collection] = (droppedInvalid[issue.collection] || 0) + 1;
+        }
+      }
+      const expectedCount = (table) => sanitizedJsonAbsentTables.includes(table)
+        ? Number((preWriteStats.tableCounts || {})[table] || 0)
+        : Math.max(0, Number(info.counts[table] || 0) - (droppedInvalid[table] || 0));
       expectedStats = {
         tableCounts: {
-          customers: expectedCount('customers', sanitizedJsonPayload.customers),
-          representatives: expectedCount('representatives', sanitizedJsonPayload.representatives),
-          products: expectedCount('products', sanitizedJsonPayload.products),
-          invoices: expectedCount('invoices', sanitizedJsonPayload.invoices),
-          collections: expectedCount('collections', sanitizedJsonPayload.collections),
-          returns: expectedCount('returns', sanitizedJsonPayload.returns),
-          stockReceipts: expectedCount('stockReceipts', sanitizedJsonPayload.stockReceipts),
-          representativeReturns: expectedCount('representativeReturns', sanitizedJsonPayload.representativeReturns),
-          payments: expectedCount('payments', sanitizedJsonPayload.payments),
-          stockMovements: expectedCount('stockMovements', sanitizedJsonPayload.stockMovements),
-          inventoryLayers: expectedCount('inventoryLayers', sanitizedJsonPayload.inventoryLayers),
-          auditLogs: expectedCount('auditLogs', sanitizedJsonPayload.auditLogs),
-          openingInventoryDocs: expectedCount('openingInventoryDocs', sanitizedJsonPayload.openingInventoryDocs),
-          openingInventoryAdjustments: expectedCount('openingInventoryAdjustments', sanitizedJsonPayload.openingInventoryAdjustments),
-          expenses: expectedCount('expenses', sanitizedJsonPayload.expenses)
+          customers: expectedCount('customers'),
+          representatives: expectedCount('representatives'),
+          products: expectedCount('products'),
+          invoices: expectedCount('invoices'),
+          collections: expectedCount('collections'),
+          returns: expectedCount('returns'),
+          stockReceipts: expectedCount('stockReceipts'),
+          representativeReturns: expectedCount('representativeReturns'),
+          payments: expectedCount('payments'),
+          stockMovements: expectedCount('stockMovements'),
+          inventoryLayers: expectedCount('inventoryLayers'),
+          auditLogs: expectedCount('auditLogs'),
+          openingInventoryDocs: expectedCount('openingInventoryDocs'),
+          openingInventoryAdjustments: expectedCount('openingInventoryAdjustments'),
+          expenses: expectedCount('expenses')
         },
-        // B2 (1.7.49): جدول غايب عن الملف بيبقى بفلوسه الحية — التوقّع
-        // المالي لازم يقول كده زي عدّ الصفوف فوق، وإلا استعادة ملف قديم
-        // بلا جدول تحصيلات (مثلًا) بتفشل «متوقع 0، الفعلي فلوس المحل».
-        financialSummary: (() => {
-          const liveSummary = (preWriteStats && preWriteStats.financialSummary) || {};
-          const expectedMoney = (table, field, rows, pick) => sanitizedJsonAbsentTables.includes(table)
-            ? Number(liveSummary[field] || 0)
-            : Number((rows || []).reduce((sum, r) => sum + Number(pick(r) || 0), 0).toFixed(4));
-          return {
-            totalCustomersOpeningBalance: expectedMoney('customers', 'totalCustomersOpeningBalance', sanitizedJsonPayload.customers, (c) => c.openingBalance),
-            totalInvoicesSales: expectedMoney('invoices', 'totalInvoicesSales', sanitizedJsonPayload.invoices, (i) => i.total),
-            totalCollections: expectedMoney('collections', 'totalCollections', sanitizedJsonPayload.collections, (c) => c.amount),
-            totalReturns: expectedMoney('returns', 'totalReturns', sanitizedJsonPayload.returns, (r) => r.total),
-            totalStockReceiptsValue: expectedMoney('stockReceipts', 'totalStockReceiptsValue', sanitizedJsonPayload.stockReceipts, (r) => r.totalValue),
-            totalPayments: expectedMoney('payments', 'totalPayments', sanitizedJsonPayload.payments, (pay) => pay.amount),
-            totalProductsStock: expectedMoney('products', 'totalProductsStock', sanitizedJsonPayload.products, (pr) => pr.currentStock)
-          };
-        })()
+        financialSummary: null
       };
-      backupId = `json-${sha256Buffer(rawBuf).slice(0, 16)}`;
+      backupId = `json-${info.fileSize}-${info.counts.invoices || 0}`;
     } else {
-      const allowance = trustedAllowanceForFile(userDataDir, safeFilePath, rawBuf) || archiveAllowanceCeiling(!!ownArchiveConfirmed);
-      const trustSizeField = !!ownArchiveConfirmed || trustedAllowanceForFile(userDataDir, safeFilePath, rawBuf) > 0;
+      const allowance = archiveAllowanceCeiling(true);
+      const trustSizeField = !!ownArchiveConfirmed || trustedAllowanceForFile(userDataDir, safeFilePath, null) > 0;
       // AG-P1-س2 (الذاكرة): القاعدة تُفكّ إلى القرص بالتدفق؛ بقية المدخلات في الذاكرة.
       const streamedDbPath = path.join(stageDir, 'restore-streamed-db.tmp');
       // ١٢ ديسمبر: إعادة المحاولة بسقف مرفوع بعد تأكيد المحل جاية في باتش العنقود (05) — ما
       // اتحطتش هنا لأن مسار المعاينة في شجرتي لسه بيفكّ في الذاكرة، والحارس بيموت OOM عند
       // «بعد نعم» قبل ما يوصل لس2.١٠ اللي بيقيس الاستعادة. مفيش كود غير مقيس بيتسلّم.
-      const decoded = await extractAndDecodeArchiveEntriesStreamingDb(rawBuf, password, allowance, streamedDbPath, trustSizeField);
+      const decoded = await extractAndDecodeArchiveEntriesStreamingDb(safeFilePath, password, allowance, streamedDbPath, trustSizeField);
       if (!decoded.ok) {
-        if (decoded.capHit && !ownArchiveConfirmed) {
-          return { success: false, needsOwnArchiveConfirmation: true, error: OWN_ARCHIVE_QUESTION, deviceCeilingMb: Math.round(archiveAllowanceCeiling(true) / (1024 * 1024)) };
+        if (decoded.capHit) {
+          return { success: false, capHit: true, error: 'حجم النسخة المفكوك أكبر من المساحة الحرة المتاحة على هذا الجهاز (مع احتياطي أمان). فرّغ مساحة ثم أعد المحاولة — لم تُمس أي بيانات.', deviceCeilingMb: Math.round(archiveAllowanceCeiling(true) / (1024 * 1024)) };
         }
         return {
           success: false,
@@ -2606,13 +2594,13 @@ async function restoreBackupArchive(ctx, options = {}) {
         // فأي هاش يتضاف له يبقى بلا سند). الصف الحالي هو دليل الدفع، مش الأرشيف.
         const archiveMayGiveLicence = !manifest.noManifestDigest;
         // بند 8: البصمة المطابقة وحدها تأكد «نفس الجهاز». غيابها = جهاز مجهول = صف النسخة مش بيتاخد.
-        const hashSaysSameMachine = archiveMayGiveLicence && !!sourceHash && !!currentMachineId && sourceHash === sha256String(currentMachineId);
+        const hashSaysSameMachine = archiveMayGiveLicence && sourceHashMatchesAnyCandidate(licenseMod, sourceHash, manifest);
         // AGP-005 (قرار المالك ١٥ ديسمبر): الهاش في البيان **ذاتي الحساب** — البيان مش موقّع، وأي حد
         // عنده النسخة يقدر يحسب sha256(bصمة أي جهاز) ويحطه، فيبقى البيان بيقول «من نفس الجهاز» وهو
         // مش كده. القرار: الهاش لوحده ما يمنحش ترخيص؛ لازم **مرساة جهاز** موجودة على الجهاز ده
         // ومطابقة للبصمة الحالية (نفس مبدأ PC-005). جهاز نضيف يستعيد بياناته، والترخيص ما ينتقلش،
         // والكود محفوظ في النسخة فيدخله تاني.
-        const anchorCorroborates = anchorCorroboratesCurrentMachine(currentMachineId);
+        const anchorCorroborates = anchorCorroboratesAnyCandidate(licenseMod);
         sameMachine = hashSaysSameMachine && anchorCorroborates;
         const liveRowForUnknown = () => {
           try { return typeof dbMod.readStoredLicense === 'function' ? dbMod.readStoredLicense() : null; } catch { return null; }
@@ -2660,8 +2648,7 @@ async function restoreBackupArchive(ctx, options = {}) {
           const stagedCode = String((stagedLicenseRow && stagedLicenseRow.licenseCode) || '').trim();
           // R-005: صف مفعّل بلا كود، أو بكود لا يتحقق لهذا الجهاز، لا يُزرع من نسخة مصنوعة.
           const stagedActivated = !!(stagedLicenseRow && stagedLicenseRow.activated);
-          const codeOk = !stagedActivated || (!!stagedCode && !!licenseMod && typeof licenseMod.verifyLicenseCode === 'function'
-            && licenseMod.verifyLicenseCode(stagedCode, currentMachineId).valid === true);
+          const codeOk = !stagedActivated || (!!stagedCode && verifyCodeForAnyCandidate(licenseMod, stagedCode));
           if (!codeOk) {
             writeLicenseRow(stagedDb, liveRow || {
               activated: false, type: 'trial', machineId: currentMachineId || '', expiresAt: null, activatedAt: null, licenseCode: ''
@@ -2814,38 +2801,32 @@ async function restoreBackupArchive(ctx, options = {}) {
         };
         removeStaleWalShm(liveDbPath);
         dbMod.initDatabase();
-        const payloadToSave = sanitizedJsonPayload || JSON.parse(rawBuf.toString('utf8'));
-        // بند الاسترجاع (١٦ ديسمبر): `__loadRevision`/`__writerId` أرقام الشاشة اللي حمّلت البيانات،
-        // مش جزء من النسخة. ملف على القرص مالوش شاشة، فاسترجاع ملف صدّر قبل أي شغل بعده كان بيترفض
-        // «البيانات اتغيّرت بعد ما الشاشة حمّلت (رقم المراجعة معاك 1 واللي على القرص 2)» — رسالة
-        // مالهاش معنى لملف. الحقلين بيتشالوا قبل الحفظ؛ البيانات نفسها زي ما هي.
-        if (payloadToSave && typeof payloadToSave === 'object') {
-          delete payloadToSave.__loadRevision;
-          delete payloadToSave.__writerId;
-        }
-        // سجل التدقيق append-only وبيترجع لحالة النسخة مع الاستعادة — السطور اللي اتكتبت بعد النسخة
-        // بتختفي. ده مش عيب عدّ، لكنه **مايصحّش يكون صامت**: بيتقال في نتيجة الاستعادة قبل/مع التنفيذ.
-        try {
-          const fileAudit = Array.isArray(payloadToSave?.auditLogs) ? payloadToSave.auditLogs.length : null;
-          const liveAudit = Number(dbMod.liveDatabase().prepare('SELECT COUNT(*) AS n FROM audit_logs').get()?.n || 0);
-          if (fileAudit !== null && liveAudit > fileAudit) {
-            jsonWarnings.push(`تنبيه: الاسترجاع بيرجّع سجل التدقيق لحالة النسخة — ${liveAudit - fileAudit} سطر تدقيق اتكتب بعد النسخة هيتشال من السجل (بيانات المحل نفسها بترجع للنسخة).`);
-          }
-        } catch { /* التحذير مش سبب لفشل الاستعادة */ }
-        dbMod.setWriteLock(false); // مؤقتاً للسماح لـ saveAllData داخل المعاملة
-        // البند 11: الجداول التي لا يحملها ملف JSON القديم تُبقى كما هي ولا تمسح
+        dbMod.setWriteLock(false); // مؤقتاً للسماح بالاستيراد المتدفق داخل المعاملة
         let jsonSaveRes;
         try {
-          // بند الاسترجاع (١٦ ديسمبر): الملف مش مصدر لسر المحل — نفس ما `importJson` بيعمل.
-          jsonSaveRes = dbMod.saveAllData(payloadToSave, { replaceAll: true, fullRestore: true, keepTables: sanitizedJsonAbsentTables, preserveSecrets: true });
+          jsonSaveRes = dbMod.importJsonFromFile(safeFilePath, {
+            fullRestore: true,
+            // باب الاستعادة لا يزرع سر أرباح من ملف JSON (حارس قائم)؛
+            // الاستيراد الكامل الصريح وحده يطبّق هاش الملف الكامل.
+            applyImportedSecrets: false,
+            dateDecisions: dateDecisions || {},
+            onProgress: (p) => onProgress({
+              step: 'swap', progress: 70 + Math.round(20 * (p.chunk / Math.max(1, p.chunks))),
+              message: 'جارٍ استيراد ملف JSON بالتدفق والتحقق من المطابقة...'
+            })
+          });
         } catch (e) {
           jsonSaveRes = { success: false, error: (e && e.message) || String(e) };
         }
         dbMod.setWriteLock(true);
         if (jsonSaveRes && jsonSaveRes.success === false) {
-          writeLockedSet = false;
+          // القفل يفضل ممسوكًا لحد finally — إفلاته هنا كان يسيب writeLock مقفولًا للأبد
           return rollbackJsonRestore(jsonSaveRes.error);
         }
+        if (jsonSaveRes && Array.isArray(jsonSaveRes.warnings)) {
+          jsonWarnings = [...jsonWarnings, ...jsonSaveRes.warnings];
+        }
+        if (jsonSaveRes && jsonSaveRes.uiPreferences) restoredUiPreferences = jsonSaveRes.uiPreferences;
         try { fs.rmSync(preJsonCopyPath, { force: true }); } catch { /* ignore */ }
         // لا يُستبدل التوقّع بإحصاء القاعدة الحية: مقارنة القاعدة بنفسها لا يمكن أن تفشل (A2).
       } else {

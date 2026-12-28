@@ -21,6 +21,13 @@ function readIds(store: Store | null): string[] {
 }
 export function countUnreadNotifications(ids: string[], store: Store | null = defaultStore()): number {
   const clean = Array.from(new Set((ids || []).map(id => String(id || '').trim()).filter(Boolean)));
+  // M24: أول تشغيل/مخزن فاضي يزرع الموجود مقروءاً بصمت — لا أحمر على قديم.
+  let raw: string | null = null;
+  try { raw = store ? store.getItem(READ_NOTIFICATIONS_KEY) : null; } catch { raw = null; }
+  if (store && (raw == null || raw === '[]')) {
+    if (clean.length) markNotificationsRead(clean, store);
+    return 0;
+  }
   const read = new Set(readIds(store));
   return clean.filter(id => !read.has(id)).length;
 }

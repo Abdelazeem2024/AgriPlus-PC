@@ -1,5 +1,6 @@
 import { MIN_QUANTITY } from '../lib/quantity';
 import { useWriteForm } from '../lib/useWriteForm';
+import { Pager, usePaged } from '../components/Pager';
 import { useUnsavedWork } from '../lib/useUnsavedWork';
 import { useState } from 'react';
 import { Plus, Search, Trash2, RotateCcw } from 'lucide-react';
@@ -11,6 +12,7 @@ import { appAlert } from '../lib/dialogs';
 import SearchSelect from '../components/SearchSelect';
 import NumberInput, { readFieldMoney, fieldTextHint } from '../components/NumberInput';
 import { visibleNotes } from '../lib/returnCancel';
+import { useProfitUnlock } from '../components/ProfitGate';
 import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
 
 /**
@@ -21,6 +23,7 @@ import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
 export default function RepresentativeReturns() {
   const submitWrite = useWriteForm();
   const { data, addRepresentativeReturn, deleteRepresentativeReturn } = useApp();
+  const profitGate = useProfitUnlock();
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
   useUnsavedWork(showForm);
@@ -44,6 +47,7 @@ export default function RepresentativeReturns() {
   const returnsList = (data.representativeReturns || []).filter(r =>
     includesArabic(r.representativeName, search) || includesArabic(r.notes, search)
   ).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const paged = usePaged(returnsList, search);
 
   const handlePickProduct = (id: string, label: string) => {
     setSelectedProductId(id);
@@ -164,6 +168,7 @@ export default function RepresentativeReturns() {
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-2xl font-bold">مرتجعات المندوبين</h2>
+          {profitGate.bar}
           <p className="text-sm text-slate-500">إرجاع بضاعة إلى مندوب الشركة — يخصم من رصيده ومن المخزون</p>
         </div>
         <button onClick={() => { setDate(todayLocalDate()); setShowForm(true); }} className="flex items-center gap-2 bg-accent-bg text-white px-4 py-2.5 rounded-xl font-medium hover:bg-emerald-600">
@@ -192,7 +197,7 @@ export default function RepresentativeReturns() {
           <tbody>
             {returnsList.length === 0 ? (
               <tr><td colSpan={6} className="p-8 text-center text-slate-400">لا توجد مرتجعات مندوبين بعد</td></tr>
-            ) : returnsList.map(r => (
+            ) : paged.pageRows.map(r => (
               <tr key={r.id} className="border-t border-slate-100 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/50">
                 <td className="p-4 font-medium flex items-center gap-2">
                   <RotateCcw className="w-4 h-4 text-orange-500" />
@@ -202,7 +207,7 @@ export default function RepresentativeReturns() {
                 <td className="p-4 text-xs">
                   {r.items.map(i => `${i.productName} (${i.quantity})`).join('، ')}
                 </td>
-                <td className="p-4 font-bold text-orange-600">{(() => { const v = getRepresentativeReturnValue(r, data.products); return v === null ? 'غير مقروء' : formatCurrency(v); })()}</td>
+                <td className="p-4 font-bold text-orange-600">{!profitGate.unlocked ? 'مقفول' : (() => { const v = getRepresentativeReturnValue(r, data.products); return v === null ? 'غير مقروء' : formatCurrency(v); })()}</td>
                 <td className="p-4 text-slate-500">{visibleNotes(r) || '—'}</td>
                 <td className="p-4">
                   <button onClick={() => submitWrite('deleteRepresentativeReturn:' + r.id, async write => write(() => deleteRepresentativeReturn(r.id)))}
@@ -216,6 +221,7 @@ export default function RepresentativeReturns() {
         </table>
       </div>
 
+      <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
       {showForm && (
         <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4 overflow-y-auto" onClick={() => setShowForm(false)}>
           <form onClick={e => e.stopPropagation()} onSubmit={handleSubmit}
@@ -282,9 +288,9 @@ export default function RepresentativeReturns() {
                       {/* تكلفة مجهولة ≠ صفر: السطر كان بيطبع «(0.00 ج.م) 0.00 ج.م» كأنها قيمة معروفة
                           (رجوع عيب كان متصلّح في eb2aa1ee4078). الرقم الصفر بيقول للمحل قيمة،
                           وهي مش معروفة — فالسطر بيقول «قيمة غير معروفة» زي الإجمالي. */}
-                      <span>{i.productName} × {i.quantity} ({shownPrice > 0 ? formatCurrency(shownPrice) : 'قيمة غير معروفة'})</span>
+                      <span>{i.productName} × {i.quantity} ({!profitGate.unlocked ? 'مقفول' : shownPrice > 0 ? formatCurrency(shownPrice) : 'قيمة غير معروفة'})</span>
                       <div className="flex items-center gap-2">
-                        <span className="font-medium">{shownPrice > 0 ? formatCurrency(shownTotal) : 'قيمة غير معروفة'}</span>
+                        <span className="font-medium">{!profitGate.unlocked ? 'مقفول' : shownPrice > 0 ? formatCurrency(shownTotal) : 'قيمة غير معروفة'}</span>
                         <button
                           type="button"
                           onClick={() => setItems(items.filter((_, j) => j !== idx))}
@@ -298,7 +304,7 @@ export default function RepresentativeReturns() {
                   ); })}
                   <li className="flex justify-between font-bold pt-2 border-t border-slate-200 dark:border-slate-600">
                     <span>إجمالي القيمة</span>
-                    <span className="text-orange-600">{totalValue == null ? 'غير معروفة' : formatCurrency(totalValue)}</span>
+                    <span className="text-orange-600">{!profitGate.unlocked ? 'مقفول' : totalValue == null ? 'غير معروفة' : formatCurrency(totalValue)}</span>
                   </li>
                 </ul>
               )}

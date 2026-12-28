@@ -4,12 +4,14 @@ import { useApp } from '../store/AppContext';
 import { sumAmounts } from '../lib/amounts';
 // TX-05: مفتاح اليوم المحلي للتدقيق — نفس المفتاح للفلتر وللعرض (سطر 01:30 القاهرة كان بيقع في اليوم السابق).
 import { formatCurrency, formatDate, todayLocalDate, arabicCountPhrase, auditLogInRange, localDateKey, shopCurrency } from '../lib/utils';
-import { getNetCollections, netCollectionsWarning, getProfitSummary, getPurchasesSummary, getOpeningStockSummary, getInventoryValuation, getUnknownCostSaleLines, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, getPeriodValuationBasis, getInventoryValuationAsOf, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, getRepresentativeReturnValue, getReturnCost, getOpeningDocsValueInPeriod, collectUnreadableAmounts, namedExclusionLines, stockStateLabel, isKnownUnitCost, buildStockReportRows, explainedShortfallByProduct, stockShortfallSummary, getRepresentativeBalance } from '../lib/accounting';
+import { getNetCollections, netCollectionsWarning, getProfitSummary, getPurchasesSummary, getOpeningStockSummary, getInventoryValuation, getUnknownCostSaleLines, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, getPeriodValuationBasis, getInventoryValuationAsOf, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, getRepresentativeReturnValue, getReturnCost, getOpeningDocsValueInPeriod, collectUnreadableAmounts, namedExclusionLines, stockStateLabel, isKnownUnitCost, buildStockReportRows, explainedShortfallByProduct, stockShortfallSummary, getRepresentativeBalance, documentTotalMismatches, documentMismatchDetail, unreadableCollections } from '../lib/accounting';
 import { totalExpenses, expensesInPeriod } from '../lib/expenses';
 import { Download, FileSpreadsheet, FileText, Calendar, X, History, ShieldCheck, ChevronLeft, ChevronRight } from 'lucide-react';
-import { exportToJSONAsync } from '../db/storage';
+import { exportToJSONAsync, exportJsonFileAsync, flushToSqlite } from '../db/storage';
+import { collectUiPreferences } from '../lib/uiPreferencesSync';
 import { appAlert, appConfirm } from '../lib/dialogs';
 import MoneyMarksPanel from '../components/MoneyMarksPanel';
+import { useProfitUnlock } from '../components/ProfitGate';
 import { repIdFromLine } from '../lib/representativeAudit';
 import { openingLineValue } from '../lib/openingInventory';
 import { toAmount, moneyCellText, readMoney } from '../lib/amounts';
@@ -56,7 +58,7 @@ async function exportPdf(
 
 export default function Reports() {
   const submitWrite = useWriteForm();
-  const { data, restoreRepresentative, reassignOpeningLines, verifyProfitPassword } = useApp();
+  const { data, darkMode, restoreRepresentative, reassignOpeningLines, verifyProfitPassword } = useApp();
   const companyName = data.settings?.name;
   const companyPhone = data.settings?.phone;
   const companyAddress = data.settings?.address;
@@ -263,7 +265,9 @@ export default function Reports() {
     return {
       total: Math.round(rows.reduce((s, b) => s + Math.max(0, b.balance), 0) * 100) / 100,
       count: rows.filter(b => b.balance > 0).length,
-      unknownOpeningLines: rows.reduce((s, b) => s + b.unknownOpeningLines, 0)
+      unknownOpeningLines: rows.reduce((s, b) => s + b.unknownOpeningLines, 0),
+      partialCount: rows.filter((b: any) => b.partial).length,
+      mismatchCount: rows.reduce((s, b: any) => s + ((b.documentMismatches || []).length), 0)
     };
   }, [data]);
   const periodExpenses = useMemo(() => totalExpenses(data.expenses || [], fromDate || undefined, toDate || undefined), [data.expenses, fromDate, toDate]);
@@ -432,8 +436,11 @@ export default function Reports() {
   const [costSheetPassword, setCostSheetPassword] = useState('');
   const [costSheetPasswordError, setCostSheetPasswordError] = useState('');
   const hasProfitPassword = !!(data.settings?.hasProfitPassword || String(data.settings?.profitPassword || '').trim());
+  const profitGate = useProfitUnlock();
+  // No password set is a setup state, never open: cost/profit stay masked until set+unlocked.
+  const profitVisible = costSheetUnlocked || profitGate.unlocked;
   const openCostSheet = () => {
-    if (hasProfitPassword && !costSheetUnlocked) {
+    if (!profitVisible) {
       setCostSheetPasswordError('');
       setCostSheetAskPassword(true);
       return;
@@ -499,19 +506,29 @@ export default function Reports() {
   // النسخة الكاملة هي `.agpbackup`. الاسم والتنبيه بيقولوا الحقيقة بدل ما يخدعوا.
   const handleExportJSON = async () => {
     const go = appConfirm(
-      'تنبيه: الملف ده تصدير بيانات نصّي، **مش** نسخة احتياطية كاملة.\n'
-      + '• مش مشفّر ومفيهوش فحص سلامة.\n'
-      + '• **أسعار التكلفة مش جواه** — لو استعدت منه، الأرباح هتقرا «تكلفة غير معروفة» والأرقام مش هتطابق.\n\n'
-      + 'للنسخة الكاملة اللي ترجّع كل حاجة زي ما هي: استخدم «تصدير نسخة احتياطية كاملة (.agpbackup)».\n\n'
-      + 'أكمّل التصدير النصّي؟'
+      'تحذير: ملف JSON كامل غير مشفر يشمل كل شيء — التكاليف والأرباح وكود التفعيل وكلمة سر البرنامج وتوكنات الربط. أي حد ياخد الملف يقدر يقرأها. متأكد؟'
     );
     if (!go) return;
-    const json = await exportToJSONAsync();
+    const defaultName = `agri-plus-full-${todayLocalDate()}.json`;
+    const flushRes = await flushToSqlite();
+    if (!flushRes.success) { appAlert('تعذّر مزامنة البيانات قبل التصدير: ' + (flushRes.error || '')); return; }
+    const fileRes = await exportJsonFileAsync('full', collectUiPreferences(darkMode), defaultName);
+    if (fileRes) {
+      if (fileRes.canceled) return;
+      if (!fileRes.success) { appAlert('فشل تصدير JSON: ' + (fileRes.error || 'سبب غير معروف')); return; }
+      appAlert(`تم تصدير ملف JSON الكامل ✓\nالمسار: ${fileRes.filePath}\nفواتير: ${fileRes.sectionCounts?.invoices || 0}`);
+      return;
+    }
+    if ((data.invoices?.length || 0) > 20000) {
+      appAlert('عدد الفواتير كبير على مسار المتصفح (بيحمل الملف كله في الذاكرة). استخدم نسخة سطح المكتب: التصدير هناك بالتدفق وبلا سقف عملي.');
+      return;
+    }
+    const json = await exportToJSONAsync('full', collectUiPreferences(darkMode));
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `بيانات-اجري-بلس-${todayLocalDate()}.json`;
+    a.download = defaultName;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -601,9 +618,10 @@ export default function Reports() {
     [data.products, data.inventoryLayers]
   );
 
+  const maskedStockRows = () => profitVisible ? stockReport.rows : stockReport.rows.map(r => r.map((v, ci) => [4, 8, 11].includes(ci) ? 'مقفول' : v));
   const exportStockExcel = () => {
     exportExcel(
-      [stockReport.headers, ...stockReport.rows],
+      [stockReport.headers, ...maskedStockRows()],
       'المخزون',
       `تقرير-المخزون-${todayLocalDate()}.xlsx`,
       { currency, moneyColumns: [4, 5, 8, 11] }
@@ -613,7 +631,7 @@ export default function Reports() {
   // P6: المخزون PDF أفقي (12 عمود) بعرض أعمدة موصول، والفلوس بعملة المحل على الورق.
   const exportStockPdf = () => {
     const moneyCols = new Set([4, 5, 8, 11]);
-    const rows = stockReport.rows.map(r => r.map((v, ci) =>
+    const rows = maskedStockRows().map(r => r.map((v, ci) =>
       moneyCols.has(ci) && typeof v === 'number' ? formatCurrency(v, currency) : v));
     exportPdf(
       'تقرير المخزون',
@@ -671,7 +689,7 @@ export default function Reports() {
       throw new Error('movements export incomplete');
     }
     return rowsSource.map(m => [
-      m.date, m.productName, MOVEMENT_TYPE_LABELS[m.type] || m.type, m.quantity, m.reference, m.notes
+      m.date, m.productName, (MOVEMENT_TYPE_LABELS[m.type] || m.type) + (Number(m.quantity) < 0 ? ' — حركة سالبة (خصم من المخزون)' : ''), m.quantity, m.reference, m.notes
     ]);
   };
 
@@ -708,7 +726,7 @@ export default function Reports() {
     String(r.date || '').slice(0, 10), r.representativeName,
     r.items.map(i => `${i.productName} (${i.quantity})`).join('، '),
     // tip25 (خطوة 1): نفس التعريف في التصدير، عشان الورق ما يخالفش الشاشة
-    (() => { const v = getRepresentativeReturnValue(r, data.products); return v === null ? 'غير مقروء' : v; })(), r.notes || ''
+    profitVisible ? (() => { const v = getRepresentativeReturnValue(r, data.products); return v === null ? 'غير مقروء' : v; })() : 'مقفول', r.notes || ''
   ]);
 
   const expenseRows = () => expensesInPeriod(data.expenses || [], fromDate || undefined, toDate || undefined);
@@ -723,7 +741,7 @@ export default function Reports() {
            e.representativeName || '', e.notes || ''];
        }),
        ['', 'الإجمالي', periodExpenses.total, '', ''],
-       ['', 'صافي الربح بعد المصروفات', periodProfitSummary.netProfit, '', '']],
+       ...(profitVisible ? [['', 'صافي الربح بعد المصروفات', periodProfitSummary.netProfit, '', '']] : [])],
       'المصروفات', `تقرير-المصروفات-${todayLocalDate()}.xlsx`,
       { currency, moneyColumns: [2] }
     );
@@ -738,7 +756,7 @@ export default function Reports() {
     ]);
     const totalsStartIndex = paperRows.length;
     paperRows.push(['', 'الإجمالي', formatCurrency(periodExpenses.total, currency), '', '']);
-    paperRows.push(['', 'صافي الربح بعد المصروفات', formatCurrency(periodProfitSummary.netProfit, currency), '', '']);
+    if (profitVisible) paperRows.push(['', 'صافي الربح بعد المصروفات', formatCurrency(periodProfitSummary.netProfit, currency), '', '']);
     exportPdf(
       'تقرير المصروفات',
       ['التاريخ', 'الفئة', 'المبلغ', 'المندوب', 'ملاحظات'],
@@ -781,7 +799,9 @@ export default function Reports() {
 
   return (
     <div className="space-y-6">
+      {(data as any).invoiceItemsReady === false && <div className="rounded-xl border border-amber-200 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-sm">جاري تحميل بنود الفواتير — أرقام التكلفة والربح تكتمل بعد لحظات.</div>}
       <MoneyMarksPanel />
+      {profitGate.bar}
       {misplacedCollections.length > 0 && (
         <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-2xl p-4 space-y-2">
           <h3 className="font-bold text-red-800 dark:text-red-200">
@@ -912,6 +932,13 @@ export default function Reports() {
         </p>
       )}
 
+      {(() => { const mm = documentTotalMismatches(data); const uc = unreadableCollections(filteredCollections);
+        if (!mm.length && !uc.count) return null;
+        return (<div className="text-xs text-amber-700 dark:text-amber-400 space-y-1">
+          {mm.slice(0, 10).map((m, i) => <p key={i} data-document-mismatch="reports">⚠️ {m.label}: {documentMismatchDetail(m)} — راجع المستند، لم يُغيَّر الرقم.</p>)}
+          {mm.length > 10 && <p>و{mm.length - 10} مستند آخر إجماليه لا يطابق سطوره.</p>}
+          {uc.count > 0 && <p>⚠️ {uc.count} تحصيل مبلغه غير مقروء مستبعد من الإجمالي (جزئي): {uc.names.join(' · ')}</p>}
+        </div>); })()}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
           <h3 className="font-bold flex items-center gap-2"><FileText className="w-5 h-5 text-secondary" /> تقرير المبيعات</h3>
@@ -935,9 +962,11 @@ export default function Reports() {
           {periodExpenses.byCategory.map(c => (
             <p key={c.category} className="text-xs flex justify-between"><span>{c.category}</span><b className="tabular-nums">{formatCurrency(c.total)}</b></p>
           ))}
+          {profitVisible ? (
           <p className="text-xs flex justify-between border-t border-slate-100 dark:border-slate-700 pt-2">
             <span>صافي الربح بعد المصروفات</span><b className="tabular-nums">{formatCurrency(periodProfitSummary.netProfit)}</b>
-          </p>
+          </p>) : (
+          <button type="button" onClick={openCostSheet} className="text-xs underline text-slate-500">صافي الربح مقفول — افتح بكلمة سر الأرباح</button>)}
           <div className="flex gap-2">
             <button onClick={exportExpensesExcel} className="flex-1 flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 py-2 rounded-xl text-sm">
               <FileSpreadsheet className="w-4 h-4" /> Excel
@@ -1020,21 +1049,23 @@ export default function Reports() {
               <p key={i} className="text-[11px] text-slate-500" data-cost-sheet-scope="1">{line}</p>
             ))}
             <p className="text-slate-700 dark:text-slate-200">
-              بضاعة أول المدة (رأس المال في المخزون): <span className="font-mono" dir="ltr">{formatCurrency(openingStock.value, currency)}</span> — {openingStock.units} وحدة في {arabicCountPhrase(openingStock.lines, { one: 'سطر واحد', two: 'سطران', few: 'سطور', many: 'سطر' })}
+              بضاعة أول المدة (رأس المال في المخزون): <span className="font-mono" dir="ltr">{(profitVisible ? formatCurrency(openingStock.value, currency) : 'مقفول')}</span> — {openingStock.units} وحدة في {arabicCountPhrase(openingStock.lines, { one: 'سطر واحد', two: 'سطران', few: 'سطور', many: 'سطر' })}
               {openingStock.heldByRepsValue > 0
-                ? ` | منها باسم مندوبين: ${formatCurrency(openingStock.heldByRepsValue, currency)} (${openingStock.heldByRepsUnits} وحدة) — دَين على المحل لهم قبل المدفوعات والمرتجعات`
+                ? ` | منها باسم مندوبين: ${(profitVisible ? formatCurrency(openingStock.heldByRepsValue, currency) : 'مقفول')} (${openingStock.heldByRepsUnits} وحدة) — دَين على المحل لهم قبل المدفوعات والمرتجعات`
                 : ' | كلها في المخزن'}
               {openingStock.unknownLines ? ` | ${openingStock.unknownLines} سطر بتكلفة غير معروفة خارج القيمة` : ''}
             </p>
             <p className="text-slate-700 dark:text-slate-200" data-rep-payables="1">
-              إجمالي المستحق للمندوبين على المحل: <span className="font-mono" dir="ltr">{formatCurrency(repPayables.total, currency)}</span> ({repPayables.count} مندوب)
+              إجمالي المستحق للمندوبين على المحل: <span className="font-mono" dir="ltr">{(profitVisible ? formatCurrency(repPayables.total, currency) : 'مقفول')}</span> ({repPayables.count} مندوب)
               {repPayables.unknownOpeningLines ? ` | ${repPayables.unknownOpeningLines} سطر أول مدة بتكلفة غير معروفة خارج الرقم` : ''}
+              {(repPayables as any).partialCount ? ` | الرقم جزئي: ${(repPayables as any).partialCount} مندوب عنده مستند/افتتاحي/دفعة غير مقروءة` : ''}
+              {(repPayables as any).mismatchCount ? ` | ${(repPayables as any).mismatchCount} مستند إجماليه لا يطابق سطوره` : ''}
             </p>
             <p className="text-slate-700 dark:text-slate-200">
               {/* tip30-٣: نفس الفلتر = نفس الرقم. السطر ده كان بيطبع ملخص كل الفترة جنب ورقة
                   مطبوعة بنطاق الفترة — الرقم على الشاشة لازم يقرأ من نفس مصدر الورقة. */}
-              تكلفة المبيعات: <span className="font-mono" dir="ltr">{formatCurrency(Number(periodProfitSummary.cost || 0), currency)}</span>
-              {' | '}تقييم المخزون (من الطبقات): <span className="font-mono" dir="ltr">{formatCurrency(valuation.value, currency)}</span>
+              تكلفة المبيعات: <span className="font-mono" dir="ltr">{(profitVisible ? formatCurrency(Number(periodProfitSummary.cost || 0), currency) : 'مقفول')}</span>
+              {' | '}تقييم المخزون (من الطبقات): <span className="font-mono" dir="ltr">{(profitVisible ? formatCurrency(valuation.value, currency) : 'مقفول')}</span>
               {valuation.unknownLayers
                 ? ` | ${valuation.unknownLayers} طبقة/صنف بتكلفة غير معروفة خارج التقييم${valuation.unknownLayerNames.length ? `: ${valuation.unknownLayerNames.join('، ')}` : ''}`
                 : ` | ${arabicCountPhrase(valuation.layers, { one: 'طبقة واحدة', two: 'طبقتان', few: 'طبقات', many: 'طبقة' })} مقيّمة، لا مستبعد`}
@@ -1046,7 +1077,7 @@ export default function Reports() {
           {(stockDrift.products > 0 || (stockDrift.orphanLayers || []).length > 0) && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 dark:bg-amber-900/20 dark:border-amber-800 p-3 space-y-2 text-xs" data-integrity-finding="stock-vs-layers">
               <p className="font-semibold text-amber-900 dark:text-amber-200">
-                رصيد الصنف لا يطابق مجموع كميات طبقاته ({stockDrift.products} صنف، فرق إجمالي <span className="font-mono" dir="ltr">{formatCurrency(stockDrift.totalDifference, currency)}</span>)
+                رصيد الصنف لا يطابق مجموع كميات طبقاته ({stockDrift.products} صنف، فرق إجمالي <span className="font-mono" dir="ltr">{stockDrift.totalDifference}</span> وحدة)
               </p>
               <p className="text-amber-800 dark:text-amber-300">
                 الرصيد المعروض على شاشة الأصناف والتقييم المبني على الطبقات بيقروا من مصدرين؛ الفرق ده هو المسافة بينهم. النطاق: أصناف رصيدها الحالي لا يساوي مجموع كميات طبقات المخزون المسجّلة.
@@ -1196,7 +1227,7 @@ export default function Reports() {
                     <tr key={m.id || idx} className="border-t border-slate-100 dark:border-slate-700">
                       <td className="p-2.5">{formatDate(m.date)}</td>
                       <td className="p-2.5 font-medium">{m.productName}</td>
-                      <td className="p-2.5">{MOVEMENT_TYPE_LABELS[m.type] || m.type}</td>
+                      <td className="p-2.5">{MOVEMENT_TYPE_LABELS[m.type] || m.type}{Number(m.quantity) < 0 && <span className="block text-[10px] font-bold text-red-600 dark:text-red-400" data-negative-movement="1">حركة سالبة — خصم من المخزون</span>}</td>
                       <td className="p-2.5 font-bold">{m.quantity}</td>
                       <td className="p-2.5 text-slate-500">{m.reference}</td>
                       <td className="p-2.5 text-slate-500">{m.notes}</td>
@@ -1208,6 +1239,9 @@ export default function Reports() {
           )}
           <div className="flex items-center justify-between pt-2 text-xs">
             <span className="text-slate-500">
+              {(data as any).stockMovementsTruncated
+                ? `الشاشة تحمل آخر 10,000 حركة من أصل ${(data as any).stockMovementsTotal} — الأقدم في التقارير والتصدير الكامل. `
+                : ''}
               صفحة {logPage + 1} من {Math.max(1, Math.ceil(movementTotalCount / PAGE_SIZE))}
             </span>
             <div className="flex items-center gap-2">

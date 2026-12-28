@@ -8,6 +8,8 @@ import type { Product } from '../types';
 import { includesArabic } from '../lib/utils';
 import { appAlert } from '../lib/dialogs';
 import NumberInput from '../components/NumberInput';
+import { Pager, usePaged } from '../components/Pager';
+import { useProfitUnlock } from '../components/ProfitGate';
 import { readRate, readUnitRate, storeValue, ambiguousRateMessage, rateProblemMessage, negativeRateMessage, isAmountMissing } from '../lib/amounts';
 
 const emptyForm = {
@@ -28,6 +30,7 @@ const emptyForm = {
 export default function Products() {
   const submitWrite = useWriteForm();
   const { data, addProduct, updateProduct, deleteProduct } = useApp();
+  const profitGate = useProfitUnlock();
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
   useUnsavedWork(showForm);
@@ -54,6 +57,7 @@ export default function Products() {
   const filtered = data.products.filter(p =>
     includesArabic(p.name, search) || includesArabic(p.activeIngredient, search) || includesArabic(p.company, search)
   );
+  const paged = usePaged(filtered, search);
 
   const openAdd = () => {
     setEditing(null);
@@ -168,6 +172,7 @@ export default function Products() {
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-2xl font-bold">الأصناف والمخزون</h2>
+          {profitGate.bar}
           <p className="text-sm text-slate-500">{data.products.length} صنف</p>
         </div>
         <button onClick={openAdd} className="flex items-center gap-2 bg-accent-bg text-white px-4 py-2.5 rounded-xl font-medium hover:bg-emerald-600">
@@ -243,7 +248,7 @@ export default function Products() {
           <tbody>
             {filtered.length === 0 ? (
               <tr><td colSpan={7} className="p-8 text-center text-slate-400">لا توجد أصناف</td></tr>
-            ) : filtered.map(p => (
+            ) : paged.pageRows.map(p => (
               <tr key={p.id} className="border-t border-slate-100 dark:border-slate-700">
                 <td className="p-4 font-medium">{p.name}</td>
                 <td className="p-4">{p.activeIngredient || '—'}</td>
@@ -299,6 +304,8 @@ export default function Products() {
         </table>
       </div>
 
+      <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
+
       {showForm && (
         <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4" onClick={() => setShowForm(false)}>
           <form onClick={e => e.stopPropagation()} onSubmit={handleSubmit} className="bg-surface rounded-2xl p-6 w-full max-w-md shadow-xl space-y-4">
@@ -312,12 +319,13 @@ export default function Products() {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="text-xs text-slate-500 block mb-1">آخر سعر شراء</label>
+                {!profitGate.unlocked ? <div className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 text-sm text-slate-500" data-purchase-locked="1">مقفول — افتح بكلمة مرور الأرباح</div> :
                 <NumberInput decimals={4} min={0} value={readUnitRate(form.purchasePrice).value || 0}
                   initialText={typeof form.purchasePrice === 'string' ? form.purchasePrice : undefined}
                   onChange={v => setForm({ ...form, purchasePrice: v })}
                   onRawText={setPurchasePriceRaw}
                   fieldLabel="آخر سعر شراء" placeholder="0"
-                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary tabular-nums" />
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary tabular-nums" />}
               </div>
               <div>
                 <label className="text-xs text-slate-500 block mb-1">سعر البيع الافتراضي</label>

@@ -21,8 +21,13 @@ export interface ProfitCardsInput {
   cost: number;
   /** المبيعات اللي تكلفتها معروفة (مقام النسبة) */
   knownSales: number;
-  /** الربح على البنود المعروفة فقط */
+  /** الربح على البنود المعروفة فقط (بعد المصروفات) */
   knownNetProfit: number;
+  /** D4 (1.7.53): الربح الإجمالي المعروف قبل المصروفات — بسط نسبة الهامش.
+   * غيابه = لا مصروفات منفصلة معروفة، فالإجمالي هو الصافي نفسه. */
+  knownGrossProfit?: number;
+  /** مصروفات الفترة المخصومة من الصافي — لتسمية نسبة الصافي منفصلة */
+  expenses?: number;
   /** عدد البنود (بيع + مرتجع) اللي تكلفتها غير معروفة */
   unknownCostLines: number;
   /** قيمة المبيعات اللي تكلفتها غير معروفة */
@@ -144,11 +149,18 @@ export function profitCards(input: ProfitCardsInput): {
       tone: nothingKnown || anyUnreadable ? 'unknown' : mixed ? 'partial' : 'normal',
     },
     ratio: {
-      label: 'نسبة الربح (البنود المعروفة)',
-      value: anyUnreadable ? '—' : knownSales > 0 ? Math.round((knownNetProfit / knownSales) * 100) + '%' : '—',
+      // D4 (1.7.53، مثال الشيت M29): النسبة هامش إجمالي قبل المصروفات
+      // (ربح 600 على صافي بيع معروف 900 = 67%)، ونسبة الصافي بعد المصروفات
+      // (500/900 = 56%) مسمّاة منفصلة في السطر التحتي — مش رقم واحد باسمين.
+      label: 'نسبة الربح الإجمالي (قبل المصروفات)',
+      value: anyUnreadable ? '—' : knownSales > 0 ? Math.round(((Number(input.knownGrossProfit ?? knownNetProfit) || 0) / knownSales) * 100) + '%' : '—',
       note: anyUnreadable
         ? 'النسبة مش محسوبة — فيه مبلغ غير مقروء'
-        : knownSales > 0 ? '' : unknownLines > 0 ? 'مفيش بنود معروفة التكلفة تحسب عليها النسبة' : '',
+        : knownSales > 0
+          ? ((Number(input.expenses) || 0) > 0
+            ? `نسبة صافي الربح بعد المصروفات ${Math.round((knownNetProfit / knownSales) * 100)}%`
+            : '')
+          : unknownLines > 0 ? 'مفيش بنود معروفة التكلفة تحسب عليها النسبة' : '',
       tone: anyUnreadable || knownSales <= 0 ? 'unknown' : 'normal',
     },
   };

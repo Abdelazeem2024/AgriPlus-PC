@@ -10,7 +10,7 @@ import MoneyMarkList from './MoneyMarkList';
  * بنصه الخام وبالقراءتين حتى لو لم يكن له سطر وسم.
  */
 const TABLE_LABELS: Record<string, string> = {
-  customers: 'عميل', products: 'صنف', invoices: 'فاتورة', collections: 'تحصيل', returns: 'مرتجع',
+  customers: 'عميل', representatives: 'مندوب', expenses: 'مصروف', products: 'صنف', invoices: 'فاتورة', collections: 'تحصيل', returns: 'مرتجع',
   stockReceipts: 'فاتورة استلام', representativeReturns: 'مرتجع مندوب', payments: 'دفعة',
   inventoryLayers: 'طبقة تكلفة', openingInventoryDocs: 'مستند أول المدة',
   openingInventoryAdjustments: 'تسوية أول المدة'
@@ -22,7 +22,7 @@ const FIELD_LABELS: Record<string, string> = {
   unitCost: 'تكلفة الوحدة', unitPrice: 'سعر الوحدة', totalValuedAmount: 'قيمة المستند'
 };
 const FIELD_TO_PATH: Record<string, string> = {
-  customers: '/customers', products: '/products', invoices: '/invoices', collections: '/collections',
+  customers: '/customers', representatives: '/representatives', expenses: '/expenses', products: '/products', invoices: '/invoices', collections: '/collections',
   returns: '/returns', stockReceipts: '/stock-receipts', representativeReturns: '/representative-returns',
   payments: '/rep-payments', openingInventoryDocs: '/opening-inventory',
   openingInventoryAdjustments: '/opening-inventory'

@@ -1,7 +1,9 @@
 import { MIN_QUANTITY } from '../lib/quantity';
 import { useWriteForm } from '../lib/useWriteForm';
+import { Pager, usePaged } from '../components/Pager';
 import { useUnsavedWork } from '../lib/useUnsavedWork';
 import { useState } from 'react';
+import { ensureInvoiceItems } from '../db/storage';
 import { alreadyReturnedByLine, netReturnTotalForInvoice, priorReturnsForInvoice } from '../lib/discount';
 import { Plus, Search, Trash2, RotateCcw } from 'lucide-react';
 import { useApp } from '../store/AppContext';
@@ -64,10 +66,19 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
   // مصدر سعر الوحدة المعروض قبل الحفظ (حكم المالك 2026-12-20): آخر فاتورة بيع
   // للعميل، أو تنبيه الإدخال اليدوي الإجباري بلا فاتورة سابقة.
   const [priceSource, setPriceSource] = useState('');
+  const [, setItemsTick] = useState(0);
+  // D4: بنود الفواتير كسولة — اختيار عميل/فاتورة/صنف يضمن بنود فواتير العميل قبل
+  // أي سعر أو سقف كمية، فلا يُقرأ «متاح 0» أو سعر مفقود من رأس بلا بنود.
+  const ensureCustomerItems = async (cid: string, invId?: string) => {
+    const ids = data.invoices.filter(i => i.customerId === cid || (invId && i.id === invId)).map(i => i.id);
+    if (ids.length) { try { await ensureInvoiceItems(ids, data); } catch (e: any) { appAlert('تعذّر تحميل بنود فواتير العميل — لا تسجّل المرتجع قبل إعادة المحاولة.\n' + String(e?.message || e || '')); } }
+    setItemsTick(t => t + 1);
+  };
 
   const returnsList = data.returns.filter(r =>
     includesArabic(r.customerName, search) || includesArabic(r.notes, search)
   ).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const paged = usePaged(returnsList, search);
 
   const customerInvoices = data.invoices.filter(i => i.customerId === customerId);
   const selectedInvoice = data.invoices.find(i => i.id === invoiceId);
@@ -80,6 +91,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
 
   /** فتح نموذج التعديل على مرتجع قائم — نفس النموذج، وبيحفظ على نفس المستند. */
   const startEdit = (r: any) => {
+    void ensureCustomerItems(r.customerId || '', r.invoiceId || '');
     setEditingId(r.id);
     setCustomerId(r.customerId || '');
     setInvoiceId(r.invoiceId || '');
@@ -143,7 +155,8 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
   // ليؤكّده أو يعدّله — من الفاتورة المرتبطة إن وُجدت، وإلا من آخر فاتورة بيع
   // سابقة للعميل نفسه للصنف نفسه. بلا فاتورة سابقة: لا سعر مقترح من سعر اليوم،
   // والقيمة اليدوية إجبارية وإلا لا يُحفظ المرتجع.
-  const handlePickProduct = (id: string, label: string) => {
+  const handlePickProduct = async (id: string, label: string) => {
+    await ensureCustomerItems(customerId, invoiceId || undefined);
     setSelectedProductId(id);
     setProductSearch(label);
     const invItem = selectedInvoice?.items.find(ii => ii.productId === id);
@@ -295,6 +308,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     return submitWrite('handleSubmit', async (write) => {
+    await ensureCustomerItems(customerId, invoiceId || undefined);
     const customer = data.customers.find(c => c.id === customerId);
     if (!customer || items.length === 0) {
       appAlert('اختر العميل وأضف أصنافاً');
@@ -430,7 +444,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
           <tbody>
             {returnsList.length === 0 ? (
               <tr><td colSpan={6} className="p-8 text-center text-slate-400">لا توجد مرتجعات عملاء بعد</td></tr>
-            ) : returnsList.map(r => (
+            ) : paged.pageRows.map(r => (
               <tr key={r.id} className="border-t border-slate-100 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/50">
                 <td className="p-4 font-medium flex items-center gap-2">
                   <RotateCcw className="w-4 h-4 text-blue-500" />
@@ -452,7 +466,9 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                 <td className="p-4 text-xs">
                   {r.items.map(i => `${i.productName} (${i.quantity})`).join('، ')}
                 </td>
-                <td className="p-4 font-bold text-blue-600">{moneyCellText(r.total)}</td>
+                <td className="p-4 font-bold text-blue-600">{moneyCellText(r.total)}
+                  {Number((r as any).discount) > 0 && <span className="block text-[11px] font-normal text-amber-600 dark:text-amber-400">خصم المرتجع −{formatCurrency(Number((r as any).discount))}</span>}
+                </td>
                 <td className="p-4 text-slate-500">
                   {isCancelledReturn(r) && (
                     <span className="block text-xs font-bold text-slate-600 dark:text-slate-300">{cancellationLabel(r)}</span>
@@ -479,6 +495,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
         </table>
       </div>
 
+      <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
       {showForm && (
         <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4 overflow-y-auto" onClick={() => setShowForm(false)}>
           <form onClick={e => e.stopPropagation()} onSubmit={handleSubmit}
@@ -500,7 +517,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                   sub: c.phone
                 }))}
                 onQueryChange={() => { if (customerId) { dropStaleLines('العميل'); setCustomerId(''); setInvoiceId(''); } }}
-                onPick={(id) => { if (id !== customerId) { dropStaleLines('العميل'); setCustomerId(id); setInvoiceId(''); } }}
+                onPick={(id) => { if (id !== customerId) { dropStaleLines('العميل'); setCustomerId(id); setInvoiceId(''); void ensureCustomerItems(id); } }}
               />
               {customerRisk && customerRisk.lines.length > 0 && (
                 <div data-customer-risk="1" className="mt-2 rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-900/20 px-3 py-2 text-xs text-red-700 dark:text-red-300 space-y-1">
@@ -518,7 +535,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                   placeholder="ابحث برقم الفاتورة (اتركه فارغاً لعدم الربط)..."
                   options={customerInvoices.map(inv => ({ id: inv.id, label: inv.number, sub: moneyCellText(inv.total) }))}
                   onQueryChange={() => { if (invoiceId) { dropStaleLines('الفاتورة'); setInvoiceId(''); } }}
-                  onPick={(id) => { if (id !== invoiceId) { dropStaleLines('الفاتورة'); setInvoiceId(id); } }}
+                  onPick={(id) => { if (id !== invoiceId) { dropStaleLines('الفاتورة'); setInvoiceId(id); void ensureCustomerItems(customerId, id); } }}
                 />
                 {/* حكم المالك 2026-12-20: بلا ربط فاتورة، التكلفة تُورث من سطور بيع
                     العميل نفسه المسجلة؛ المجهول فقط بلا تاريخ بيع للعميل. */}
@@ -583,7 +600,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                         <span>{formatCurrency(grossTotal)}</span>
                       </li>
                       <li className="flex justify-between text-xs text-amber-600 dark:text-amber-400">
-                        <span>حصة خصم فاتورة المصدر</span>
+                        <span>خصم المرتجع</span>
                         <span>- {formatCurrency(discountShare)}</span>
                       </li>
                     </>

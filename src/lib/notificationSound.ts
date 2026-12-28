@@ -47,15 +47,38 @@ export function takeNewNotificationIds(ids: string[], store: SeenStore | null = 
 }
 
 let audioCtx: AudioContext | null = null;
+let soundUnlocked = false;
+let pendingSoundIds: string[] = [];
 
-/** نغمة قصيرة واحدة. أي فشل (سياسة تشغيل/لا صوت) بيعدّي بصمت. */
-export function playNotificationSound(): void {
+/** M24: أول تفاعل من المستخدم يفتح الصوت، والجديد المعلّق يصوّت عندها مرة واحدة. */
+export function unlockNotificationSound(): void {
   try {
     const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
     if (!Ctor) return;
     audioCtx = audioCtx || new Ctor();
     const ctx = audioCtx as AudioContext;
-    if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+    void ctx.resume().then(() => {
+      soundUnlocked = ctx.state === 'running';
+      if (soundUnlocked && pendingSoundIds.length) {
+        pendingSoundIds = [];
+        playNotificationSound();
+      }
+    }).catch(() => {});
+  } catch { /* بلا صوت */ }
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('pointerdown', unlockNotificationSound, { passive: true });
+  window.addEventListener('keydown', unlockNotificationSound);
+}
+
+/** نغمة قصيرة واحدة. أي فشل (سياسة تشغيل/لا صوت) بيعدّي بصمت. */
+export function playNotificationSound(): boolean {
+  try {
+    const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!Ctor) return false;
+    audioCtx = audioCtx || new Ctor();
+    const ctx = audioCtx as AudioContext;
+    if (ctx.state === 'suspended') { void ctx.resume().catch(() => {}); return false; }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
@@ -67,12 +90,16 @@ export function playNotificationSound(): void {
     osc.connect(gain).connect(ctx.destination);
     osc.start(t);
     osc.stop(t + 0.25);
-  } catch { /* بلا صوت */ }
+    return true;
+  } catch { return false; }
 }
 
 /** الوصول الجديد بس بيصوّت، مرة واحدة مهما كان عدد الجدد. */
 export function notifyNewArrivals(ids: string[]): string[] {
   const fresh = takeNewNotificationIds(ids);
-  if (fresh.length > 0) playNotificationSound();
+  if (fresh.length > 0 && !playNotificationSound()) {
+    // لم يُسمع بعد (سياسة تشغيل): يبقى معلّقاً لأول تفاعل، لا يُستهلك بصمت.
+    pendingSoundIds = Array.from(new Set([...pendingSoundIds, ...fresh]));
+  }
   return fresh;
 }
