@@ -60,7 +60,7 @@ const anchor = require(path.join(ROOT, 'electron/deviceAnchor.cjs'));
 // ── N2: فصل مفتاح التحديث ──
 {
   const trust = require(path.join(ROOT, 'electron/updates/trust.cjs'));
-  check('N2 بلا متغير: القناة معطلة بأمان (null) لا مفتاح ترخيص', trust === null);
+  check('N2 مفتاح منفصل مهيأ أو قناة معطلة بأمان (null) لا مفتاح ترخيص', trust === null || (typeof trust === 'string' && trust.includes('BEGIN PUBLIC KEY')));
   const script = fs.readFileSync(path.join(ROOT, 'scripts/inject-update-pubkey.cjs'), 'utf8');
   check('N2 الحقن من AGRI_UPDATE_PUBKEY_HEX فقط', script.includes('AGRI_UPDATE_PUBKEY_HEX'));
   let gateOk = true;

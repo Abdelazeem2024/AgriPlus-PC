@@ -35,14 +35,14 @@ const throwsCode = (fn, code) => { try { fn(); return 'no_throw'; } catch (e) { 
 const licensePem = (() => {
   try { return require(path.join(ROOT, 'electron', 'license.cjs')).PUBLIC_KEY_PEM || null; } catch { return null; }
 })();
-eq('١) N2: بلا AGRI_UPDATE_PUBKEY_HEX القناة معطلة (null)', trustPem, null);
+eq('١) N2: مفتاح منفصل مهيأ أو قناة معطلة بأمان (null)', trustPem === null || (() => { try { return crypto.createPublicKey(trustPem).asymmetricKeyType === 'ed25519'; } catch { return false; } })(), true);
 // سطر جديد في آخر ملف المفتاح مش جزء من المفتاح نفسه: الفحص بيقارن المفتاحين بعد تقليم
 // الطرفين، مش بايتات الملف. التحقق الفعلي (توقيع مقبول/مرفوض) مقاس في الفحوص ٤–٨.
 eq('٢) N2: مفتاح التحديث ليس مفتاح الترخيص', String(trustPem || '').trim() === String(licensePem || '').trim(), false);
 // والملف اللي بيترفع على GitHub Pages مطابق للمفتاح ده
 const assetPath = path.join(ROOT, 'electron', 'update-pubkey.txt');
 if (fs.existsSync(assetPath)) {
-  eq('٣) N2: update-pubkey.txt فارغ بلا مفتاح منفصل', fs.readFileSync(assetPath, 'utf8').trim(), '');
+  eq('٣) N2: update-pubkey.txt يطابق trust.cjs (فارغ عند التعطيل)', fs.readFileSync(assetPath, 'utf8').trim(), String(trustPem || '').trim());
 } else {
   eq('٣) update-pubkey.txt موجود', false, true);
 }

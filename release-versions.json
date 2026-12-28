@@ -400,11 +400,21 @@
       "version": "1.7.54",
       "commit": "unknown-not-yet-uploaded",
       "zip": "agri-plus-src-1.7.54-modified-only.zip",
+      "sha256": "e35f0cc5345d35716bc9663a50cbc56fd7b6b501e7a85f647baa5e676807cc55",
+      "bytes": 1161433,
+      "buildId": "1.7.54-3f2c5640ef3b",
+      "status": "uploaded-ci-gate-failed",
+      "note": "رُفعت وبوابة CI حمراء بثلاثة ملفات: batch1 وguard-pc-update-channel (متغير مفتاح التحديث مهيأ والحراس افترضت غيابه) وguard-1753 (.gitattributes لم يصل المستودع)؛ تجاوزتها 1.7.55 التراكمية، لا تعيد رفع 1.7.54."
+    },
+    {
+      "version": "1.7.55",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.55-modified-only.zip",
       "sha256": "unknown-pending-packaging-see-file-list",
       "bytes": "unknown-pending-packaging-see-file-list",
-      "buildId": "1.7.54-3f2c5640ef3b",
+      "buildId": "1.7.55-98927d3d39ff",
       "status": "pending-packaging",
-      "note": "حزمة ملفات معدلة فقط تراكمية مقابل 1.7.51 في المستودع (1.7.53 لم تُرفع)؛ بصمة الزيب وحجمه الحقيقيان في قائمة الملفات المرافقة (الزيب لا يحمل بصمة نفسه)، والكوميت غير معروف صراحة حتى الرفع."
+      "note": "حزمة ملفات معدلة فقط تراكمية مقابل 1.7.54 في المستودع؛ إصلاح جذري لفشل CI: حراس مفتاح التحديث تقبل المهيأ أو المعطل باتساق، وCI يولد .gitattributes القانوني إن غاب الملف المخفي. بصمة الزيب وحجمه في قائمة الملفات المرافقة."
     }
   ]
 }

@@ -282,7 +282,8 @@ const OLD = '2026-10-01T09:00:00.000Z';
 
 // ── بناء: .gitattributes + ختم CRLF=LF + سجل M33 ──────────────────────────
 {
-  const attrs = src('.gitattributes');
+  const attrs = fs.existsSync(path.join(process.cwd(), '.gitattributes')) ? src('.gitattributes') : '';
+  check(attrs.length > 0, '.gitattributes missing from repo root — upload the hidden file at path .gitattributes');
   check(/\* text=auto eol=lf/.test(attrs), '.gitattributes does not pin LF');
   check(/\*\.cmd text eol=crlf/.test(attrs), '.gitattributes does not keep cmd CRLF');
   check(/\*\.png binary/.test(attrs) && /\*\.dll binary/.test(attrs), '.gitattributes binaries unmarked');
