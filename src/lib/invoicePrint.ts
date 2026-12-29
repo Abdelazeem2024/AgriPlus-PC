@@ -475,9 +475,11 @@ export function buildInvoiceSheet(inv: Invoice, data: AppData): InvoiceSheetResu
     const unreadable = (v: unknown) => !readMoney(v).ok;
     const myInvoices = (data.invoices || []).filter((i: any) => String(i.customerId) === String(inv.customerId));
     const myCollections = (data.collections || []).filter((c: any) => String(c.customerId) === String(inv.customerId));
+    const mySettlements = ((data as any).customerSettlements || []).filter((s: any) => String(s.customerId) === String(inv.customerId));
     const myReturns = liveReturns(data.returns).filter((r: any) => String(r.customerId) === String(inv.customerId));
     const total = readable((customerRow as any).openingBalance) + myInvoices.filter((i: any) => !unreadable(i.total)).reduce((s: number, i: any) => s + readable(i.total), 0);
     const paid = myCollections.filter((c: any) => !unreadable(c.amount)).reduce((s: number, c: any) => s + readable(c.amount), 0);
+    const settlementsTotal = mySettlements.filter((s: any) => !unreadable(s.amount)).reduce((sum: number, s: any) => sum + readable(s.amount), 0);
     const returnsTotal = myReturns.filter((r: any) => !unreadable(r.total)).reduce((s: number, r: any) => s + readable(r.total), 0);
     const refunds = myReturns.filter((r: any) => !unreadable(r.total)).reduce((s: number, r: any) => s + readable(r.refundAmount), 0);
     const unknown = collectCustomerUnreadableAmounts(customerRow as any, data as any).total;
@@ -486,7 +488,7 @@ export function buildInvoiceSheet(inv: Invoice, data: AppData): InvoiceSheetResu
     // مرتجع). البلوك كان بيطبع إجمالي − مرتجعات + مسترد − مدفوع، فمكوناته ما تجمعش لـ«المتبقي»
     // بأي مبلغ محتجز — والورقة اللي أرقامها ما تجمعش بتخلي العميل يشك في الرقم كله.
     const cashKept = cashKeptByCustomer(data.returns, String(inv.customerId));
-    return { total, paid, returnsTotal, refunds, cashKept, unknown, balance };
+    return { total, paid, settlementsTotal, returnsTotal, refunds, cashKept, unknown, balance };
   })();
   const accountText = account
     ? `حساب العميل: إجمالي ${money(account.total)}`
@@ -494,6 +496,7 @@ export function buildInvoiceSheet(inv: Invoice, data: AppData): InvoiceSheetResu
       + (account.refunds > 0 ? ` · مسترد ${money(account.refunds)}` : '')
       + (account.cashKept > 0.005 ? ` · كاش محتجز من مرتجع ملغي ${money(account.cashKept)}` : '')
       + ` · مدفوع ${money(account.paid)}`
+      + (account.settlementsTotal > 0 ? ` · تسويات عميل ${money(account.settlementsTotal)}` : '')
       // M10: رصيد سالب = فلوس للعميل عند المحل — «رصيد دائن للعميل» بالقيمة المطلقة،
       // مش «المتبقي -100» اللي بتقرا دينًا عليه.
       + (account.unknown > 0

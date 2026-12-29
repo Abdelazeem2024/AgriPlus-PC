@@ -733,11 +733,13 @@ export function executeParsedClause(
       const balance = getIndexedCustomerBalance(cust);
       const invs = index.invoicesByCustomerId.get(cust.id) || [];
       const cols = index.collectionsByCustomerId.get(cust.id) || [];
+      const setts = index.settlementsByCustomerId?.get(cust.id) || [];
       const rets = index.returnsByCustomerId.get(cust.id) || [];
 
       const openingBal = toAmount(cust.openingBalance);
       const invSum = invs.reduce((s, i) => s + toAmount(i.total), 0);
       const colSum = cols.reduce((s, c) => s + toAmount(c.amount), 0);
+      const settSum = setts.reduce((s, x) => s + toAmount(x.amount), 0);
       const retSum = rets.reduce((s, r) => s + toAmount(r.total), 0);
 
       let summary = `رصيد العميل ${cust.name} متزن حالياً (0 ${currency}).`;
@@ -756,6 +758,9 @@ export function executeParsedClause(
           : []),
         { label: 'إجمالي الفواتير', value: `${money(invSum)} ${currency}` },
         { label: 'إجمالي التحصيلات', value: `${money(colSum)} ${currency}`, tone: 'good' as const },
+        ...(settSum > 0
+          ? [{ label: 'تسويات العميل', value: `${money(settSum)} ${currency}`, tone: 'good' as const }]
+          : []),
         ...(retSum > 0
           ? [{ label: 'المرتجعات', value: `${money(retSum)} ${currency}` }]
           : []),
@@ -764,7 +769,7 @@ export function executeParsedClause(
           value: `${money(Math.abs(balance))} ${currency}`,
           tone: balance > 0 ? ('bad' as const) : ('good' as const)
         }
-      ].slice(0, 4);
+      ].slice(0, 5);
 
       return {
         trackedEntity: { type: 'customer', id: cust.id, name: cust.name },
@@ -774,7 +779,7 @@ export function executeParsedClause(
           title: `حساب العميل — ${cust.name}`,
           periodLabel: 'الرصيد التراكمي حتى الآن',
           summary,
-          calculationNote: `الرصيد = الافتتاحي (${money(openingBal)}) + الفواتير (${money(invSum)}) - التحصيلات (${money(colSum)}) - المرتجعات (${money(retSum)}) + المسترد النقدي.`,
+          calculationNote: `الرصيد = الافتتاحي (${money(openingBal)}) + الفواتير (${money(invSum)}) - التحصيلات (${money(colSum)}) - تسويات العميل (${money(settSum)}) - المرتجعات (${money(retSum)}) + المسترد النقدي.`,
           stats,
           quickReplies: [
             { label: 'كشف حسابه', query: `كشف حساب ${cust.name}` },
@@ -813,12 +818,14 @@ export function executeParsedClause(
       const balance = getIndexedCustomerBalance(cust);
       const invs = (index.invoicesByCustomerId.get(cust.id) || []).filter(i => inRange(i.date, dateRange));
       const cols = (index.collectionsByCustomerId.get(cust.id) || []).filter(c => inRange(c.date, dateRange));
+      const setts = (index.settlementsByCustomerId?.get(cust.id) || []).filter(s => inRange(s.date, dateRange));
       const rets = (index.returnsByCustomerId.get(cust.id) || []).filter(r => inRange(r.date, dateRange));
 
       type TxRow = { date: string; kind: string; ref: string; amount: string };
       const txs: TxRow[] = [
         ...invs.map(i => ({ date: i.date, kind: 'فاتورة بيع', ref: i.number, amount: `+${money(i.total)}` })),
         ...cols.map(c => ({ date: c.date, kind: 'تحصيل نقدي', ref: c.notes || '—', amount: `-${money(c.amount)}` })),
+        ...setts.map(s => ({ date: s.date, kind: 'تسوية عميل', ref: s.notes || '—', amount: `-${money(s.amount)}` })),
         ...rets.map(r => ({ date: r.date, kind: 'مرتجع عميل', ref: r.notes || '—', amount: `-${money(r.total)}` }))
       ].sort((a, b) => b.date.localeCompare(a.date));
 
@@ -1078,8 +1085,10 @@ export function executeParsedClause(
         .map(c => {
           const balance = getIndexedCustomerBalance(c);
           const lastCol = index.customerLastCollectionDate.get(c.id);
+          const lastSettlement = index.customerLastSettlementDate?.get(c.id);
           const lastInv = index.customerLastInvoiceDate.get(c.id);
-          const refDate = lastCol || lastInv;
+          // التسوية حركة حساب حقيقية لقياس آخر نشاط، لكن عمود «آخر تحصيل» يظل نقدياً فقط.
+          const refDate = [lastCol, lastSettlement, lastInv].filter(Boolean).sort().at(-1);
           const daysSince = refDate ? daysBetweenDates(today, refDate) : null;
           return {
             name: c.name,
@@ -1107,12 +1116,12 @@ export function executeParsedClause(
           periodLabel: `حتى تاريخ ${today}`,
           summary: entities.negatedLate
             ? (rows.length
-              ? `يوجد ${cnt(rows.length, CNT.customer)} مش متأخرين: رصيدهم صفر/دائن، أو آخر تحصيل/فاتورة لهم في آخر 30 يوم.`
+              ? `يوجد ${cnt(rows.length, CNT.customer)} مش متأخرين: رصيدهم صفر/دائن، أو آخر تحصيل/تسوية/فاتورة لهم في آخر 30 يوم.`
               : 'كل العملاء المديونين متأخرين حسب آخر تحصيل/فاتورة.')
             : rows.length
-              ? `يوجد ${cnt(rows.length, { zero: 'لا عملاء لديهم مديونية مفتوحة', one: 'عميل واحد لديه مديونية مفتوحة', two: 'عميلان لديهما مديونية مفتوحة', few: 'عملاء لديهم مديونية مفتوحة', many: 'عميلاً لديهم مديونية مفتوحة' })}، مرتبين حسب أقدم تاريخ آخر تحصيل/فاتورة.`
+              ? `يوجد ${cnt(rows.length, { zero: 'لا عملاء لديهم مديونية مفتوحة', one: 'عميل واحد لديه مديونية مفتوحة', two: 'عميلان لديهما مديونية مفتوحة', few: 'عملاء لديهم مديونية مفتوحة', many: 'عميلاً لديهم مديونية مفتوحة' })}، مرتبين حسب أقدم تاريخ آخر تحصيل/تسوية/فاتورة.`
               : 'لا توجد مديونيات مفتوحة حالياً.',
-          warning: 'لا يوجد حقل تاريخ استحقاق (Due Date) في البرنامج؛ تم الترتيب بناءً على المدة منذ آخر تحصيل مسجل أو آخر فاتورة.',
+          warning: 'لا يوجد حقل تاريخ استحقاق (Due Date) في البرنامج؛ تم الترتيب بناءً على المدة منذ آخر تحصيل أو تسوية عميل أو فاتورة.',
           table: rows.length
             ? {
                 headers: ['العميل', 'المديونية', 'آخر تحصيل', 'منذ (يوم)'],

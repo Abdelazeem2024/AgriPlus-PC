@@ -7,7 +7,8 @@ import type {
   StockReceipt,
   RepresentativeReturn,
   Payment,
-  Collection
+  Collection,
+  CustomerSettlement
 } from '../types';
 import { generateId, roundMoney, todayLocalDate, formatMoney } from './utils';
 import { readOpeningLineCost } from './lineCost';
@@ -20,6 +21,7 @@ export interface AccountingDataSlice {
   products: Product[];
   invoices: Invoice[];
   collections: Collection[];
+  customerSettlements?: CustomerSettlement[];
   returns: Return[];
   stockReceipts: StockReceipt[];
   representativeReturns?: RepresentativeReturn[];
@@ -39,11 +41,11 @@ export interface AccountingDataSlice {
  */
 export function orphanDocumentsForCustomer(
   customer: { id?: string; name?: string } | null | undefined,
-  data: { invoices?: any[]; returns?: any[]; collections?: any[]; customers?: any[] }
-): { count: number; invoices: number; returns: number; collections: number; net: number; names: string[] } {
+  data: { invoices?: any[]; returns?: any[]; collections?: any[]; customerSettlements?: any[]; customers?: any[] }
+): { count: number; invoices: number; returns: number; collections: number; settlements: number; net: number; names: string[] } {
   const name = String(customer?.name || '').trim();
   const ids = new Set((data.customers || []).map((c: any) => String(c?.id || '')));
-  const out = { count: 0, invoices: 0, returns: 0, collections: 0, net: 0, names: [] as string[] };
+  const out = { count: 0, invoices: 0, returns: 0, collections: 0, settlements: 0, net: 0, names: [] as string[] };
   if (!name) return out;
   const belongs = (doc: any) => {
     const cid = String(doc?.customerId || '');
@@ -69,16 +71,23 @@ export function orphanDocumentsForCustomer(
     out.net -= toAmount(col?.amount);
     if (!out.names.includes(name)) out.names.push(name);
   }
+  for (const st of data.customerSettlements || []) {
+    if (!belongs(st)) continue;
+    out.settlements += 1; out.count += 1;
+    out.net -= toAmount(st?.amount);
+    if (!out.names.includes(name)) out.names.push(name);
+  }
   return out;
 }
 
 /** نص التحذير: بيسمّي العدد والنوع والاسم ويقول إنها مش محسوبة — مش صفراً كأنه حقيقة. */
-export function orphanCustomerWarning(o: { count: number; invoices: number; returns: number; collections: number; names: string[] }): string | null {
+export function orphanCustomerWarning(o: { count: number; invoices: number; returns: number; collections: number; settlements?: number; names: string[] }): string | null {
   if (!o || !o.count) return null;
   const parts: string[] = [];
   if (o.invoices) parts.push(`${o.invoices} فاتورة`);
   if (o.returns) parts.push(`${o.returns} مرتجع`);
   if (o.collections) parts.push(`${o.collections} تحصيل`);
+  if (o.settlements) parts.push(`${o.settlements} تسوية عميل`);
   const who = (o.names || []).filter(Boolean).join('، ');
   return `${parts.join(' · ')} باسم ${who || 'العميل'} معرّفها مش موجود في قايمة العملاء — مش محسوبة في الرصيد، ومش صفر.`;
 }
@@ -95,12 +104,17 @@ export function getCustomerBalance(customer: Customer, data: AccountingDataSlice
     (data.collections || []).filter(c => c.customerId === customer.id && !collectionHasUnreadableAmount(c)),
     c => c.amount
   );
+  // تسوية العميل (2026-12-29): خصم من المديونية فقط — لا كاش ولا مخزون ولا ربح.
+  const settlementsTotal = sumAmounts(
+    (data.customerSettlements || []).filter(s => s.customerId === customer.id && !settlementHasUnreadableAmount(s)),
+    s => s.amount
+  );
   const customerReturns = liveReturns(data.returns).filter(r => r.customerId === customer.id && !returnHasUnreadableAmount(r));
   const returnsTotal = sumAmounts(customerReturns, r => r.total);
   const refundsTotal = sumAmounts(customerReturns, r => r.refundAmount);
   // بند ٣: كاش اتدفع للعميل وقت مرتجع اتلغى وما رجعش ⇒ مديونية عليه (مش بيتحسب في المرتجع الساري).
   const cashKept = cashKeptByCustomer(data.returns, customer.id);
-  return roundMoney(opening + invoicesTotal - collectionsTotal - returnsTotal + refundsTotal + cashKept);
+  return roundMoney(opening + invoicesTotal - collectionsTotal - settlementsTotal - returnsTotal + refundsTotal + cashKept);
 }
 
 /**
@@ -113,6 +127,7 @@ export function getCustomerBalanceMap(customers: Customer[], data: AccountingDat
   const add = (id: any, v: number) => { const k = String(id); if (map.has(k)) map.set(k, (map.get(k) || 0) + v); };
   for (const i of data.invoices || []) if (!invoiceHasUnreadableAmount(i)) add(i.customerId, toAmount(i.total));
   for (const c of data.collections || []) if (!collectionHasUnreadableAmount(c)) add(c.customerId, -toAmount(c.amount));
+  for (const s of data.customerSettlements || []) if (!settlementHasUnreadableAmount(s)) add(s.customerId, -toAmount(s.amount));
   for (const r of liveReturns(data.returns)) {
     if (!returnHasUnreadableAmount(r)) add(r.customerId, -toAmount(r.total) + toAmount(r.refundAmount));
   }
@@ -126,6 +141,7 @@ export function collectCustomerUnreadableAmounts(customer: Customer, data: Accou
   // كانت `data.returns.filter` بترمي على أي `data` بلا `returns`، فالفاتورة ما تتطبعش خالص.
   const invoices = (data.invoices || []).filter(i => i.customerId === customer.id && invoiceHasUnreadableAmount(i));
   const collections = (data.collections || []).filter(c => c.customerId === customer.id && collectionHasUnreadableAmount(c));
+  const settlements = (data.customerSettlements || []).filter(s => s.customerId === customer.id && settlementHasUnreadableAmount(s));
   const returns = liveReturns(data.returns).filter(r => r.customerId === customer.id && returnHasUnreadableAmount(r));
   // قرار ١١ ديسمبر (HWCSE): الغياب (NULL في القاعدة) مش صفر. كان `db.cjs` بيحوّل `NULL` لصفر عند
   // حدّ القراءة، فرصيد عميل مدين كان يختفي من الشاشة والكشف بلا أي إشارة. دلوقتي الغياب بيوصل
@@ -136,11 +152,13 @@ export function collectCustomerUnreadableAmounts(customer: Customer, data: Accou
   const rows = [
     ...invoices.map(i => ({ table: 'invoices' as const, id: String(i.id), label: 'فاتورة', raw: String((i as any).total) })),
     ...collections.map(c => ({ table: 'collections' as const, id: String(c.id), label: 'تحصيل', raw: String((c as any).amount) })),
+    ...settlements.map(s => ({ table: 'customerSettlements' as const, id: String(s.id), label: 'تسوية عميل', raw: String((s as any).amount) })),
     ...returns.map(r => ({ table: 'returns' as const, id: String(r.id), label: 'مرتجع', raw: String((r as any).total) }))
   ];
   return {
     invoices: invoices.length,
     collections: collections.length,
+    settlements: settlements.length,
     returns: returns.length,
     openingBalanceUnreadable: openingUnreadable,
     total: rows.length + (openingUnreadable ? 1 : 0),
@@ -971,6 +989,14 @@ export function collectionHasUnreadableAmount(col: Collection): boolean {
   return isAmountUnreadable((col as any).amount);
 }
 
+export function settlementHasUnreadableAmount(st: CustomerSettlement): boolean {
+  return isAmountUnreadable((st as any).amount);
+}
+
+export function countSettlementUnreadableFields(st: CustomerSettlement): number {
+  return settlementHasUnreadableAmount(st) ? 1 : 0;
+}
+
 /**
  * PC-013 (تصحيح ١٥ ديسمبر بعد قياس المدقق): **المحصَّل على فاتورة** = مجموع التحصيلات المربوطة
  * بالفاتورة دي (`invoiceId`)، مش حقل على الفاتورة.
@@ -1037,7 +1063,7 @@ export function invoiceRemaining(
 export function collectUnreadableAmounts(
   invoices: Invoice[] = [],
   returns: Return[] = [],
-  data: { collections?: Collection[]; customers?: Customer[]; products?: Product[] } = {}
+  data: { collections?: Collection[]; customerSettlements?: CustomerSettlement[]; customers?: Customer[]; products?: Product[] } = {}
 ): Array<{ table: string; id: string; field: string; raw: string }> {
   const out: Array<{ table: string; id: string; field: string; raw: string }> = [];
   const take = (table: string, id: unknown, field: string, raw: unknown, missingIsUnknown = false) => {
@@ -1072,6 +1098,7 @@ export function collectUnreadableAmounts(
     });
   }
   for (const c of data.collections || []) take('collections', c.id, 'amount', (c as any).amount);
+  for (const s of data.customerSettlements || []) take('customerSettlements', s.id, 'amount', (s as any).amount);
   for (const c of data.customers || []) take('customers', c.id, 'openingBalance', (c as any).openingBalance);
   // AG-P2 (tip24): سعر شراء الصنف غير المقروء يُسمّى كمان — هو تكلفة كل بيع للصنف ده
   for (const p of data.products || []) take('products', p.id, 'purchasePrice', (p as any).purchasePrice);
@@ -1142,6 +1169,7 @@ export function moneyFieldLabel(field: string): string {
 export function creditBalanceCause(input: {
   balance: number;
   collections?: any[];
+  customerSettlements?: any[];
   invoices?: any[];
   returns?: any[];
 }): { text: string; orphanCount: number; orphanValue: number } {
@@ -1164,6 +1192,10 @@ export function creditBalanceCause(input: {
   const invoicesTotal = roundMoney(invoices.reduce((sum: number, i: any) => sum + toAmount(i.total), 0));
   const collectionsTotal = roundMoney(collections.reduce((sum: number, c: any) => sum + toAmount(c.amount), 0));
   const returnsTotal = roundMoney(liveReturns(input.returns).reduce((sum: number, r: any) => sum + toAmount(r.total), 0));
+  const settlementsTotal = roundMoney((input.customerSettlements || []).reduce((sum: number, s: any) => sum + toAmount(s.amount), 0));
+  if (settlementsTotal > 0 && collectionsTotal <= invoicesTotal + 0.005 && returnsTotal <= invoicesTotal + 0.005) {
+    return { text: `سبب الرصيد الدائن: تسويات العميل أكبر من المستحق بـ ${money(Math.abs(balance))} — راجع تسويات العميل المسجّلة.`, orphanCount: 0, orphanValue: 0 };
+  }
   if (returnsTotal > 0 && collectionsTotal <= invoicesTotal + 0.005) {
     return { text: `سبب الرصيد الدائن: المرتجعات أكبر من المستحق بـ ${money(Math.abs(balance))} — راجع مرتجعات العميل.`, orphanCount: 0, orphanValue: 0 };
   }

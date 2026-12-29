@@ -827,6 +827,7 @@ function removeStaleWalShm(dbFilePath) {
 const ORPHAN_LABELS = {
   'invoices.customer_id': { child: 'الفواتير', field: 'العميل', parent: 'عميل' },
   'collections.customer_id': { child: 'التحصيلات', field: 'العميل', parent: 'عميل' },
+  'customer_settlements.customer_id': { child: 'تسويات العملاء', field: 'العميل', parent: 'عميل' },
   'returns.customer_id': { child: 'مرتجعات العملاء', field: 'العميل', parent: 'عميل' },
   'customers.representative_id': { child: 'العملاء', field: 'المندوب', parent: 'مندوب' },
   'stock_receipts.representative_id': { child: 'استلامات البضاعة', field: 'المندوب', parent: 'مندوب' },
@@ -2002,7 +2003,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
       const info = dbMod.inspectJsonFileStreaming(filePath);
       if (!info.success) return { success: false, error: info.error, tampered: !!info.tampered };
       const counts = {};
-      for (const key of ['customers','representatives','products','invoices','collections','returns',
+      for (const key of ['customers','representatives','products','invoices','collections','customerSettlements','returns',
         'stockReceipts','representativeReturns','payments','stockMovements','inventoryLayers','auditLogs',
         'openingInventoryDocs','openingInventoryAdjustments','expenses']) {
         counts[key] = info.counts[key] || 0;
@@ -2043,6 +2044,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
         financialSummary: {
           totalInvoicesSales: info.financial.invoicesTotal,
           totalCollections: info.financial.collectionsTotal,
+          totalSettlements: info.financial.settlementsTotal || 0,
           totalReturns: info.financial.returnsTotal,
           totalProductsStock: info.financial.productsStock || 0,
           totalCustomersOpeningBalance: info.financial.customersOpeningBalance || 0,
@@ -2474,6 +2476,7 @@ async function restoreBackupArchive(ctx, options = {}) {
           products: expectedCount('products'),
           invoices: expectedCount('invoices'),
           collections: expectedCount('collections'),
+          customerSettlements: expectedCount('customerSettlements'),
           returns: expectedCount('returns'),
           stockReceipts: expectedCount('stockReceipts'),
           representativeReturns: expectedCount('representativeReturns'),

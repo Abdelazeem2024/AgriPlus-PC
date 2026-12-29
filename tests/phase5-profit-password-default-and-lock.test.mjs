@@ -1,7 +1,7 @@
 /**
  * كلمة سر الأرباح — القرار النافذ **١٤ ديسمبر** (ألغى قرار ١١/١٢):
  *  (١) **مفيش كلمة افتراضية**. «1234» ما بيفتحش أي حاجة، وأول فتح = تعيين إجباري بكلمة
- *      يختارها المحل (٨ أحرف على الأقل). المخزَّن «1234» من نسخة قديمة بيتعامل «ما اتعيّنتش».
+ *      يختارها المحل (٤ أحرف على الأقل). المخزَّن «1234» من نسخة قديمة بيتعامل «ما اتعيّنتش».
  *  (٢) القفل عند **الخروج** من صفحة الأرباح، مش كل ثانية وهي مفتوحة.
  *
  * ١٥ ديسمبر: الملف كان لسه بيقيس قرار ١١/١٢ («1234 بيفتح أول مرة» + «فورم قفل واحد»)، وكان
@@ -61,7 +61,7 @@ mounted.api.authVerifyProfitPassword = async (pw) => ({
   hasPassword: !!stored.settings.hasProfitPassword
 });
 mounted.api.authSetProfitPassword = async (oldPw, newPw) => {
-  if (String(newPw).length < 8 || String(newPw) === '1234') return { success: false, error: 'كلمة المرور يجب أن تكون 8 أحرف على الأقل' };
+  if (String(newPw).length < 4 || String(newPw) === '1234') return { success: false, error: 'كلمة المرور يجب أن تكون 4 أحرف على الأقل' };
   if (stored.settings.hasProfitPassword && String(oldPw) !== String(stored.settings.profitPassword)) return { success: false, error: 'كلمة المرور الحالية غير صحيحة' };
   stored.settings.profitPassword = String(newPw);
   stored.settings.hasProfitPassword = true;
@@ -104,8 +104,8 @@ await test('«1234» في فورم التعيين مرفوض — الصفحة م
   assert.equal(mounted.saveCalls.length, 0, 'الصفحة كتبت إعدادات بعد كلمة مرفوضة');
 });
 
-await test('كلمة ٨ أحرف: التعيين بيفتح الصفحة، والرجوع ليها بيقفلها تاني', async () => {
-  const tree = await fillSetup('shop-pass-1', 'shop-pass-1');
+await test('كلمة ٤ خانات: التعيين بيفتح الصفحة، والرجوع ليها بيقفلها تاني', async () => {
+  const tree = await fillSetup('4321', '4321');
   assert.equal(stored.settings.hasProfitPassword, true, 'التعيين ما وصلش للمخزَّن');
   assert.ok(!setupForm(tree), 'الصفحة لسه بتطلب تعيين بعد كلمة صحيحة');
   assert.ok(collect(tree).some(n => n.type === 'button' && textOf(n).includes('تغيير كلمة السر')), 'الصفحة ما فتحتش بعد التعيين');

@@ -4,7 +4,7 @@ const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const sumCols = { invoices: ['subtotal', 'discount', 'total'], collections: ['amount'], returns: ['total', 'total_cost'], payments: ['amount'], stock_receipts: ['total_value'], representative_returns: ['total_value'], products: ['current_stock'], stock_movements: ['quantity'] };
+const sumCols = { invoices: ['subtotal', 'discount', 'total'], collections: ['amount'], customer_settlements: ['amount'], returns: ['total', 'total_cost'], payments: ['amount'], expenses: ['amount'], stock_receipts: ['total_value'], representative_returns: ['total_value'], products: ['current_stock'], stock_movements: ['quantity'] };
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const ident = (s) => '"' + s.replaceAll('"', '""') + '"';
 function snapshot(dbFile, files = []) {

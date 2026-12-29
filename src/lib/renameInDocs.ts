@@ -41,6 +41,7 @@ const mapItems = (row: AnyRow, fn: (item: AnyRow) => AnyRow): AnyRow => {
 export type RenameTargets = {
   invoices?: AnyRow[];
   collections?: AnyRow[];
+  customerSettlements?: AnyRow[];
   returns?: AnyRow[];
   stockReceipts?: AnyRow[];
   representativeReturns?: AnyRow[];
@@ -60,6 +61,7 @@ export function renameCustomerInDocs<T extends RenameTargets>(data: T, customerI
     ...data,
     invoices: mapRows(data.invoices as AnyRow[], forCustomer),
     collections: mapRows(data.collections as AnyRow[], forCustomer),
+    customerSettlements: mapRows(data.customerSettlements as AnyRow[], forCustomer),
     returns: mapRows(data.returns as AnyRow[], forCustomer)
   } as T;
 }

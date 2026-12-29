@@ -15,18 +15,20 @@ import NumberInput from '../components/NumberInput';
 import { Pager, usePaged } from '../components/Pager';
 import { readMoney } from '../lib/amounts';
 import { appAlert, appConfirm } from '../lib/dialogs';
+import CustomerSettlementModal from '../components/CustomerSettlementModal';
 
 export default function Customers() {
   const submitWrite = useWriteForm();
   const { data, addCustomer, updateCustomer, deleteCustomer, resolveMoneyMark } = useApp();
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
+  const [showSettlement, setShowSettlement] = useState(false);
   const [editing, setEditing] = useState<Customer | null>(null);
   const [form, setForm] = useState<{ name: string; phone: string; address: string; region: string; notes: string; status: 'active' | 'inactive'; openingBalance: number; openingBalanceDate: string }>({ name: '', phone: '', address: '', region: '', notes: '', status: 'active', openingBalance: 0, openingBalanceDate: '' });
   // ٣٩: الرصيد الافتتاحي بيتبعت للمتجر كنص كما كتبه المحل — `addCustomer`/`updateCustomer`
   // بيحرسوه بـ`guardAmbiguousMoney` وبيرفضوا الفراغ («الفراغ لا يُحفظ صفراً»).
   const [openingBalanceRaw, setOpeningBalanceRaw] = useState<string | null>(null);
-  useUnsavedWork(showForm);
+  useUnsavedWork(showForm || showSettlement);
 
   const filtered = data.customers.filter(c =>
     includesArabic(c.name, search) || includesArabic(c.phone, search) || includesArabic(c.region, search)
@@ -124,9 +126,14 @@ export default function Customers() {
           <h2 className="text-2xl font-bold">العملاء</h2>
           <p className="text-sm text-slate-500">{data.customers.length} عميل</p>
         </div>
-        <button onClick={openAdd} className="flex items-center gap-2 bg-accent-bg text-white px-4 py-2.5 rounded-xl font-medium hover:bg-emerald-600 transition-colors">
-          <Plus className="w-4 h-4" /> إضافة عميل
-        </button>
+        <div className="flex items-center gap-2">
+          <button onClick={() => setShowSettlement(true)} className="flex items-center gap-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 px-4 py-2.5 rounded-xl font-medium hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">
+            تسوية عميل
+          </button>
+          <button onClick={openAdd} className="flex items-center gap-2 bg-accent-bg text-white px-4 py-2.5 rounded-xl font-medium hover:bg-emerald-600 transition-colors">
+            <Plus className="w-4 h-4" /> إضافة عميل
+          </button>
+        </div>
       </div>
 
       <div className="relative max-w-md">
@@ -167,7 +174,7 @@ export default function Customers() {
                   {moneyMarkNodes(allMoneyMarks(data).filter(m => m.table === 'customers' && String(m.id) === String(c.id)), resolveMoneyMark)}
                   {unreadable.total > 0 && (
                     <div className="text-[11px] font-normal text-amber-700 dark:text-amber-400 mt-0.5">
-                      {unreadable.total} مبلغ لا يُقرأ مستبعد من رصيده ({unreadable.invoices} فاتورة، {unreadable.collections} تحصيل، {unreadable.returns} مرتجع) — لم يُحسب صفراً. النطاق: رصيد هذا العميل وحده.
+                      {unreadable.total} مبلغ لا يُقرأ مستبعد من رصيده ({unreadable.invoices} فاتورة، {unreadable.collections} تحصيل، {unreadable.settlements} تسوية عميل، {unreadable.returns} مرتجع) — لم يُحسب صفراً. النطاق: رصيد هذا العميل وحده.
                       <ul className="mt-0.5 space-y-0.5">
                         {unreadable.rows.map(r => (
                           <li key={r.table + r.id} data-unreadable-row={`${r.table}:${r.id}`}>
@@ -212,6 +219,8 @@ export default function Customers() {
       </div>
 
       <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
+
+      {showSettlement && <CustomerSettlementModal onClose={() => setShowSettlement(false)} />}
 
       {showForm && (
         <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4" onClick={() => setShowForm(false)}>

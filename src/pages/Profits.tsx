@@ -332,7 +332,7 @@ export default function Profits() {
           <div className="text-center">
             <KeyRound className="w-12 h-12 text-secondary mx-auto mb-3" />
             <h2 className="text-xl font-bold">تعيين كلمة مرور الأرباح</h2>
-            <p className="text-sm text-slate-500 mt-2">أول فتح — عيّن كلمة مرور لحماية صفحة الأرباح (٨ أحرف على الأقل)</p>
+            <p className="text-sm text-slate-500 mt-2">أول فتح — عيّن كلمة مرور لحماية صفحة الأرباح (٤ أحرف على الأقل)</p>
           </div>
           <input type="password" value={setupPass} onChange={e => setSetupPass(e.target.value)}
             placeholder="كلمة المرور الجديدة" required

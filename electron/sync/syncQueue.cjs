@@ -513,7 +513,7 @@ function customers(database, since) {
 
 /**
  * رصيد العميل بنفس معادلة البرنامج (accounting.getCustomerBalance):
- * افتتاحي + فواتير − تحصيلات − مرتجعات + مسترد.
+ * افتتاحي + فواتير − تحصيلات − تسويات عملاء − مرتجعات + مسترد.
  * المبلغ غير المقروء (نص في عمود رقمي) ما بيتحوّلش لصفر — بيتعدّ ويُسمّى في `unknownRows`.
  */
 function balances(database) {
@@ -527,6 +527,8 @@ function balances(database) {
       (SELECT COALESCE(SUM(${bad('i.total')}),0) FROM invoices i WHERE i.customer_id = c.id) AS invBad,
       (SELECT COALESCE(SUM(${money('col.amount')}),0) FROM collections col WHERE col.customer_id = c.id) AS col,
       (SELECT COALESCE(SUM(${bad('col.amount')}),0) FROM collections col WHERE col.customer_id = c.id) AS colBad,
+      (SELECT COALESCE(SUM(${money('st.amount')}),0) FROM customer_settlements st WHERE st.customer_id = c.id) AS sett,
+      (SELECT COALESCE(SUM(${bad('st.amount')}),0) FROM customer_settlements st WHERE st.customer_id = c.id) AS settBad,
       (SELECT COALESCE(SUM(${money('r.total')}),0) FROM returns r WHERE r.customer_id = c.id AND COALESCE(r.cancelled,0) = 0) AS ret,
       (SELECT COALESCE(SUM(${money('r.refund_amount')}),0) FROM returns r WHERE r.customer_id = c.id AND COALESCE(r.cancelled,0) = 0) AS refund,
       (SELECT COALESCE(SUM(${bad('r.total')}),0) FROM returns r WHERE r.customer_id = c.id AND COALESCE(r.cancelled,0) = 0) AS retBad,
@@ -549,10 +551,10 @@ function balances(database) {
     // PC-034 (قرار ١٤ ديسمبر): رصيد الهاتف كان بيحسب المرتجع **الملغي** (مقاس: ٧٠٠ على البرنامج
     // و٥٠٠ على الهاتف — ١٥٠ مرتجع ملغي + ٥٠ كاش اتدفع ولم يُرَد) وبيتجاهل الكاش المحتجز.
     // المعادلة بقت حرفياً زي `getCustomerBalance`: المرتجعات السارية بس، والكاش المحتجز يتضاف.
-    const balance = Math.round((Number(r.opening) + Number(r.inv) - Number(r.col) - Number(r.ret) + Number(r.refund) + Number(r.kept)) * 100) / 100;
+    const balance = Math.round((Number(r.opening) + Number(r.inv) - Number(r.col) - Number(r.sett || 0) - Number(r.ret) + Number(r.refund) + Number(r.kept)) * 100) / 100;
     return {
       customerId: String(r.id), name: String(r.name || ''), balance,
-      unknownRows: Number(r.invBad) + Number(r.colBad) + Number(r.retBad) + Number(r.openingBad || 0) + Number(r.refundBad || 0) + Number(r.keptBad || 0)
+      unknownRows: Number(r.invBad) + Number(r.colBad) + Number(r.settBad || 0) + Number(r.retBad) + Number(r.openingBad || 0) + Number(r.refundBad || 0) + Number(r.keptBad || 0)
     };
   });
 }

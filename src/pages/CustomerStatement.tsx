@@ -9,7 +9,7 @@ import { appAlert } from '../lib/dialogs';
 import { moneyMarkNodes } from '../components/MoneyMarkList';
 import { allMoneyMarks } from '../lib/moneyMarks';
 import { whyCustomerBalance } from '../lib/whyBalance';
-import { orphanDocumentsForCustomer, orphanCustomerWarning, creditBalanceCause, collectCustomerUnreadableAmounts, invoiceHasUnreadableAmount, returnHasUnreadableAmount, collectionHasUnreadableAmount, sumMoneyRows, countInvoiceUnreadableFields, countReturnUnreadableFields, countCollectionUnreadableFields, documentTotalMismatches, documentMismatchNoteText } from '../lib/accounting';
+import { orphanDocumentsForCustomer, orphanCustomerWarning, creditBalanceCause, collectCustomerUnreadableAmounts, invoiceHasUnreadableAmount, returnHasUnreadableAmount, collectionHasUnreadableAmount, settlementHasUnreadableAmount, sumMoneyRows, countInvoiceUnreadableFields, countReturnUnreadableFields, countCollectionUnreadableFields, countSettlementUnreadableFields, documentTotalMismatches, documentMismatchNoteText } from '../lib/accounting';
 import { toAmount } from '../lib/amounts';
 
 type Mode = 'summary' | 'detailed';
@@ -21,7 +21,7 @@ export default function CustomerStatement() {
   const customer = data.customers.find(c => c.id === id);
 
   const statementUnreadable = useMemo(
-    () => (customer ? collectCustomerUnreadableAmounts(customer, data) : { total: 0, invoices: 0, collections: 0, returns: 0, openingBalanceUnreadable: false, rows: [] as any[] }),
+    () => (customer ? collectCustomerUnreadableAmounts(customer, data) : { total: 0, invoices: 0, collections: 0, settlements: 0, returns: 0, openingBalanceUnreadable: false, rows: [] as any[] }),
     [customer, data]
   );
 
@@ -113,6 +113,19 @@ export default function CustomerStatement() {
       });
     }
 
+    for (const st of (data.customerSettlements || []).filter(s => s.customerId === customer.id)) {
+      const unreadable = settlementHasUnreadableAmount(st);
+      rows.push({
+        date: st.date,
+        desc: 'تسوية عميل' + (st.notes ? ` — ${st.notes}` : '') + (unreadable ? ' — مبلغها غير مقروء' : ''),
+        debit: 0,
+        credit: unreadable ? 0 : st.amount,
+        detail: mode === 'detailed' ? 'خصم من المديونية — ليست تحصيلاً نقدياً' : undefined,
+        sort: st.date + (st.createdAt || ''),
+        ...(unreadable ? { rawCredit: String(st.amount), excluded: true } : {})
+      });
+    }
+
     for (const ret of liveReturns(data.returns).filter(r => r.customerId === customer.id)) {
       const itemsDetail = ret.items.map(it => `${it.productName} (${it.quantity})`).join(' — ');
       const unreadableReturn = returnHasUnreadableAmount(ret);
@@ -178,6 +191,7 @@ export default function CustomerStatement() {
   const creditCause = useMemo(() => creditBalanceCause({
     balance: (statement as any)?.balance ?? 0,
     collections: (data.collections || []).filter((c: any) => c.customerId === id),
+    customerSettlements: (data.customerSettlements || []).filter((s: any) => s.customerId === id),
     invoices: (data.invoices || []).filter((i: any) => i.customerId === id),
     returns: liveReturns(data.returns).filter((r: any) => r.customerId === id)
   }), [data, id, statement]);
@@ -186,7 +200,7 @@ export default function CustomerStatement() {
   // ملخص المديونية لبطاقة كشف الحساب المطبوع: كم أخذ (فواتير + افتتاحي مدين)، كم دفع (تحصيلات + افتتاحي دائن)،
   // كم أرجع (مرتجعات)، كم استُرِدّ له نقداً، والمتبقي عليه فعلياً — نفس رصيد الجدول دائماً
   const totals = useMemo(() => {
-    if (!customer) return { totalDebit: 0, totalCredit: 0, totalReturns: 0, totalRefunds: 0, cashKept: 0, hasOpeningCredit: false, excludedRecords: 0, excludedFields: 0 };
+    if (!customer) return { totalDebit: 0, totalCredit: 0, totalReturns: 0, totalRefunds: 0, totalSettlements: 0, cashKept: 0, hasOpeningCredit: false, excludedRecords: 0, excludedFields: 0 };
     // AG-P2 (tip24): إجماليات الكشف المطبوع تمرّ على نفس قارئ الشاشة — سجل غير مقروء يُستبعد
     // ويُعدّ ويُسمّى، بدل reduce خام يلزق النص في رقم («0150-200100»).
     const invoiceScope = sumMoneyRows(
@@ -198,6 +212,9 @@ export default function CustomerStatement() {
     const collectionScope = sumMoneyRows(
       data.collections.filter(c => c.customerId === customer.id), c => c.amount, collectionHasUnreadableAmount, countCollectionUnreadableFields
     );
+    const settlementScope = sumMoneyRows(
+      (data.customerSettlements || []).filter(s => s.customerId === customer.id), s => s.amount, settlementHasUnreadableAmount, countSettlementUnreadableFields
+    );
     const customerReturns = liveReturns(data.returns).filter(r => r.customerId === customer.id);
     const returnScope = sumMoneyRows(customerReturns, r => r.total, returnHasUnreadableAmount, countReturnUnreadableFields);
     const refundScope = sumMoneyRows(customerReturns, r => r.refundAmount, returnHasUnreadableAmount, countReturnUnreadableFields);
@@ -206,12 +223,13 @@ export default function CustomerStatement() {
       totalCredit: collectionScope.value + openingNegative,
       totalReturns: returnScope.value,
       totalRefunds: refundScope.value,
+      totalSettlements: settlementScope.value,
       // PC-050: الكاش اللي فضل مع العميل بعد إلغاء مرتجع كان غايب من إجماليات الملخص — العميل
       // بيقرا «المتبقي» بلا مكوّن يفسّره.
       cashKept: Math.round(((data.returns || []).filter((r: any) => String(r.customerId) === customer.id).reduce((sum: number, r: any) => sum + cashKeptOf(r), 0)) * 100) / 100,
       hasOpeningCredit: openingNegative > 0,
-      excludedRecords: invoiceScope.excludedRecords + collectionScope.excludedRecords + returnScope.excludedRecords,
-      excludedFields: invoiceScope.excludedFields + collectionScope.excludedFields + returnScope.excludedFields
+      excludedRecords: invoiceScope.excludedRecords + collectionScope.excludedRecords + settlementScope.excludedRecords + returnScope.excludedRecords,
+      excludedFields: invoiceScope.excludedFields + collectionScope.excludedFields + settlementScope.excludedFields + returnScope.excludedFields
     };
   }, [customer, data]);
 
@@ -244,6 +262,7 @@ export default function CustomerStatement() {
       totalCredit: totals.totalCredit,
       totalReturns: totals.totalReturns,
       totalRefunds: totals.totalRefunds,
+      ...(totals.totalSettlements > 0 ? { totalSettlements: totals.totalSettlements } : {}),
       ...(totals.cashKept > 0 ? { cashKept: totals.cashKept } : {}),
       // قرار (١١ ديسمبر): الورق اللي بيخرج للعميل ما يحملش رقم جزئي. العميل اللي شاف ٨٠٠ بيدفع
       // ٨٠٠، والفاتورة المجهولة بتضيع. نفس اللي كشف المندوب بيعمله — الكشف الداخلي ممكن يفضل
@@ -268,7 +287,7 @@ export default function CustomerStatement() {
     // «500.00» وملاحظة إن فيه سجل مستبعد وما حدش يعرف هي أنهي فاتورة. الاسم من نفس القايمة
     // اللي بتولّد العدّ (`collectCustomerUnreadableAmounts`)، والصف نفسه مطبوع فوق بنصه.
     const invoiceNumberById = new Map(data.invoices.map(i => [String(i.id), String(i.number || i.id)]));
-    const fieldLabel = (table: string) => (table === 'collections' ? 'المبلغ' : 'الإجمالي');
+    const fieldLabel = (table: string) => (table === 'collections' || table === 'customerSettlements' ? 'المبلغ' : 'الإجمالي');
     const namedExclusions = statementUnreadable.rows.map(r => {
       const name = r.table === 'invoices' ? (invoiceNumberById.get(r.id) || r.id) : r.id;
       return `${r.label} ${name} — ${fieldLabel(r.table)}: «${r.raw}»`;
@@ -367,6 +386,7 @@ export default function CustomerStatement() {
               if (m.table === 'customers') return String(m.id) === String(customer.id);
               if (m.table === 'invoices') return data.invoices.some(i => String(i.id) === String(m.id) && String(i.customerId) === String(customer.id));
               if (m.table === 'collections') return (data.collections || []).some(c => String(c.id) === String(m.id) && String(c.customerId) === String(customer.id));
+              if (m.table === 'customerSettlements') return (data.customerSettlements || []).some(s => String(s.id) === String(m.id) && String(s.customerId) === String(customer.id));
               if (m.table === 'returns') return (data.returns || []).some(r => String(r.id) === String(m.id) && String(r.customerId) === String(customer.id));
               return false;
             }), resolveMoneyMark)}
@@ -432,7 +452,7 @@ export default function CustomerStatement() {
             مش محسوم — فيه {statementUnreadable.total} مستند قيمته غير معروفة، والأرقام دي للمعروف بس
           </p>
           <p className="text-amber-700 dark:text-amber-400 text-xs mt-1">
-            النطاق: رصيد هذا العميل وحده — {statementUnreadable.invoices} فاتورة، {statementUnreadable.collections} تحصيل، {statementUnreadable.returns} مرتجع
+            النطاق: رصيد هذا العميل وحده — {statementUnreadable.invoices} فاتورة، {statementUnreadable.collections} تحصيل، {statementUnreadable.settlements} تسوية عميل، {statementUnreadable.returns} مرتجع
             {statementUnreadable.openingBalanceUnreadable ? '، ورصيد افتتاحي غير مقروء' : ''}.
           </p>
           <ul className="text-amber-700 dark:text-amber-400 text-xs mt-1 space-y-0.5">

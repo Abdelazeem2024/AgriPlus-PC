@@ -76,6 +76,17 @@ export const collections = sqliteTable('collections', {
   createdAt: text('created_at').notNull()
 });
 
+export const customerSettlements = sqliteTable('customer_settlements', {
+  id: text('id').primaryKey(),
+  customerId: text('customer_id').notNull(),
+  customerName: text('customer_name').notNull(),
+  amount: real('amount').notNull(),
+  date: text('date').notNull(),
+  notes: text('notes').default(''),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').default('')
+});
+
 export const returns = sqliteTable('returns', {
   id: text('id').primaryKey(),
   invoiceId: text('invoice_id').default(''),

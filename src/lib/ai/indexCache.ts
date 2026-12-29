@@ -13,6 +13,7 @@ import type {
   Product,
   Invoice,
   Collection,
+  CustomerSettlement,
   Return,
   StockReceipt,
   Payment,
@@ -61,8 +62,10 @@ export interface AIIndex {
   invoicesById: Map<string, Invoice>;
   invoicesByCustomerId: Map<string, Invoice[]>;
   collectionsByCustomerId: Map<string, Collection[]>;
+  settlementsByCustomerId: Map<string, CustomerSettlement[]>;
   returnsByCustomerId: Map<string, Return[]>;
   customerLastCollectionDate: Map<string, string>;
+  customerLastSettlementDate: Map<string, string>;
   customerLastInvoiceDate: Map<string, string>;
   productLastSaleDate: Map<string, string>;
   repReceiptsByRepId: Map<string, StockReceipt[]>;
@@ -150,6 +153,7 @@ function computeFingerprint(data: AppData): string {
   // من نسخة قديمة — بنقراه زي ما هو عشان تغيّره يجدّد الفهرس (زي باقي الحقول غير المُعرَّفة هنا).
   for (const i of invoices) push([i.id, i.number, i.customerId, i.customerName, i.date, i.total, i.subtotal, i.discount, (i as any).paidAmount, (i as any).dataDamaged === true, itemsFingerprint(i.items)]);
   for (const c of data.collections || []) push([c.id, c.customerId, c.date, c.amount, c.invoiceId]);
+  for (const s of data.customerSettlements || []) push([s.id, s.customerId, s.date, s.amount, s.notes]);
   // C: إلغاء المرتجع والكاش اللي ما رجعش بيغيّروا الرصيد والربح —
   // كانوا برّه البصمة فالفهرس القديم يفضل يجاوب برقم قبل الإلغاء.
   for (const r of data.returns || []) push([r.id, r.invoiceId, r.customerId, r.date, r.total, (r as any).refundAmount, (r as any).totalCost, (r as any).costUnknown === true, (r as any).dataDamaged === true, (r as any).cancelled === true, (r as any).cancelledAt, (r as any).cancelReason, (r as any).cashNotReturned, itemsFingerprint((r as any).items)]);
@@ -268,6 +272,17 @@ export function getOrBuildAIIndex(data: AppData): AIIndex {
     }
   }
 
+  const settlementsByCustomerId = new Map<string, CustomerSettlement[]>();
+  const customerLastSettlementDate = new Map<string, string>();
+  for (const st of data.customerSettlements || []) {
+    if (!st.customerId) continue;
+    let arr = settlementsByCustomerId.get(st.customerId);
+    if (!arr) { arr = []; settlementsByCustomerId.set(st.customerId, arr); }
+    arr.push(st);
+    const prevDate = customerLastSettlementDate.get(st.customerId);
+    if (!prevDate || st.date > prevDate) customerLastSettlementDate.set(st.customerId, st.date);
+  }
+
   const returnsByCustomerId = new Map<string, Return[]>();
   for (const ret of data.returns || []) {
     if (!ret.customerId) continue;
@@ -328,8 +343,10 @@ export function getOrBuildAIIndex(data: AppData): AIIndex {
     invoicesById,
     invoicesByCustomerId,
     collectionsByCustomerId,
+    settlementsByCustomerId,
     returnsByCustomerId,
     customerLastCollectionDate,
+    customerLastSettlementDate,
     customerLastInvoiceDate,
     productLastSaleDate,
     repReceiptsByRepId,

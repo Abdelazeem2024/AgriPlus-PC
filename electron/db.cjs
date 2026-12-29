@@ -217,6 +217,17 @@ function ensureBaseTables(database) {
       sync_op_id TEXT DEFAULT ''
     );
 
+    CREATE TABLE IF NOT EXISTS customer_settlements (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL,
+      customer_name TEXT NOT NULL,
+      amount REAL NOT NULL,
+      date TEXT NOT NULL,
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT DEFAULT ''
+    );
+
     CREATE TABLE IF NOT EXISTS returns (
       id TEXT PRIMARY KEY,
       invoice_id TEXT DEFAULT '',
@@ -839,6 +850,8 @@ function applySchemaAndMigrations(database) {
       CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(date);
       CREATE INDEX IF NOT EXISTS idx_stock_receipts_date ON stock_receipts(date);
       CREATE INDEX IF NOT EXISTS idx_collections_invoice ON collections(invoice_id);
+      CREATE INDEX IF NOT EXISTS idx_customer_settlements_date ON customer_settlements(date);
+      CREATE INDEX IF NOT EXISTS idx_customer_settlements_customer ON customer_settlements(customer_id);
       CREATE INDEX IF NOT EXISTS idx_returns_invoice ON returns(invoice_id);
       CREATE INDEX IF NOT EXISTS idx_payments_receipt ON payments(stock_receipt_id);
       CREATE INDEX IF NOT EXISTS idx_customers_rep ON customers(representative_id);
@@ -1114,6 +1127,7 @@ const MONEY_ROW_FIELDS = {
   products: ['purchasePrice', 'salePrice'],
   invoices: ['subtotal', 'discount', 'total'],
   collections: ['amount'],
+  customerSettlements: ['amount'],
   returns: ['total', 'totalCost', 'refundAmount'],
   stockReceipts: ['totalValue', 'paidAmount'],
   representativeReturns: ['totalValue', 'paidAmount'],
@@ -1204,6 +1218,7 @@ function normalizeLoadedAmounts(d) {
     inv.total = numKeepAmbiguous(inv.total);
   }
   for (const c of d.collections || []) c.amount = numKeepAmbiguous(c.amount);
+  for (const st of d.customerSettlements || []) st.amount = numKeepAmbiguous(st.amount);
   for (const r of d.returns || []) {
     // tip30: `total` الغائب (NULL) يفضل غائباً — `numKeepAmbiguous(null)` بيرجّع صفراً، فمرتجع
     // إجماليه مش مخزَّن كان بيخصم صفراً من الأرباح بلا سطر ولا تحذير (مقاس: ٣٠٠ ⇒ قيمة المرتجعات
@@ -1723,7 +1738,7 @@ function licenseWriteRefusal(data) {
   // PC-002 (قرار ١٤ ديسمبر): «ترخيص فقط» كان بيرجع **نجاح** حتى لو الحمولة فيها بيانات محل —
   // فالكاشير يشوف «اتحفظت» والفاتورة تعيش في الذاكرة وتختفي بعد إعادة التشغيل. النجاح بقى
   // مسموح **لحمولة الترخيص لوحدها**؛ أي بيانات محل معاها ⇒ رفض صريح.
-  const BUSINESS_KEYS = ['invoices', 'collections', 'returns', 'stockReceipts', 'representativeReturns', 'customers', 'products', 'inventoryLayers', 'payments', 'stockMovements', 'openingInventoryDocs', 'openingInventoryAdjustments', 'expenses'];
+  const BUSINESS_KEYS = ['invoices', 'collections', 'customerSettlements', 'returns', 'stockReceipts', 'representativeReturns', 'customers', 'products', 'inventoryLayers', 'payments', 'stockMovements', 'openingInventoryDocs', 'openingInventoryAdjustments', 'expenses'];
   const hasBusinessData = !!data && BUSINESS_KEYS.some((k) => Array.isArray(data[k]) && data[k].length > 0);
   try {
     // ١٥ ديسمبر: نفس عيب صف الترخيص في مسار «حفظ الترخيص لوحده» (وضع قراءة فقط) — الكتابة
@@ -1859,6 +1874,7 @@ function staleRevisionRefusal(data, options = {}) {
 const IMPORT_LINK_CHECKS = [
   { table: 'collections', sqlTable: 'collections', column: 'invoice_id', field: 'invoiceId', parent: 'invoices', parentSql: 'invoices', label: 'التحصيلات' },
   { table: 'collections', sqlTable: 'collections', column: 'customer_id', field: 'customerId', parent: 'customers', parentSql: 'customers', label: 'التحصيلات' },
+  { table: 'customerSettlements', sqlTable: 'customer_settlements', column: 'customer_id', field: 'customerId', parent: 'customers', parentSql: 'customers', label: 'تسويات العملاء' },
   { table: 'returns', sqlTable: 'returns', column: 'invoice_id', field: 'invoiceId', parent: 'invoices', parentSql: 'invoices', label: 'المرتجعات' },
   { table: 'returns', sqlTable: 'returns', column: 'customer_id', field: 'customerId', parent: 'customers', parentSql: 'customers', label: 'المرتجعات' },
   { table: 'payments', sqlTable: 'payments', column: 'stock_receipt_id', field: 'stockReceiptId', parent: 'stockReceipts', parentSql: 'stock_receipts', label: 'الدفعات' },
@@ -1949,6 +1965,7 @@ const IMPORT_COMPARE_TABLES = [
   { key: 'products', sqlTable: 'products', label: 'الأصناف' },
   { key: 'invoices', sqlTable: 'invoices', label: 'الفواتير' },
   { key: 'collections', sqlTable: 'collections', label: 'التحصيلات' },
+  { key: 'customerSettlements', sqlTable: 'customer_settlements', label: 'تسويات العملاء' },
   { key: 'returns', sqlTable: 'returns', label: 'المرتجعات' },
   { key: 'stockReceipts', sqlTable: 'stock_receipts', label: 'الاستلامات' },
   { key: 'representativeReturns', sqlTable: 'representative_returns', label: 'مرتجعات المندوبين' },
@@ -2446,7 +2463,7 @@ function loadAllDataInner(options = {}) {
       );
     } catch { /* الشاشة الآمنة تعمل حتى لو تعذّرت قراءة التفضيلات */ }
     return {
-      customers: [], representatives: [], products: [], invoices: [], collections: [], returns: [],
+      customers: [], representatives: [], products: [], invoices: [], collections: [], customerSettlements: [], returns: [],
       stockReceipts: [], representativeReturns: [], payments: [], expenses: [], stockMovements: [],
       inventoryLayers: [], openingInventoryDocs: [], openingInventoryAdjustments: [],
       settings: settingsSafe, license: licenseSafe, auditLogs: [], trialStart: trialStartSafe,
@@ -2603,6 +2620,12 @@ function loadAllDataInner(options = {}) {
     invoiceId: r.invoice_id || undefined,
     date: r.date, notes: r.notes || '', createdAt: r.created_at,
     ...(r.sync_op_id ? { syncOpId: r.sync_op_id } : {})
+  }));
+
+  const customerSettlements = database.prepare('SELECT * FROM customer_settlements ORDER BY date DESC').all().map(r => ({
+    id: r.id, customerId: r.customer_id, customerName: r.customer_name, amount: r.amount,
+    date: r.date, notes: r.notes || '', createdAt: r.created_at,
+    ...(r.updated_at ? { updatedAt: r.updated_at } : {})
   }));
 
   const returns = database.prepare('SELECT * FROM returns ORDER BY date DESC').all().map(r => {
@@ -2892,7 +2915,7 @@ function loadAllDataInner(options = {}) {
     externalModification: (dbSealStatus && dbSealStatus.known && dbSealStatus.match === false)
       ? { detected: true, at: String(dbSealStatus.at || ''), expected: String(dbSealStatus.expected || ''), actual: String(dbSealStatus.actual || ''), ...sealPendingInfo(dbSealStatus) }
       : null,
-    customers, representatives, products, invoices, collections, returns,
+    customers, representatives, products, invoices, collections, customerSettlements, returns,
     stockReceipts, representativeReturns, payments, expenses, stockMovements,
     inventoryLayers, openingInventoryDocs, openingInventoryAdjustments,
     settings, license, auditLogs, trialStart,
@@ -2966,13 +2989,13 @@ function findMissingSaveTables(data) {
 // الحذف لكل جدول على حدة بطلب صريح، والحركات والتدقيق جدولان للإضافة فقط.
 const APPEND_ONLY_TABLES = ['stockMovements', 'auditLogs'];
 const REPLACEABLE_TABLES = [
-  'customers', 'representatives', 'products', 'invoices', 'collections', 'returns',
+  'customers', 'representatives', 'products', 'invoices', 'collections', 'customerSettlements', 'returns',
   'stockReceipts', 'representativeReturns', 'payments', 'inventoryLayers',
   'openingInventoryDocs', 'openingInventoryAdjustments', 'expenses'
 ];
 const ROW_REQUIRED_FIELDS = {
   customers: ['id', 'createdAt'], representatives: ['id', 'createdAt'], products: ['id', 'createdAt'],
-  invoices: ['id', 'createdAt'], collections: ['id', 'createdAt'], returns: ['id', 'createdAt'],
+  invoices: ['id', 'createdAt'], collections: ['id', 'createdAt'], customerSettlements: ['id', 'createdAt'], returns: ['id', 'createdAt'],
   stockReceipts: ['id', 'createdAt'], representativeReturns: ['id', 'createdAt'], payments: ['id', 'createdAt'], expenses: ['id', 'createdAt'],
   inventoryLayers: ['id'], openingInventoryDocs: ['id', 'createdAt'], openingInventoryAdjustments: ['id', 'createdAt'],
   stockMovements: ['id'], auditLogs: ['id', 'timestamp']
@@ -2995,7 +3018,7 @@ function rowDescriptor(table, row) {
     return 'المصروف' + (row && row.category ? ' «' + row.category + '»' : '');
   }
   const kind = {
-    customers: 'العميل', products: 'الصنف', representatives: 'المندوب', collections: 'التحصيل',
+    customers: 'العميل', products: 'الصنف', representatives: 'المندوب', collections: 'التحصيل', customerSettlements: 'تسوية العميل',
     returns: 'المرتجع', stockReceipts: 'استلام البضاعة', representativeReturns: 'مرتجع المندوب',
     payments: 'دفعة المندوب', expenses: 'المصروف', stockMovements: 'حركة المخزون', auditLogs: 'سجل التدقيق',
     inventoryLayers: 'طبقة المخزون', openingInventoryDocs: 'مستند الجرد', openingInventoryAdjustments: 'تسوية الجرد'
@@ -3006,7 +3029,7 @@ function rowDescriptor(table, row) {
 /** أسماء الجداول كما يقرأها صاحب المحل، لا كما تُسمّى في القاعدة. */
 const TABLE_LABELS = {
   customers: 'العملاء', representatives: 'المناديب', products: 'الأصناف', invoices: 'الفواتير',
-  collections: 'التحصيلات', returns: 'المرتجعات', stockReceipts: 'استلامات البضاعة',
+  collections: 'التحصيلات', customerSettlements: 'تسويات العملاء', returns: 'المرتجعات', stockReceipts: 'استلامات البضاعة',
   representativeReturns: 'مرتجعات المناديب', payments: 'دفعات المناديب', expenses: 'المصروفات', inventoryLayers: 'طبقات المخزون',
   openingInventoryDocs: 'مستندات الجرد الافتتاحي', openingInventoryAdjustments: 'تسويات الجرد الافتتاحي',
   stockMovements: 'حركات المخزون', auditLogs: 'سجل التدقيق'
@@ -3014,7 +3037,7 @@ const TABLE_LABELS = {
 function tableLabel(table) { return TABLE_LABELS[table] || table; }
 const IMPORT_SECTION_LABELS = {
   customers: 'العملاء', representatives: 'المناديب', products: 'الأصناف', invoices: 'الفواتير',
-  collections: 'التحصيلات', returns: 'مرتجعات العملاء', stockReceipts: 'استلامات المخزون',
+  collections: 'التحصيلات', customerSettlements: 'تسويات العملاء', returns: 'مرتجعات العملاء', stockReceipts: 'استلامات المخزون',
   representativeReturns: 'مرتجعات المناديب', payments: 'دفعات المناديب', expenses: 'المصروفات',
   stockMovements: 'حركات المخزون', inventoryLayers: 'طبقات المخزون', auditLogs: 'سجل التدقيق',
   openingInventoryDocs: 'مستندات أول المدة', openingInventoryAdjustments: 'تسويات أول المدة',
@@ -3103,6 +3126,7 @@ const STORED_TABLE_COLUMNS = {
   products: ['id', 'created_at', 'updated_at', 'sync_op_id'],
   invoices: ['id', 'created_at', 'updated_at', 'number', 'items_json', 'date', 'customer_name', 'sync_op_id'],
   collections: ['id', 'created_at', 'amount', 'sync_op_id'],
+  customerSettlements: ['id', 'created_at', 'amount'],
   returns: ['id', 'created_at', 'sync_op_id'],
   stockReceipts: ['id', 'created_at'],
   representativeReturns: ['id', 'created_at'],
@@ -3121,7 +3145,7 @@ const STORED_TABLE_COLUMNS = {
  */
 const TABLE_SHOP_LABELS = {
   customers: 'عملاء', representatives: 'مندوبين', products: 'أصناف', invoices: 'فواتير',
-  collections: 'تحصيلات', returns: 'مرتجعات', stockReceipts: 'توريدات مخزون',
+  collections: 'تحصيلات', customerSettlements: 'تسويات عملاء', returns: 'مرتجعات', stockReceipts: 'توريدات مخزون',
   representativeReturns: 'مرتجعات مندوبين', payments: 'مدفوعات', expenses: 'مصروفات', inventoryLayers: 'طبقات مخزون',
   openingInventoryDocs: 'مستندات جرد افتتاحي', openingInventoryAdjustments: 'تسويات جرد افتتاحي'
 };
@@ -3198,6 +3222,7 @@ const REF_LABELS = {
   openingInventoryDocs: { one: 'مستند أول المدة', two: 'مستند أول المدة', few: 'مستندات أول المدة', many: 'مستند أول المدة' },
   inventoryLayers: { one: 'طبقة مخزون', two: 'طبقة مخزون', few: 'طبقات مخزون', many: 'طبقة مخزون' },
   collections: { one: 'تحصيل', two: 'تحصيلين', few: 'تحصيلات', many: 'تحصيل' },
+  customerSettlements: { one: 'تسوية عميل', two: 'تسويتا عميل', few: 'تسويات عملاء', many: 'تسوية عميل' },
   payments: { one: 'دفعة', two: 'دفعتين', few: 'دفعات', many: 'دفعة' }
 };
 
@@ -3238,7 +3263,7 @@ function productReferenceCounts(data, ids) {
 function customerReferenceCounts(data, database, ids) {
   const set = new Set(ids);
   const counts = {};
-  for (const key of ['invoices', 'collections', 'returns']) {
+  for (const key of ['invoices', 'collections', 'customerSettlements', 'returns']) {
     counts[key] = (Array.isArray(data[key]) ? data[key] : []).filter((r) => r && set.has(String(r.customerId))).length;
   }
   const balances = [];
@@ -3378,7 +3403,7 @@ function validateSavePayload(data, options = {}) {
   const fieldToColumn = { createdAt: 'created_at', updatedAt: 'updated_at', timestamp: 'timestamp' };
   // D5: المصروفات ليست في SAVE_PAYLOAD_TABLES (غيابها لا يرفض الحفظ)، لكن صفوفها
   // الحاضرة تخضع لنفس فحص الصفوف — كانت تمرّ بلا أي فحص حتى تصطدم بعمود NOT NULL.
-  for (const table of [...SAVE_PAYLOAD_TABLES, 'expenses']) {
+  for (const table of [...SAVE_PAYLOAD_TABLES, 'expenses', 'customerSettlements']) {
     if (!Array.isArray(data[table])) continue;
     const required = ROW_REQUIRED_FIELDS[table] || ['id'];
     const seen = new Set();
@@ -3553,7 +3578,7 @@ function validateSavePayload(data, options = {}) {
   // ولم يتغيّر لا يقفل المحل (AG-P1-12ح): يُبلَّغ تحذيراً ويبقى كما هو حتى يُصلَح.
   // حقول «المجهول» المقصودة (تكلفة طبقة، totalValue، سعر شراء، رصيد افتتاحي، إجمالي
   // فاتورة نصي محفوظ) ليست هنا: غيابها/نصها معنى مسمّى في باقي البرنامج، لا صفر صامت.
-  for (const table of ['collections', 'payments', 'expenses']) {
+  for (const table of ['collections', 'customerSettlements', 'payments', 'expenses']) {
     const rowsIn = (Array.isArray(data[table]) ? data[table] : []).filter((r) => r && typeof r === 'object');
     for (const row of rowsIn) {
       const raw = row.amount;
@@ -3881,7 +3906,7 @@ function saveAllDataInner(data, options = {}) {
   const validationReplaceTables = streamChunk && Array.isArray(options.streamReplaceTables)
     ? options.streamReplaceTables : replaceTables;
 
-  const deltaOnlyIds = deltaSave ? Object.fromEntries([...SAVE_PAYLOAD_TABLES, 'expenses'].map((t) => [t, (Array.isArray(data[t]) ? data[t] : []).map((r) => String(r && r.id))])) : null;
+  const deltaOnlyIds = deltaSave ? Object.fromEntries([...SAVE_PAYLOAD_TABLES, 'expenses', 'customerSettlements'].map((t) => [t, (Array.isArray(data[t]) ? data[t] : []).map((r) => String(r && r.id))])) : null;
   const storedRows = loadStoredRows(initDatabase(), deltaOnlyIds);
   // سجل المخزون: القيم المخزَّنة قبل الحفظ، لقياس الفرق وتسجيله حركة (بدون تغيير أي رقم).
   const previousStockRows = (() => {
@@ -3934,6 +3959,7 @@ function saveAllDataInner(data, options = {}) {
     ['products', 'DELETE FROM products'],
     ['invoices', 'DELETE FROM invoices'],
     ['collections', 'DELETE FROM collections'],
+    ['customerSettlements', 'DELETE FROM customer_settlements'],
     ['returns', 'DELETE FROM returns'],
     ['stockReceipts', 'DELETE FROM stock_receipts'],
     ['representativeReturns', 'DELETE FROM representative_returns'],
@@ -3953,6 +3979,7 @@ function saveAllDataInner(data, options = {}) {
     // الرقم يُكتب كما وصل: لا trim ولا تصحيح تلقائي — الرقم مطبوع على الورق وفي ملف الضرائب.
     invoices: (data.invoices || []).map((inv) => ({ ...inv, number: String(inv.number === null || inv.number === undefined ? '' : inv.number), date: inv.date || saveDate })),
     collections: data.collections || [],
+    customerSettlements: data.customerSettlements || [],
     returns: data.returns || [],
     stockReceipts: data.stockReceipts || [],
     representativeReturns: data.representativeReturns || [],
@@ -4282,6 +4309,14 @@ function saveAllDataInner(data, options = {}) {
       });
     }
 
+    const insSett = database.prepare(`INSERT INTO customer_settlements (id,customer_id,customer_name,amount,date,notes,created_at,updated_at) VALUES (@id,@customerId,@customerName,@amount,@date,@notes,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id, customer_name=excluded.customer_name, amount=excluded.amount, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at`);
+    for (const st of rows.customerSettlements) {
+      insSett.run({
+        id: st.id, customerId: st.customerId || '', customerName: st.customerName || '', amount: st.amount,
+        date: st.date || saveDate, notes: st.notes || '', createdAt: st.createdAt || saveNow, updatedAt: st.updatedAt || ''
+      });
+    }
+
     const insRet = database.prepare(`INSERT INTO returns (id,invoice_id,customer_id,customer_name,items_json,total,total_cost,cost_unknown,refund_amount,discount,date,notes,created_at,sync_op_id) VALUES (@id,@invoiceId,@customerId,@customerName,@itemsJson,@total,@totalCost,@costUnknown,@refundAmount,@discount,@date,@notes,@createdAt,@syncOpId) ON CONFLICT(id) DO UPDATE SET invoice_id=excluded.invoice_id, customer_id=excluded.customer_id, customer_name=excluded.customer_name, items_json=excluded.items_json, total=excluded.total, total_cost=excluded.total_cost, cost_unknown=excluded.cost_unknown, refund_amount=excluded.refund_amount, discount=excluded.discount, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, sync_op_id=excluded.sync_op_id`);
     for (const r of rows.returns) {
       insRet.run({
@@ -4433,7 +4468,7 @@ function saveAllDataInner(data, options = {}) {
     // AGP-156 (مقاس المشرف ١٥ ديسمبر، وتوسيع ١٦ ديسمبر): **كل** فرع في الحفظ كان بياخد السر من
     // الحمولة — `profitPassword` نصاً أو `settingsPasswordHash` هاشاً — بلا كلمة قديمة وبلا طول
     // أدنى، فكل حراسة `setProfitPassword` كانت بتتلف من الباب الجانبي. القاعدة: السر ما بيتغيّرش
-    // إلا بتعيين صريح (`setProfitPassword` بيتحقق من القديمة ويشترط ٨ أحرف ويرفض ١٢٣٤)، أو تعيين
+    // إلا بتعيين صريح (`setProfitPassword` بيتحقق من القديمة ويشترط ٤ أحرف ويرفض ١٢٣٤)، أو تعيين
     // أول لما مفيش سر مخزَّن (أو المخزَّن هو الافتراضي القديم — مش سر حقيقي). أي حفظ عادي جاي
     // بسر أو هاش والمخزَّن سر حقيقي ⇒ العمود ما بيتلمسش، والحفظ بيكمّل باقي الإعدادات.
     const storedPwdRow = database.prepare('SELECT profit_password AS v FROM settings WHERE id = 1').get();
@@ -4680,12 +4715,12 @@ function saveAllDataInner(data, options = {}) {
     // commit or neither does (previously upserts committed, then deletes could fail).
     if (options && options.__deltaDeleteIds && typeof options.__deltaDeleteIds === 'object') {
       const DELTA_SQL = { customers:'customers', representatives:'representatives', products:'products',
-        invoices:'invoices', collections:'collections', returns:'returns', stockReceipts:'stock_receipts',
+        invoices:'invoices', collections:'collections', customerSettlements:'customer_settlements', returns:'returns', stockReceipts:'stock_receipts',
         representativeReturns:'representative_returns', payments:'payments', expenses:'expenses',
         inventoryLayers:'inventory_layers', openingInventoryDocs:'opening_inventory_docs',
         openingInventoryAdjustments:'opening_inventory_adjustments', stockMovements:'stock_movements', auditLogs:'audit_logs' };
       // Documents before masters so same-save cascades do not trip reference checks mid-tx.
-      const order = ['collections','returns','payments','representativeReturns','stockReceipts','invoices',
+      const order = ['collections','customerSettlements','returns','payments','representativeReturns','stockReceipts','invoices',
         'expenses','inventoryLayers','openingInventoryAdjustments','openingInventoryDocs','stockMovements','auditLogs',
         'customers','representatives','products'];
       for (const t of order) {
@@ -4889,7 +4924,7 @@ function saveAllDataInner(data, options = {}) {
 // الرقم القديم موجود هنا **للترحيل فقط**: بنستخدمه عشان نعرف إن المخزَّن هو الافتراضي القديم،
 // فنرفضه ونطلب تعيين. ما بيتزرعش في قاعدة جديدة، وما بيفتحش أي صفحة، وما بيتحققش منه كدخول.
 const LEGACY_DEFAULT_PASSWORD = '1234';
-const MIN_PROFIT_PASSWORD_LENGTH = 8;
+const MIN_PROFIT_PASSWORD_LENGTH = 4; // قرار المالك ٢٩ ديسمبر: ٤ خانات حد أدنى (و«1234» الافتراضية القديمة تفضل مرفوضة)
 
 /** المخزَّن هو الافتراضي القديم (نص أو مجزَّأ)؟ ⇒ يُقرأ «لسه ما اتعيّنتش». */
 function isLegacyDefaultStored(stored) {
@@ -4943,7 +4978,7 @@ function clearProfitPasswordFailures(database) {
  */
 const DELTA_SQL_TABLES = {
   customers: 'customers', representatives: 'representatives', products: 'products',
-  invoices: 'invoices', collections: 'collections', returns: 'returns',
+  invoices: 'invoices', collections: 'collections', customerSettlements: 'customer_settlements', returns: 'returns',
   stockReceipts: 'stock_receipts', representativeReturns: 'representative_returns',
   payments: 'payments', expenses: 'expenses', inventoryLayers: 'inventory_layers',
   openingInventoryDocs: 'opening_inventory_docs', openingInventoryAdjustments: 'opening_inventory_adjustments',
@@ -5009,6 +5044,7 @@ function saveDeltaData(payload, options = {}) {
     ['products', 'stock_movements', 'product_id', 'حركة مخزون', 'stockMovements'],
     ['customers', 'invoices', 'customer_id', 'فاتورة', 'invoices'],
     ['customers', 'collections', 'customer_id', 'تحصيل', 'collections'],
+    ['customers', 'customer_settlements', 'customer_id', 'تسوية عميل', 'customerSettlements'],
     ['customers', 'returns', 'customer_id', 'مرتجع', 'returns'],
     ['representatives', 'stock_receipts', 'representative_id', 'توريد مخزون', 'stockReceipts'],
     ['representatives', 'representative_returns', 'representative_id', 'مرتجع مندوب', 'representativeReturns'],
@@ -5061,7 +5097,7 @@ function saveDeltaData(payload, options = {}) {
     }
   }
   const refFields = [
-    ['invoices','customerId','customers'],['collections','customerId','customers'],
+    ['invoices','customerId','customers'],['collections','customerId','customers'],['customerSettlements','customerId','customers'],
     ['returns','customerId','customers'],['returns','invoiceId','invoices'],
     ['stockReceipts','representativeId','representatives'],['representativeReturns','representativeId','representatives'],
     ['payments','representativeId','representatives'],['payments','stockReceiptId','stockReceipts'],
@@ -5597,7 +5633,7 @@ async function clearAllDataVerified(password, opts = {}) {
   const tx = database.transaction(() => {
     database.exec(`
       DELETE FROM customers; DELETE FROM representatives; DELETE FROM products;
-      DELETE FROM invoices; DELETE FROM collections; DELETE FROM returns;
+      DELETE FROM invoices; DELETE FROM collections; DELETE FROM customer_settlements; DELETE FROM returns;
       DELETE FROM stock_receipts; DELETE FROM representative_returns; DELETE FROM payments; DELETE FROM expenses;
       DELETE FROM stock_movements; DELETE FROM inventory_layers;
       DELETE FROM opening_inventory_docs; DELETE FROM opening_inventory_adjustments;
@@ -6103,7 +6139,7 @@ const jsonStream = require('./jsonStream.cjs');
 const fifoMod = require('./fifo.cjs');
 
 const EXPORT_ARRAY_SECTIONS = [
-  'appliedSyncOpIds', 'auditLogs', 'collections', 'customers',
+  'appliedSyncOpIds', 'auditLogs', 'collections', 'customerSettlements', 'customers',
   'damagedDocuments', 'damagedInvoiceIds', 'damagedJsonCells',
   'duplicateNumberIds', 'expenses', 'inventoryLayers', 'invoices',
   'moneyMarks', 'openingInventoryAdjustments', 'openingInventoryDocs',
@@ -6378,6 +6414,15 @@ function* exportSectionRows(database, ctx, section) {
           id: r.id, customerId: r.customer_id, customerName: r.customer_name, amount: r.amount,
           invoiceId: r.invoice_id || undefined, date: r.date, notes: r.notes || '', createdAt: r.created_at,
           ...(r.sync_op_id ? { syncOpId: r.sync_op_id } : {})
+        });
+      }
+      return;
+    case 'customerSettlements':
+      for (const r of iterate('SELECT * FROM customer_settlements ORDER BY date DESC')) {
+        yield finish({
+          id: r.id, customerId: r.customer_id, customerName: r.customer_name, amount: r.amount,
+          date: r.date, notes: r.notes || '', createdAt: r.created_at,
+          ...(r.updated_at ? { updatedAt: r.updated_at } : {})
         });
       }
       return;
@@ -6835,7 +6880,7 @@ function exportJsonToFile(destPath, options = {}) {
 // الغائب ≠ []: الغائب يُبقي جدول الجهاز، و[] الصريحة تستبدل بفارغ.
 // قسم مجهول يُسمّى في التحذيرات ولا يُطبَّق ولا يضيع صامتًا.
 const IMPORT_OPTIONAL_ARRAYS = [
-  'representatives', 'collections', 'returns', 'stockReceipts',
+  'representatives', 'collections', 'customerSettlements', 'returns', 'stockReceipts',
   'representativeReturns', 'payments', 'expenses', 'stockMovements', 'inventoryLayers',
   'auditLogs', 'openingInventoryDocs', 'openingInventoryAdjustments'
 ];
@@ -6850,7 +6895,7 @@ const IMPORT_KNOWN_VALUE_KEYS = new Set([
 ]);
 const IMPORT_SECTION_SQL = {
   customers: 'customers', representatives: 'representatives', products: 'products',
-  invoices: 'invoices', collections: 'collections', returns: 'returns',
+  invoices: 'invoices', collections: 'collections', customerSettlements: 'customer_settlements', returns: 'returns',
   stockReceipts: 'stock_receipts', representativeReturns: 'representative_returns',
   payments: 'payments', expenses: 'expenses', stockMovements: 'stock_movements',
   inventoryLayers: 'inventory_layers', openingInventoryDocs: 'opening_inventory_docs',
@@ -7316,6 +7361,7 @@ function validateStagedImport(stage, options = {}) {
       ['invoices', 'فاتورة', ['subtotal', 'discount', 'total', 'paidAmount'], ['quantity', 'unitPrice', 'total', 'costAtSale']],
       ['returns', 'مرتجع', ['total', 'totalCost', 'refundAmount'], ['quantity', 'unitPrice', 'total', 'costAtSale']],
       ['collections', 'تحصيل', ['amount'], null],
+      ['customerSettlements', 'تسوية عميل', ['amount'], null],
       ['products', 'صنف', ['purchasePrice', 'salePrice', 'minStock'], null],
       ['stockReceipts', 'استلام', ['totalValue', 'paidAmount'], ['quantity', 'unitCost']],
       ['representativeReturns', 'مرتجع مندوب', ['totalValue', 'paidAmount'], ['quantity', 'unitPrice', 'unitCost']],
@@ -7359,7 +7405,7 @@ function validateStagedImport(stage, options = {}) {
       const d = new Date(t + 'T00:00:00Z');
       return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === t;
     };
-    const docTables = [['invoices', 'فاتورة', 'date'], ['returns', 'مرتجع', 'date'], ['collections', 'تحصيل', 'date'],
+    const docTables = [['invoices', 'فاتورة', 'date'], ['returns', 'مرتجع', 'date'], ['collections', 'تحصيل', 'date'], ['customerSettlements', 'تسوية عميل', 'date'],
       ['stockReceipts', 'استلام', 'date'], ['representativeReturns', 'مرتجع مندوب', 'date'], ['payments', 'دفعة', 'date'],
       ['expenses', 'مصروف', 'date'], ['openingInventoryDocs', 'مستند أول المدة', 'openingDate']];
     const dateDecisions = options.dateDecisions || null;
@@ -7838,7 +7884,7 @@ function stagedSavePrechecks(stage, database) {
       }
     }
   }
-  for (const table of ['collections', 'payments', 'expenses']) {
+  for (const table of ['collections', 'customerSettlements', 'payments', 'expenses']) {
     if (stage.sectionKinds[table] !== 'array') continue;
     for (const { row } of stagedRows(stage, table)) {
       if (!row || typeof row !== 'object') continue;
@@ -8188,7 +8234,7 @@ function stagedFutureDateNote(stage) {
   const today = new Date();
   const local = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   const buckets = [
-    ['فواتير', 'invoices'], ['تحصيلات', 'collections'], ['مرتجعات', 'returns'],
+    ['فواتير', 'invoices'], ['تحصيلات', 'collections'], ['تسويات عملاء', 'customerSettlements'], ['مرتجعات', 'returns'],
     ['استلامات', 'stockReceipts'], ['دفعات مناديب', 'payments'], ['مرتجعات مناديب', 'representativeReturns']
   ];
   const hits = [];
@@ -8266,7 +8312,7 @@ function applyStagedImport(stage, database, checked, options) {
       if (stage.sectionKinds.auditLogs === 'array') database.exec('DELETE FROM audit_logs');
     }
     // قطع بترتيب الأقسام؛ طبقات بلا seq تأخذ ترتيبها العام في الملف
-    const order = ['customers', 'representatives', 'products', 'invoices', 'collections', 'returns',
+    const order = ['customers', 'representatives', 'products', 'invoices', 'collections', 'customerSettlements', 'returns',
       'stockReceipts', 'representativeReturns', 'payments', 'expenses', 'inventoryLayers',
       'openingInventoryDocs', 'openingInventoryAdjustments', 'stockMovements', 'auditLogs'];
     const sectionsToApply = order.filter((t) => stage.sectionKinds[t] === 'array');
@@ -8290,7 +8336,7 @@ function applyStagedImport(stage, database, checked, options) {
             return row;
           });
         const payload = {
-          customers: [], representatives: [], products: [], invoices: [], collections: [],
+          customers: [], representatives: [], products: [], invoices: [], collections: [], customerSettlements: [],
           returns: [], stockReceipts: [], representativeReturns: [], payments: [], expenses: [],
           stockMovements: [], inventoryLayers: [], auditLogs: [],
           openingInventoryDocs: [], openingInventoryAdjustments: [],
@@ -8330,7 +8376,7 @@ function applyStagedImport(stage, database, checked, options) {
     if (firstChunk) {
       // ملف بلا أي قسم أعمال مطبق (لا يحدث مع المطلوب، لكن الإعدادات تُكتب)
       const res = saveAllData({
-        customers: [], representatives: [], products: [], invoices: [], collections: [], returns: [],
+        customers: [], representatives: [], products: [], invoices: [], collections: [], customerSettlements: [], returns: [],
         stockReceipts: [], representativeReturns: [], payments: [], expenses: [], stockMovements: [],
         inventoryLayers: [], auditLogs: [], openingInventoryDocs: [], openingInventoryAdjustments: [],
         settings: checked.settings, license: {}
@@ -8519,14 +8565,14 @@ function inspectJsonFileStreaming(filePath) {
     const settings = stage.values.get('settings');
     const license = stage.values.get('license');
     const financial = {
-      invoicesTotal: 0, collectionsTotal: 0, returnsTotal: 0, paymentsTotal: 0, expensesTotal: 0,
+      invoicesTotal: 0, collectionsTotal: 0, settlementsTotal: 0, returnsTotal: 0, paymentsTotal: 0, expensesTotal: 0,
       productsStock: 0, customersOpeningBalance: 0, stockReceiptsTotal: 0
     };
     const sumSection = (section) => Number(stage.db.prepare(
       'SELECT COALESCE(SUM(total_value), 0) AS s FROM stage_rows WHERE section = ?').get(section).s) || 0;
     financial.invoicesTotal = sumSection('invoices');
     financial.returnsTotal = sumSection('returns');
-    for (const [key, section] of [['collectionsTotal', 'collections'], ['paymentsTotal', 'payments'], ['expensesTotal', 'expenses']]) {
+    for (const [key, section] of [['collectionsTotal', 'collections'], ['settlementsTotal', 'customerSettlements'], ['paymentsTotal', 'payments'], ['expensesTotal', 'expenses']]) {
       let total = 0;
       if (stage.sectionKinds[section] === 'array') {
         for (const { row } of stagedRows(stage, section)) total += Number(row && row.amount) || 0;
@@ -8993,6 +9039,7 @@ function restoreLinkWarnings(report) {
 const CUSTOMER_LINK_FIELDS = [
   ['invoices', 'customerId', 'الفواتير', 'number'],
   ['collections', 'customerId', 'التحصيلات', 'id'],
+  ['customerSettlements', 'customerId', 'تسويات العملاء', 'id'],
   ['returns', 'customerId', 'مرتجعات العملاء', 'number']
 ];
 function missingCustomerLinkRefusal(payload) {
@@ -9089,6 +9136,7 @@ function inspectDatabaseIntegrityAndStats(targetDb) {
   const relations = [
     ['invoices', 'customer_id', 'customers'],
     ['collections', 'customer_id', 'customers'],
+    ['customer_settlements', 'customer_id', 'customers'],
     ['returns', 'customer_id', 'customers'],
     ['customers', 'representative_id', 'representatives'],
     ['stock_receipts', 'representative_id', 'representatives'],
@@ -9221,6 +9269,7 @@ function inspectDatabaseIntegrityAndStats(targetDb) {
     products: countTable('products'),
     invoices: countTable('invoices'),
     collections: countTable('collections'),
+    customerSettlements: countTable('customer_settlements'),
     returns: countTable('returns'),
     stockReceipts: countTable('stock_receipts'),
     representativeReturns: countTable('representative_returns'),
@@ -9236,7 +9285,7 @@ function inspectDatabaseIntegrityAndStats(targetDb) {
   // AG-P1-restore: أحدث حركة مسجّلة — أساس التحذير بالتاريخ بدل مقارنة عددين
   const latestActivityAt = (() => {
     const candidates = [
-      ['invoices', 'created_at'], ['collections', 'created_at'], ['returns', 'created_at'],
+      ['invoices', 'created_at'], ['collections', 'created_at'], ['customer_settlements', 'created_at'], ['returns', 'created_at'],
       ['stock_receipts', 'created_at'], ['representative_returns', 'created_at'], ['payments', 'created_at'],
       ['stock_movements', 'date'], ['audit_logs', 'timestamp']
     ];
@@ -9274,6 +9323,7 @@ function inspectDatabaseIntegrityAndStats(targetDb) {
     totalCustomersOpeningBalance: sumQuery('SELECT COALESCE(SUM(opening_balance), 0) AS val FROM customers'),
     totalInvoicesSales: sumQuery('SELECT COALESCE(SUM(total), 0) AS val FROM invoices'),
     totalCollections: sumQuery('SELECT COALESCE(SUM(amount), 0) AS val FROM collections'),
+    totalSettlements: sumQuery('SELECT COALESCE(SUM(amount), 0) AS val FROM customer_settlements'),
     totalReturns: sumQuery('SELECT COALESCE(SUM(total), 0) AS val FROM returns'),
     // SUM() على نص مخزَّن بيقرا بادئته الرقمية («150-200» → 150) ويدخّلها المجموع بلا اسم —
     // فالرقم المعلوم بيتجمع من الأرقام وحدها، والنص المجهول بيتعدّ ويتسمّى في الحقول اللي تحت.
@@ -9351,6 +9401,7 @@ function negativeAndTotalRefusals(raw) {
   checkNegatives(raw.invoices, 'invoices', 'فاتورة', ['subtotal', 'discount', 'total', 'paidAmount'], ['quantity', 'unitPrice', 'total', 'costAtSale']);
   checkNegatives(raw.returns, 'returns', 'مرتجع', ['total', 'totalCost', 'refundAmount'], ['quantity', 'unitPrice', 'total', 'costAtSale']);
   checkNegatives(raw.collections, 'collections', 'تحصيل', ['amount'], null);
+  checkNegatives(raw.customerSettlements, 'customerSettlements', 'تسوية عميل', ['amount'], null);
   checkNegatives(raw.products, 'products', 'صنف', ['purchasePrice', 'salePrice', 'minStock'], null);
   checkNegatives(raw.stockReceipts, 'stockReceipts', 'استلام', ['totalValue', 'paidAmount'], ['quantity', 'unitCost']);
   checkNegatives(raw.representativeReturns, 'representativeReturns', 'مرتجع مندوب', ['totalValue', 'paidAmount'], ['quantity', 'unitPrice', 'unitCost']);
@@ -9399,7 +9450,7 @@ function validateAndSanitizeImportPayload(raw) {
     }
   }
   const optionalArrays = [
-    'representatives', 'collections', 'returns', 'stockReceipts',
+    'representatives', 'collections', 'customerSettlements', 'returns', 'stockReceipts',
     'representativeReturns', 'payments', 'expenses', 'stockMovements', 'inventoryLayers',
     'auditLogs', 'openingInventoryDocs', 'openingInventoryAdjustments'
   ];
@@ -9495,7 +9546,7 @@ function validateAndSanitizeImportPayload(raw) {
     const invoiceById = new Map((raw.invoices || []).map((r) => [String(r && r.id), r]));
     const receiptIds = Array.isArray(raw.stockReceipts) ? new Set(raw.stockReceipts.map((r) => String(r && r.id))) : null;
     // A1: مستند أول المدة حقل تاريخه openingDate لا date، والمصروفات مفحوصة.
-    const docTables = [['invoices','فاتورة','date'],['returns','مرتجع','date'],['collections','تحصيل','date'],['stockReceipts','استلام','date'],['representativeReturns','مرتجع مندوب','date'],['payments','دفعة','date'],['expenses','مصروف','date'],['openingInventoryDocs','مستند أول المدة','openingDate']];
+    const docTables = [['invoices','فاتورة','date'],['returns','مرتجع','date'],['collections','تحصيل','date'],['customerSettlements','تسوية عميل','date'],['stockReceipts','استلام','date'],['representativeReturns','مرتجع مندوب','date'],['payments','دفعة','date'],['expenses','مصروف','date'],['openingInventoryDocs','مستند أول المدة','openingDate']];
     for (const [key, label, field] of docTables) {
       for (const row of raw[key] || []) {
         if (!row || typeof row !== 'object') continue;
@@ -9533,6 +9584,7 @@ function validateAndSanitizeImportPayload(raw) {
     products: raw.products,
     invoices: raw.invoices.map(i => ({ ...i })),
     collections: raw.collections || [],
+    customerSettlements: raw.customerSettlements || [],
     returns: raw.returns || [],
     stockReceipts: raw.stockReceipts || [],
     representativeReturns: raw.representativeReturns || [],
@@ -9802,6 +9854,7 @@ const AMBIGUOUS_MONEY_FIELDS = [
   ['products', ['purchasePrice', 'salePrice']],
   ['invoices', ['subtotal', 'discount', 'total']],
   ['collections', ['amount']],
+  ['customerSettlements', ['amount']],
   ['returns', ['total', 'refundAmount', 'totalCost']],
   ['stockReceipts', ['totalValue', 'paidAmount']],
   ['representativeReturns', ['totalValue', 'paidAmount']],
@@ -9823,6 +9876,7 @@ const MONEY_MARK_COLUMNS = {
   products: { purchasePrice: 'purchase_price', salePrice: 'sale_price' },
   invoices: { subtotal: 'subtotal', discount: 'discount', total: 'total' },
   collections: { amount: 'amount' },
+  customerSettlements: { amount: 'amount' },
   returns: { total: 'total', refundAmount: 'refund_amount', totalCost: 'total_cost' },
   stockReceipts: { totalValue: 'total_value', paidAmount: 'paid_amount' },
   representativeReturns: { totalValue: 'total_value', paidAmount: 'paid_amount' },
@@ -9832,7 +9886,7 @@ const MONEY_MARK_COLUMNS = {
   openingInventoryDocs: { totalValuedAmount: 'total_valued_amount' }
 };
 const MONEY_MARK_SQL_TABLES = {
-  customers: 'customers', representatives: 'representatives', products: 'products', invoices: 'invoices', collections: 'collections',
+  customers: 'customers', representatives: 'representatives', products: 'products', invoices: 'invoices', collections: 'collections', customerSettlements: 'customer_settlements',
   returns: 'returns', stockReceipts: 'stock_receipts', representativeReturns: 'representative_returns',
   payments: 'payments', expenses: 'expenses', inventoryLayers: 'inventory_layers', openingInventoryDocs: 'opening_inventory_docs'
 };
@@ -10242,7 +10296,7 @@ function importJson(jsonStr, absentFromFile, opts) {
       const local = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
       const isFuture = (d) => /^\d{4}-\d{2}-\d{2}/.test(String(d || '')) && String(d).slice(0, 10) > local;
       const buckets = [
-        ['فواتير', parsed.invoices], ['تحصيلات', parsed.collections], ['مرتجعات', parsed.returns],
+        ['فواتير', parsed.invoices], ['تحصيلات', parsed.collections], ['تسويات عملاء', parsed.customerSettlements], ['مرتجعات', parsed.returns],
         ['استلامات', parsed.stockReceipts], ['دفعات مناديب', parsed.payments], ['مرتجعات مناديب', parsed.representativeReturns]
       ];
       const hits = [];
@@ -11469,6 +11523,7 @@ function archivePreview(cutoffYear) {
     success: true, cutoffYear: year, before,
     invoices: count('SELECT COUNT(*) AS n FROM invoices WHERE substr(date,1,10) < ?'),
     collections: count('SELECT COUNT(*) AS n FROM collections WHERE substr(date,1,10) < ?'),
+    customerSettlements: count('SELECT COUNT(*) AS n FROM customer_settlements WHERE substr(date,1,10) < ?'),
     returns: count('SELECT COUNT(*) AS n FROM returns WHERE substr(date,1,10) < ?'),
     stockMovements: count('SELECT COUNT(*) AS n FROM stock_movements WHERE substr(date,1,10) < ?'),
     totalInvoices: Number(database.prepare('SELECT COUNT(*) AS n FROM invoices').get()?.n || 0)
@@ -11479,9 +11534,9 @@ function archiveOldYears(cutoffYear, options = {}) {
   if (!preview.success) return preview;
   if (options.confirmed !== true) {
     return { ...preview, needsArchiveConfirmation: true,
-      message: `أرشفة ما قبل ${preview.cutoffYear}: ${preview.invoices} فاتورة و${preview.collections} تحصيل و${preview.returns} مرتجع هتتصدّر ملف أرشيف كامل الأول، وبعدها تتشال من القاعدة الحية وصافي كل عميل يتطوى في رصيده الافتتاحي — رصيد كل عميل يفضل كما هو بالقرش، والمخزون لا يُمس. أكمل؟` };
+      message: `أرشفة ما قبل ${preview.cutoffYear}: ${preview.invoices} فاتورة و${preview.collections} تحصيل و${preview.customerSettlements} تسوية عميل و${preview.returns} مرتجع هتتصدّر ملف أرشيف كامل الأول، وبعدها تتشال من القاعدة الحية وصافي كل عميل يتطوى في رصيده الافتتاحي — رصيد كل عميل يفضل كما هو بالقرش، والمخزون لا يُمس. أكمل؟` };
   }
-  if (preview.invoices === 0 && preview.collections === 0 && preview.returns === 0) {
+  if (preview.invoices === 0 && preview.collections === 0 && preview.customerSettlements === 0 && preview.returns === 0) {
     return { success: false, error: `مفيش مستندات قبل ${preview.cutoffYear} للأرشفة — لم يُحذف شيء.` };
   }
   const database = initDatabase();
@@ -11502,6 +11557,7 @@ function archiveOldYears(cutoffYear, options = {}) {
     };
     add(database.prepare('SELECT customer_id, SUM(total) AS v FROM invoices WHERE substr(date,1,10) < ? GROUP BY customer_id').all(before), 1);
     add(database.prepare('SELECT customer_id, SUM(amount) AS v FROM collections WHERE substr(date,1,10) < ? GROUP BY customer_id').all(before), -1);
+    add(database.prepare('SELECT customer_id, SUM(amount) AS v FROM customer_settlements WHERE substr(date,1,10) < ? GROUP BY customer_id').all(before), -1);
     // المرتجع الملغي لا يدخل الرصيد إلا كاشه المحتفظ به — المحفوظ هنا صافي الساري فقط:
     // total للساري، وrefund للساري يرجع مديونية.
     add(database.prepare("SELECT customer_id, SUM(total) AS v FROM returns WHERE substr(date,1,10) < ? AND (cancelled_at IS NULL OR cancelled_at = '') GROUP BY customer_id").all(before), -1);
@@ -11514,6 +11570,7 @@ function archiveOldYears(cutoffYear, options = {}) {
     }
     database.prepare('DELETE FROM returns WHERE substr(date,1,10) < ?').run(before);
     database.prepare('DELETE FROM collections WHERE substr(date,1,10) < ?').run(before);
+    database.prepare('DELETE FROM customer_settlements WHERE substr(date,1,10) < ?').run(before);
     database.prepare('DELETE FROM invoices WHERE substr(date,1,10) < ?').run(before);
     try { database.prepare('DELETE FROM stock_movements WHERE substr(date,1,10) < ?').run(before); } catch { /* جدول اختياري */ }
     try { database.prepare('DELETE FROM audit_logs WHERE substr(timestamp,1,10) < ?').run(before); } catch { /* جدول اختياري */ }
@@ -11527,7 +11584,7 @@ function archiveOldYears(cutoffYear, options = {}) {
   const remaining = Number(database.prepare('SELECT COUNT(*) AS n FROM invoices').get()?.n || 0);
   return {
     success: true, archivePath, cutoffYear: preview.cutoffYear,
-    archivedInvoices: preview.invoices, archivedCollections: preview.collections,
+    archivedInvoices: preview.invoices, archivedCollections: preview.collections, archivedSettlements: preview.customerSettlements,
     archivedReturns: preview.returns, foldedCustomers, remainingInvoices: remaining,
     message: `تمت أرشفة ما قبل ${preview.cutoffYear}: ${preview.invoices} فاتورة في ملف ${archivePath}، والباقي في البرنامج ${remaining} فاتورة. أرصدة العملاء كما هي، وتقدر تكمل بيع.`
   };

@@ -6,6 +6,7 @@ const Check = ({ size = 18 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
 );
 import { useApp } from '../store/AppContext';
+import { MIN_PROFIT_PASSWORD_LENGTH } from '../lib/profitPassword';
 
 /** 1.7.54: عرض كود استرداد كلمة مرور الأرباح مرة واحدة — نسخ بأيقونة وتأكيد النسخ. */
 export function RecoveryCodeReveal({ code, onDone }: { code: string; onDone: () => void }) {
@@ -60,7 +61,7 @@ export function ForgotProfitPassword({ onRecovered }: { onRecovered: (newRecover
 
   const submit = async () => {
     setError('');
-    if (newPass.length < 8) { setError('كلمة المرور الجديدة ٨ أحرف على الأقل.'); return; }
+    if (newPass.length < MIN_PROFIT_PASSWORD_LENGTH) { setError('كلمة المرور الجديدة ٤ أحرف على الأقل.'); return; }
     if (newPass !== confirm) { setError('تأكيد كلمة المرور مش مطابق.'); return; }
     const res = mode === 'code'
       ? await resetProfitPasswordWithRecoveryCode(code.trim(), newPass)
@@ -99,7 +100,7 @@ export function ForgotProfitPassword({ onRecovered }: { onRecovered: (newRecover
             dir="ltr" className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-transparent text-sm" />
         </>
       )}
-      <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="كلمة مرور جديدة (٨+)"
+      <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="كلمة مرور جديدة (٤+)"
         className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-transparent text-sm" />
       <input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder="تأكيد كلمة المرور الجديدة"
         className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-transparent text-sm" />

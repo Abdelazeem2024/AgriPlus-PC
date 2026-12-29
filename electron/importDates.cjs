@@ -11,6 +11,7 @@ const DATE_TABLES = [
   { collection: 'returns', table: 'returns', column: 'date', field: 'date', label: 'مرتجع عميل' },
   { collection: 'representativeReturns', table: 'representative_returns', column: 'date', field: 'date', label: 'مرتجع مندوب' },
   { collection: 'collections', table: 'collections', column: 'date', field: 'date', label: 'تحصيل' },
+  { collection: 'customerSettlements', table: 'customer_settlements', column: 'date', field: 'date', label: 'تسوية عميل' },
   { collection: 'payments', table: 'payments', column: 'date', field: 'date', label: 'دفعة' },
   { collection: 'stockReceipts', table: 'stock_receipts', column: 'date', field: 'date', label: 'استلام بضاعة' },
   { collection: 'openingInventoryDocs', table: 'opening_inventory_docs', column: 'opening_date', field: 'openingDate', label: 'مستند أول المدة' },
@@ -104,6 +105,7 @@ const DROPPED_MONEY = {
   invoices: { column: 'total', field: 'totalInvoicesSales' },
   returns: { column: 'total', field: 'totalReturns' },
   collections: { column: 'amount', field: 'totalCollections' },
+  customerSettlements: { column: 'amount', field: 'totalSettlements' },
   payments: { column: 'amount', field: 'totalPayments' },
   stockReceipts: { column: 'total_value', field: 'totalStockReceiptsValue', numericOnly: true }
 };

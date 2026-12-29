@@ -542,7 +542,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
         if (!appConfirm(`معاينة الاستيراد:\n${lines}${settingsNote}\n\nنكمل الاستيراد؟`)) return;
       } else if (absent.length > 0) {
         const labels: Record<string, string> = {
-          representatives: 'المناديب', collections: 'التحصيلات', returns: 'مرتجعات العملاء',
+          representatives: 'المناديب', collections: 'التحصيلات', customerSettlements: 'تسويات العملاء', returns: 'مرتجعات العملاء',
           stockReceipts: 'استلامات المخزون', representativeReturns: 'مرتجعات المناديب',
           payments: 'دفعات المناديب', stockMovements: 'حركات المخزون', inventoryLayers: 'طبقات المخزون',
           auditLogs: 'سجل التدقيق', openingInventoryDocs: 'مستندات أول المدة',
@@ -1335,6 +1335,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
                     ['الأصناف', inspectPreview.tableCounts?.products, inspectPreview.currentStats?.tableCounts?.products],
                     ['فواتير البيع', inspectPreview.tableCounts?.invoices, inspectPreview.currentStats?.tableCounts?.invoices],
                     ['التحصيلات', inspectPreview.tableCounts?.collections, inspectPreview.currentStats?.tableCounts?.collections],
+                    ['تسويات العملاء', inspectPreview.tableCounts?.customerSettlements, inspectPreview.currentStats?.tableCounts?.customerSettlements],
                     ['فواتير المشتريات', inspectPreview.tableCounts?.stockReceipts, inspectPreview.currentStats?.tableCounts?.stockReceipts],
                     ['بضاعة أول المدة', inspectPreview.tableCounts?.openingInventoryDocs, inspectPreview.currentStats?.tableCounts?.openingInventoryDocs],
                     ['المصروفات', inspectPreview.tableCounts?.expenses, inspectPreview.currentStats?.tableCounts?.expenses],

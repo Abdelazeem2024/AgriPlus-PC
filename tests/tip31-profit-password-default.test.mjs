@@ -11,7 +11,7 @@ const { checkProfitPassword, LEGACY_DEFAULT_PASSWORD, validateNewProfitPassword 
 try { fs.unlinkSync(out); } catch { /* ignore */ }
 
 // ١٥ ديسمبر: قرار المالك **١٤ ديسمبر** ألغى الكود الافتراضي: مفيش كلمة سر افتراضية، وأول فتح =
-// تعيين إجباري بكلمة يختارها المحل (٨ أحرف على الأقل). «1234» بقى للترحيل فقط: بيتعرف عليه
+// تعيين إجباري بكلمة يختارها المحل (٤ خانات على الأقل بقرار ٢٩ ديسمبر). «1234» بقى للترحيل فقط: بيتعرف عليه
 // كافتراضي قديم فيتطلب تعيين، وما بيفتحش أي صفحة. الاختبار كان لسه بيثبت قرار ١١/١٢.
 assert.equal(LEGACY_DEFAULT_PASSWORD, '1234', 'ثابت الترحيل مش 1234');
 
@@ -31,9 +31,10 @@ assert.equal(checkProfitPassword('1234', 'shop-pass-1').valid, false, '1234 لس
 assert.deepEqual(checkProfitPassword('shop-pass-1', 'shop-pass-1'), { valid: true, hasPassword: true, needsSetup: false },
   'الكلمة المعيَّنة مش بتفتح');
 
-// شكل الكلمة الجديدة: ٨ أحرف على الأقل، وممنوع الافتراضي القديم
+// شكل الكلمة الجديدة: ٤ خانات على الأقل، وممنوع الافتراضي القديم نفسه
 assert.equal(validateNewProfitPassword('1234').ok, false, 'الافتراضي القديم اتقبل ككلمة جديدة');
-assert.equal(validateNewProfitPassword('abcd123').ok, false, '٧ أحرف اتقبلت');
+assert.equal(validateNewProfitPassword('abc').ok, false, '٣ خانات اتقبلت');
+assert.equal(validateNewProfitPassword('4321').ok, true, '٤ خانات اترفضت');
 assert.equal(validateNewProfitPassword('abcd1234').ok, true, '٨ أحرف اترفضت');
 assert.equal(validateNewProfitPassword('abcd1234', 'abcd9999').ok, false, 'التأكيد المختلف اتقبل');
 

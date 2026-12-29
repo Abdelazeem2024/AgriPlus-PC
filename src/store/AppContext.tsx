@@ -18,7 +18,7 @@ import type {
   Customer, Representative, Product, Invoice, Collection, Return,
   StockReceipt, Payment, RepresentativeReturn, CompanySettings, InventoryLayer,
   OpeningInventoryDocument, OpeningInventoryAdjustment, InvoiceInputRaws, Expense,
-  InvoiceUpdateRaws, ReturnInputRaws
+  InvoiceUpdateRaws, ReturnInputRaws, CustomerSettlement
 } from '../types';
 import { generateId, generateInvoiceNumber, todayLocalDate, formatCurrency } from '../lib/utils';
 import { syncInvoiceInput, syncReturnInput, syncCollectionInput, syncFailureMessage } from '../lib/syncApply';
@@ -85,6 +85,7 @@ function invoiceUpdatesAreNoOp(oldInv: Invoice, updates: Partial<Invoice>): bool
   return true;
 }
 import { collectionOverpayGate } from '../lib/collectionGate';
+import { settlementOverBalanceMessage } from '../lib/customerSettlement';
 import { priorReturnsForInvoice } from '../lib/discount';
 import { readPaymentDate } from '../lib/paymentDate';
 import { consumeFifoLayers, pushInventoryLayer, pushRestoredLayer, restoreCostOf, restorableQuantityOf, restoreConsumedLayers, reallocateProductFifo, getCustomerBalance, isLineCostUnknown, getRepresentativeReturnValue, getStockReceiptValue, getReceiptAffectedInvoices, getRepresentativeBalance, collectedOnInvoice, invoiceRemaining, allocateReturnCostParts, allocateCustomerReturnCostParts, customerReturnLedgers, invoiceLineTotalMismatch, repricedInvoiceMoves, returnSegmentsForLine, settleShortfallParts, type ReturnCostPart } from '../lib/accounting';
@@ -133,6 +134,10 @@ interface AppContextType {
   // Collections
   addCollection: (c: Omit<Collection, 'id' | 'createdAt'>, opts?: { overpayConfirmed?: boolean }) => Promise<boolean>;
   deleteCollection: (id: string) => void;
+  // Customer settlements (تسوية عميل — خصم من المديونية بلا كاش)
+  addCustomerSettlement: (s: Omit<CustomerSettlement, 'id' | 'createdAt' | 'updatedAt'>, opts?: { overBalanceConfirmed?: boolean }) => Promise<boolean>;
+  updateCustomerSettlement: (id: string, s: Partial<CustomerSettlement>, opts?: { overBalanceConfirmed?: boolean }) => Promise<boolean>;
+  deleteCustomerSettlement: (id: string) => Promise<boolean>;
   // Returns
   addReturn: (r: Omit<Return, 'id' | 'createdAt' | 'totalCost'>, raws?: ReturnInputRaws) => Promise<boolean>;
   /** حذف مرتجع عميل (قرار المالك 2026-12-29): يعكس المخزون والطبقات والرصيد والربح بالضبط، ويُرفض لو البضاعة الراجعة اتباعت تاني. */
@@ -638,7 +643,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const wideDeleteQuestion = (removal: Record<string, number> | undefined): string => {
     const labels: Record<string, string> = {
       customers: 'عملاء', representatives: 'مندوبين', products: 'أصناف', invoices: 'فواتير',
-      collections: 'تحصيلات', returns: 'مرتجعات', stockReceipts: 'توريدات مخزون',
+      collections: 'تحصيلات', customerSettlements: 'تسويات عملاء', returns: 'مرتجعات', stockReceipts: 'توريدات مخزون',
       representativeReturns: 'مرتجعات مندوبين', payments: 'مدفوعات', inventoryLayers: 'طبقات مخزون',
       openingInventoryDocs: 'مستندات جرد افتتاحي', openingInventoryAdjustments: 'تسويات جرد افتتاحي'
     };
@@ -2665,6 +2670,109 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!appConfirm('⚠️ حذف التحصيل\n\nسيُعاد احتساب رصيد العميل.\nهل أنت متأكد؟')) return;
     await persist({ ...cur, collections: cur.collections.filter(c => c.id !== id) }, { action: 'delete', entity: 'collection', entityId: id, details: target ? `العميل: ${target.customerName} | معرّف العميل: ${target.customerId} | المبلغ: ${target.amount}` : '' });
 
+  };
+
+  // ── تسوية عميل (قرار المالك 2026-12-29) ─────────────────────────────
+  // خصم من مديونية العميل فقط: لا تحصيل كاش، لا بيع/مرتجع/مصروف، ولا مساس
+  // بالخزينة أو المخزون أو ربح فاتورة قديمة. الرصيد يتحرك من مصدر واحد
+  // (`getCustomerBalance`) فتظهر التسوية في كل سطح يقرأ الرصيد.
+  const settlementGate = (
+    cur: AppData,
+    customer: Customer,
+    amountRaw: unknown,
+    date: string,
+    excludeSettlementId?: string
+  ): { amount: number; balanceBefore: number; balanceAfter: number } | null => {
+    const dateCheck = checkDocumentDate(date, 'تاريخ التسوية');
+    if (!dateCheck.ok) { appAlert(dateCheck.message); return null; }
+    const futureWarn = futureDateWarning(date, 'تاريخ التسوية');
+    if (futureWarn && !appConfirm(futureWarn)) return null;
+    if (guardAmbiguousMoney([{ label: 'مبلغ التسوية', raw: amountRaw }])) return null;
+    const limit = paymentLimitViolation('مبلغ التسوية', amountRaw);
+    if (limit) { appAlert(limit.message); return null; }
+    const amountRead = moneyAfterGuard(readMoney(amountRaw), 'مبلغ التسوية');
+    if (!amountRead.ok) { appAlert(amountRead.message); return null; }
+    const amount = roundMoney(amountRead.value);
+    if (!(amount > 0)) { appAlert('أدخل مبلغ تسوية أكبر من صفر — التسوية بصفر أو بالسالب ما بتتحفظش.'); return null; }
+    // رصيد «قبل» عند التعديل يستبعد التسوية القديمة نفسها، فالمعاينة والحارس على الرقم الحقيقي.
+    const slice = excludeSettlementId
+      ? { ...cur, customerSettlements: (cur.customerSettlements || []).filter(x => x.id !== excludeSettlementId) }
+      : cur;
+    const balanceBefore = getCustomerBalance(customer, slice as any);
+    return { amount, balanceBefore, balanceAfter: roundMoney(balanceBefore - amount) };
+  };
+
+  const addCustomerSettlement = async (
+    input: Omit<CustomerSettlement, 'id' | 'createdAt' | 'updatedAt'>,
+    opts?: { overBalanceConfirmed?: boolean }
+  ): Promise<boolean> => {
+    const cur = dataRef.current;
+    const customer = (cur.customers || []).find(x => x.id === input.customerId);
+    if (!customer) { appAlert('اختر العميل أولاً — التسوية ما بتتحفظش من غير عميل.'); return false; }
+    const gate = settlementGate(cur, customer, (input as any).amount, input.date);
+    if (!gate) return false;
+    if (!opts?.overBalanceConfirmed) {
+      const over = settlementOverBalanceMessage(customer.name, gate.balanceBefore, gate.amount, String((cur.settings as any)?.currency || 'ج.م'));
+      if (over && !appConfirm(over)) return false;
+    }
+    const settlement: CustomerSettlement = {
+      id: generateId(), customerId: customer.id, customerName: customer.name,
+      amount: gate.amount, date: input.date, notes: String(input.notes || ''),
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+    };
+    const res = await persist(
+      { ...cur, customerSettlements: [...(cur.customerSettlements || []), settlement] },
+      { action: 'create', entity: 'customer_settlement', entityId: settlement.id,
+        details: `تسوية عميل | العميل: ${customer.name} | قبل: الرصيد ${gate.balanceBefore} | مبلغ التسوية ${gate.amount} | بعد: الرصيد ${gate.balanceAfter} | التاريخ ${settlement.date}${settlement.notes ? ' | ' + settlement.notes : ''}` }
+    );
+    return res.ok === true;
+  };
+
+  const updateCustomerSettlement = async (
+    id: string,
+    input: Partial<CustomerSettlement>,
+    opts?: { overBalanceConfirmed?: boolean }
+  ): Promise<boolean> => {
+    const cur = dataRef.current;
+    const old = (cur.customerSettlements || []).find(x => x.id === id);
+    if (!old) { appAlert('التسوية المطلوب تعديلها غير موجودة — أعد تحميل الشاشة.'); return false; }
+    const customer = (cur.customers || []).find(x => x.id === (input.customerId || old.customerId));
+    if (!customer) { appAlert('اختر العميل أولاً — التسوية ما بتتحفظش من غير عميل.'); return false; }
+    const nextDate = String(input.date || old.date);
+    const gate = settlementGate(cur, customer, (input as any).amount ?? old.amount, nextDate, old.id);
+    if (!gate) return false;
+    if (!opts?.overBalanceConfirmed) {
+      const over = settlementOverBalanceMessage(customer.name, gate.balanceBefore, gate.amount, String((cur.settings as any)?.currency || 'ج.م'));
+      if (over && !appConfirm(over)) return false;
+    }
+    const next: CustomerSettlement = {
+      ...old, customerId: customer.id, customerName: customer.name,
+      amount: gate.amount, date: nextDate,
+      notes: input.notes !== undefined ? String(input.notes || '') : old.notes,
+      updatedAt: new Date().toISOString()
+    };
+    const res = await persist(
+      { ...cur, customerSettlements: (cur.customerSettlements || []).map(x => x.id === id ? next : x) },
+      { action: 'update', entity: 'customer_settlement', entityId: id,
+        details: `تعديل تسوية عميل | العميل: ${customer.name} | قبل: مبلغ التسوية ${old.amount} بتاريخ ${old.date} والرصيد ${roundMoney(gate.balanceBefore - (Number(old.amount) || 0))} | بعد: مبلغ التسوية ${next.amount} بتاريخ ${next.date} والرصيد ${gate.balanceAfter}` }
+    );
+    return res.ok === true;
+  };
+
+  const deleteCustomerSettlement = async (id: string): Promise<boolean> => {
+    const cur = dataRef.current;
+    const target = (cur.customerSettlements || []).find(x => x.id === id);
+    if (!target) return false;
+    const customer = (cur.customers || []).find(x => x.id === target.customerId);
+    const balanceBefore = customer ? getCustomerBalance(customer, cur as any) : 0;
+    const balanceAfter = roundMoney(balanceBefore + (Number(target.amount) || 0));
+    if (!appConfirm(`حذف تسوية العميل «${target.customerName}» بمبلغ ${target.amount} بتاريخ ${target.date}؟\nرصيده هيرجع من ${balanceBefore} إلى ${balanceAfter}.`)) return false;
+    const res = await persist(
+      { ...cur, customerSettlements: (cur.customerSettlements || []).filter(x => x.id !== id) },
+      { action: 'delete', entity: 'customer_settlement', entityId: id,
+        details: `حذف تسوية عميل | العميل: ${target.customerName} | قبل: مبلغ التسوية ${target.amount} بتاريخ ${target.date} والرصيد ${balanceBefore} | بعد: محذوفة والرصيد ${balanceAfter}` }
+    );
+    return res.ok === true;
   };
 
   // Returns - restore stock & FIFO layers + تكلفة من الفاتورة الأصلية + خصم نسبي
@@ -5546,6 +5654,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       products: [],
       invoices: [],
       collections: [],
+      customerSettlements: [],
       returns: [],
       stockReceipts: [],
       inventoryLayers: [],
@@ -5796,6 +5905,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       addProduct: serialized(addProduct), updateProduct: serialized(updateProduct), deleteProduct: serialized(deleteProduct),
       addInvoice: serialized(addInvoice), updateInvoice: serialized(updateInvoice), markInvoicePrinted: serialized(markInvoicePrinted), deleteInvoice: serialized(deleteInvoice),
       addCollection: serialized(addCollection), deleteCollection: serialized(deleteCollection),
+      addCustomerSettlement: serialized(addCustomerSettlement), updateCustomerSettlement: serialized(updateCustomerSettlement), deleteCustomerSettlement: serialized(deleteCustomerSettlement),
       addReturn: serialized(addReturn), deleteReturn: serialized(deleteReturn), updateReturn: serialized(updateReturn),
       addStockReceipt: serialized(addStockReceipt), deleteStockReceipt: serialized(deleteStockReceipt), updateStockReceipt: serialized(updateStockReceipt),
       applySyncOp: (op: any) => syncApplyRef.current(op),

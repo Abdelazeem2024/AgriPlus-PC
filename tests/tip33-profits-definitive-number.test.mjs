@@ -122,7 +122,7 @@ async function readCards(sc) {
   const root = createRoot(W.document.getElementById('root'));
   await act(async () => { root.render(React.createElement(page.ProfitsPage)); });
   await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
-  // قرار المالك ١٤ ديسمبر: مفيش كلمة سر افتراضية — أول فتح = تعيين إجباري (٨ أحرف على الأقل،
+  // قرار المالك ١٤ ديسمبر: مفيش كلمة سر افتراضية — أول فتح = تعيين إجباري (٤ أحرف على الأقل،
   // وتأكيد). التست كان بيكتب حرف واحد فالفورم يرفض والكروت ما تظهرش. بنعيّن كلمة حقيقية.
   const pws = [...W.document.querySelectorAll('input[type="password"]')];
   if (pws.length) {

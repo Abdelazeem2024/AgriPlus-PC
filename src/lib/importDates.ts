@@ -116,6 +116,7 @@ export const IMPORT_DATE_FIELDS: { collection: string; field: string; label: str
   { collection: 'returns', field: 'date', label: 'مرتجع عميل' },
   { collection: 'representativeReturns', field: 'date', label: 'مرتجع مندوب' },
   { collection: 'collections', field: 'date', label: 'تحصيل' },
+  { collection: 'customerSettlements', field: 'date', label: 'تسوية عميل' },
   { collection: 'payments', field: 'date', label: 'دفعة' },
   { collection: 'stockReceipts', field: 'date', label: 'استلام بضاعة' },
   { collection: 'openingInventoryDocs', field: 'openingDate', label: 'مستند أول المدة' },

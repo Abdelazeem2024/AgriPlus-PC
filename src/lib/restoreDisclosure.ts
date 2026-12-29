@@ -16,6 +16,7 @@ const TABLE_NOUNS: Array<[string, { zero: string; one: string; two: string; few:
   ['invoices', NOUNS.invoices],
   ['customers', NOUNS.customers],
   ['collections', { zero: 'لا تحصيلات', one: 'تحصيل واحد', two: 'تحصيلان', few: 'تحصيلات', many: 'تحصيلاً' }],
+  ['customerSettlements', { zero: 'لا تسويات عملاء', one: 'تسوية عميل واحدة', two: 'تسويتا عميل', few: 'تسويات عملاء', many: 'تسوية عميل' }],
   ['returns', { zero: 'لا مرتجعات', one: 'مرتجع واحد', two: 'مرتجعان', few: 'مرتجعات', many: 'مرتجعاً' }],
   ['payments', { zero: 'لا دفعات', one: 'دفعة واحدة', two: 'دفعتان', few: 'دفعات', many: 'دفعة' }],
   ['stockReceipts', { zero: 'لا أذون توريد', one: 'إذن توريد واحد', two: 'إذنا توريد', few: 'أذون توريد', many: 'إذن توريد' }],

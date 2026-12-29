@@ -3,7 +3,7 @@ import type {
   Customer, Representative, Product, Invoice, Collection, Return,
   StockReceipt, Payment, StockMovement, RepresentativeReturn,
   CompanySettings, LicenseInfo, AuditLog, InventoryLayer,
-  OpeningInventoryDocument, OpeningInventoryAdjustment, Expense
+  OpeningInventoryDocument, OpeningInventoryAdjustment, Expense, CustomerSettlement
 } from '../types';
 import { generateId } from '../lib/utils';
 import { reallocateProductFifo } from '../lib/accounting';
@@ -28,6 +28,7 @@ export interface AppData {
   products: Product[];
   invoices: Invoice[];
   collections: Collection[];
+  customerSettlements: CustomerSettlement[];
   returns: Return[];
   stockReceipts: StockReceipt[];
   inventoryLayers: InventoryLayer[];
@@ -98,6 +99,7 @@ function getDefaultData(): AppData {
     products: [],
     invoices: [],
     collections: [],
+    customerSettlements: [],
     returns: [],
     stockReceipts: [],
     inventoryLayers: [],
@@ -134,6 +136,7 @@ function buildMirrorPayload(data: AppData): Record<string, unknown> {
       products: count((data as any).products),
       invoices: count((data as any).invoices),
       collections: count((data as any).collections),
+      customerSettlements: count((data as any).customerSettlements),
       stockMovements: count((data as any).stockMovements)
     },
     // M44: الشعار والحقول الضخمة خارج الملخّص — سقف 1MB لا يبتلع المرآة كلها.
@@ -339,7 +342,7 @@ function countRecords(d: AppData): number {
     + (d.returns?.length || 0) + (d.representativeReturns?.length || 0) + (d.payments?.length || 0)
     + (d.stockMovements?.length || 0) + (d.inventoryLayers?.length || 0)
     + (d.openingInventoryAdjustments?.length || 0) + ((d as any).auditLogs?.length || 0)
-    + ((d as any).expenses?.length || 0);
+    + ((d as any).expenses?.length || 0) + ((d as any).customerSettlements?.length || 0);
 }
 
 /**
@@ -382,7 +385,8 @@ function relinkOrphanCustomerIds(data: AppData): { data: AppData; relinked: numb
       ...data,
       invoices: ((data.invoices || []) as any[]).map(fix),
       returns: ((data.returns || []) as any[]).map(fix),
-      collections: ((data.collections || []) as any[]).map(fix)
+      collections: ((data.collections || []) as any[]).map(fix),
+      customerSettlements: (((data as any).customerSettlements || []) as any[]).map(fix)
     } as AppData,
     relinked,
     orphans
@@ -400,6 +404,7 @@ function normalizeData(d: any): AppData {
     openingInventoryDocs: d?.openingInventoryDocs || [],
     openingInventoryAdjustments: d?.openingInventoryAdjustments || [],
     expenses: Array.isArray(d?.expenses) ? d.expenses : [],
+    customerSettlements: Array.isArray(d?.customerSettlements) ? d.customerSettlements : [],
     settings: { ...defaultSettings, ...(d?.settings || {}) },
     license: { ...defaultLicense, ...(d?.license || {}) },
     trialStart: d?.trialStart || base.trialStart,
@@ -614,7 +619,7 @@ let pendingSaveOptions: SaveOptions = {};
 const REPLACEABLE_TABLES = [
   'customers', 'representatives', 'products', 'invoices', 'collections', 'returns',
   'stockReceipts', 'representativeReturns', 'payments', 'inventoryLayers',
-  'openingInventoryDocs', 'openingInventoryAdjustments', 'expenses'
+  'openingInventoryDocs', 'openingInventoryAdjustments', 'expenses', 'customerSettlements'
 ];
 
 // AG-P2-M10: هوية كاتب ثابتة لعمر النافذة — كل نافذة ليها سياق JS مستقل، فالرمز بيفرّق بينها.
@@ -1080,7 +1085,7 @@ function validateImportedJsonShape(raw: any): { ok: boolean; error?: string } {
 export const IMPORT_OPTIONAL_TABLES = [
   'representatives', 'collections', 'returns', 'stockReceipts', 'representativeReturns',
   'payments', 'stockMovements', 'inventoryLayers', 'auditLogs',
-  'openingInventoryDocs', 'openingInventoryAdjustments', 'expenses'
+  'openingInventoryDocs', 'openingInventoryAdjustments', 'expenses', 'customerSettlements'
 ] as const;
 
 export function absentTablesInImportJson(json: string): string[] {
@@ -1391,7 +1396,7 @@ export function importPreview(json: string, current: any): Array<{ table: string
   let raw: any = {};
   try { raw = JSON.parse(json); } catch { raw = {}; }
   const absent = new Set(absentTablesInImportJson(json));
-  const tables = ['customers', 'representatives', 'products', 'invoices', 'collections', 'returns', 'stockReceipts', 'representativeReturns', 'payments', 'stockMovements', 'inventoryLayers', 'auditLogs', 'openingInventoryDocs', 'openingInventoryAdjustments', 'expenses'];
+  const tables = ['customers', 'representatives', 'products', 'invoices', 'collections', 'customerSettlements', 'returns', 'stockReceipts', 'representativeReturns', 'payments', 'stockMovements', 'inventoryLayers', 'auditLogs', 'openingInventoryDocs', 'openingInventoryAdjustments', 'expenses'];
   return tables.map((table) => ({
     table,
     incoming: Array.isArray(raw?.[table]) ? raw[table].length : null,

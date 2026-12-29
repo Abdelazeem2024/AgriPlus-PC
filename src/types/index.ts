@@ -136,6 +136,18 @@ export interface Collection {
   createdAt: string;
 }
 
+/** تسوية عميل (قرار المالك 2026-12-29): خصم من مديونية العميل بلا كاش — ليست تحصيلاً ولا بيعاً ولا مرتجعاً ولا مصروفاً، ولا تمس الخزينة أو المخزون أو ربح فاتورة قديمة. */
+export interface CustomerSettlement {
+  id: string;
+  customerId: string;
+  customerName: string;
+  amount: number;
+  date: string;
+  notes: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface Return {
   id: string;
   invoiceId: string;

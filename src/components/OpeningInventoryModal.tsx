@@ -909,7 +909,7 @@ export default function OpeningInventoryModal(props: Props) {
             </div>
           ) : (
             <div className="space-y-2">
-              <label className="block text-xs text-slate-500 dark:text-slate-400">كلمة سر الأرباح الجديدة</label>
+              <label className="block text-xs text-slate-500 dark:text-slate-400">كلمة سر الأرباح الجديدة (٤ أحرف على الأقل)</label>
               <input
                 type="password"
                 value={gatePassword}

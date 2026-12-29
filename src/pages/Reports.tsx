@@ -4,7 +4,7 @@ import { useApp } from '../store/AppContext';
 import { sumAmounts } from '../lib/amounts';
 // TX-05: مفتاح اليوم المحلي للتدقيق — نفس المفتاح للفلتر وللعرض (سطر 01:30 القاهرة كان بيقع في اليوم السابق).
 import { formatCurrency, formatDate, todayLocalDate, arabicCountPhrase, auditLogInRange, localDateKey, shopCurrency } from '../lib/utils';
-import { getNetCollections, netCollectionsWarning, getProfitSummary, getPurchasesSummary, getOpeningStockSummary, getInventoryValuation, getUnknownCostSaleLines, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, getPeriodValuationBasis, getInventoryValuationAsOf, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, getRepresentativeReturnValue, getReturnCost, getOpeningDocsValueInPeriod, collectUnreadableAmounts, namedExclusionLines, stockStateLabel, isKnownUnitCost, buildStockReportRows, explainedShortfallByProduct, stockShortfallSummary, getRepresentativeBalance, documentTotalMismatches, documentMismatchDetail, unreadableCollections } from '../lib/accounting';
+import { getNetCollections, netCollectionsWarning, getProfitSummary, getPurchasesSummary, getOpeningStockSummary, getInventoryValuation, getUnknownCostSaleLines, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, getPeriodValuationBasis, getInventoryValuationAsOf, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, getRepresentativeReturnValue, getReturnCost, getOpeningDocsValueInPeriod, collectUnreadableAmounts, namedExclusionLines, stockStateLabel, isKnownUnitCost, buildStockReportRows, explainedShortfallByProduct, stockShortfallSummary, getRepresentativeBalance, documentTotalMismatches, documentMismatchDetail, unreadableCollections, settlementHasUnreadableAmount, countSettlementUnreadableFields } from '../lib/accounting';
 import { totalExpenses, expensesInPeriod } from '../lib/expenses';
 import { Download, FileSpreadsheet, FileText, Calendar, X, History, ShieldCheck, ChevronLeft, ChevronRight } from 'lucide-react';
 import { exportToJSONAsync, exportJsonFileAsync, flushToSqlite } from '../db/storage';
@@ -80,6 +80,7 @@ export default function Reports() {
 
   const filteredInvoices = useMemo(() => data.invoices.filter(i => inRange(i.date)), [data.invoices, fromDate, toDate]);
   const filteredCollections = useMemo(() => data.collections.filter(c => inRange(c.date)), [data.collections, fromDate, toDate]);
+  const filteredSettlements = useMemo(() => (data.customerSettlements || []).filter(s => inRange(s.date)), [data.customerSettlements, fromDate, toDate]);
   const filteredReturns = useMemo(() => data.returns.filter(r => inRange(r.date)), [data.returns, fromDate, toDate]);
   // «المرتجع الملغي» (مقاس): قايمة الفترة الخام كانت بتدخل كل أرقام الورق، فمرتجع ملغي كان لسه
   // بيخصم من المرتجعات ومن التحصيل ومن قيمة البضاعة الراجعة للمخزون. الأرقام من السارية وحدها،
@@ -478,6 +479,9 @@ export default function Reports() {
   // «كاش لم يُرَد» (مقاس ١٤ ديسمبر، سطح رابع): القايمة اللي بتوصل `getNetCollections` لازم تشمل
   // المرتجع الملغي كمان، وإلا خصم الكاش بيتوه — كانت التقارير ٣٠٠ ولوحة التحكم ١٥٠ لنفس الفترة.
   const totalCollections = getNetCollections(filteredCollections, filteredReturns);
+  // تسويات العملاء: خصم من المديونية بلا كاش — بند مستقل، لا داخل التحصيلات ولا الخزينة.
+  const settlementsScope = sumMoneyRows(filteredSettlements, s => s.amount, settlementHasUnreadableAmount, countSettlementUnreadableFields);
+  const totalSettlements = settlementsScope.value;
   // البند 8: تحصيلات بقيت بلا فاتورة (حُذفت فاتورتها) — المال حقيقي ولا يُستَرجع تلقائياً، فيُسمّى
   // عدده ومبلغه صراحةً بدل أن يختفي من التقرير.
   // 1.7.56 (سرعة): خريطة فواتير بالمعرّف مرة واحدة — البحث الخطي داخل كل تحصيل
@@ -784,6 +788,45 @@ export default function Reports() {
     );
   };
 
+  const settlementRows = filteredSettlements.map(s => {
+    const read = readMoney(s.amount);
+    return [
+      String(s.date || '').slice(0, 10), s.customerName,
+      read.ok && read.value != null ? read.value : `«${String(s.amount)}» (غير مقروء)`,
+      s.notes || ''
+    ] as (string | number)[];
+  });
+  const settlementExclusionNotes = settlementsScope.excludedRecords > 0
+    ? [`${settlementsScope.excludedRecords} تسوية عميل مبلغها غير مقروء — مستبعدة من الإجمالي وموسومة في الصف، ولم تُحسب صفراً.`]
+    : [];
+  const exportSettlementsExcel = () => {
+    exportExcel(
+      [['التاريخ', 'العميل', 'مبلغ التسوية', 'ملاحظات'], ...settlementRows,
+       ['', 'الإجمالي', totalSettlements, 'خصم من المديونية — ليست تحصيلاً نقدياً'],
+       ...(settlementExclusionNotes.length ? [[], ...settlementExclusionNotes.map(n => [n])] : [])],
+      'تسويات العملاء', `تقرير-تسويات-العملاء-${todayLocalDate()}.xlsx`,
+      { currency, moneyColumns: [2] }
+    );
+  };
+  const exportSettlementsPdf = () => {
+    const paperRows: (string | number)[][] = settlementRows.map(r => [
+      formatDate(String(r[0] || '')), r[1],
+      typeof r[2] === 'number' ? formatCurrency(r[2], currency) : r[2], r[3]
+    ]);
+    const totalsStartIndex = paperRows.length;
+    paperRows.push(['', 'الإجمالي', formatCurrency(totalSettlements, currency), 'خصم من المديونية — ليست تحصيلاً نقدياً']);
+    exportPdf(
+      'تقرير تسويات العملاء',
+      ['التاريخ', 'العميل', 'مبلغ التسوية', 'ملاحظات'],
+      paperRows,
+      `تقرير-تسويات-العملاء-${todayLocalDate()}.pdf`,
+      companyName, companyPhone, companyAddress, companyLogo,
+      settlementExclusionNotes.length ? settlementExclusionNotes : undefined,
+      undefined,
+      { currency, subtitle: periodLabel, identityLine: `تقرير تسويات العملاء — ${periodLabel}`,
+        totalsStartIndex, totalsRowIndex: paperRows.length - 1 }
+    );
+  };
   const exportRepReturnsPdf = () => {
     const paperRows = repReturnsExcelRows.map(r => [
       formatDate(String(r[0] || '')), r[1], r[2],
@@ -913,6 +956,7 @@ export default function Reports() {
         {[
           { label: 'إجمالي المبيعات', value: formatCurrency(totalSales) },
           { label: 'إجمالي التحصيلات (صافي)', value: formatCurrency(totalCollections), ...(netCollectionsWarning(totalCollections) ? { note: netCollectionsWarning(totalCollections) } : {}) },
+          { label: 'تسويات العملاء (خصم من المديونية — مش تحصيل)', value: formatCurrency(totalSettlements), ...(settlementsScope.excludedRecords ? { note: `${settlementsScope.excludedRecords} تسوية مبلغها غير مقروء مستبعدة من الإجمالي — لم تُحسب صفراً.` } : {}) },
           { label: 'قيمة مرتجعات العملاء', value: formatCurrency(totalReturns) },
           { label: 'مسترد نقداً للعملاء', value: formatCurrency(totalRefundsToCustomers) },
           { label: 'قيمة مرتجعات المندوبين', value: formatCurrency(totalRepReturns) }
@@ -1020,6 +1064,22 @@ export default function Reports() {
             <History className="w-3.5 h-3.5 text-secondary" />
             {activeLogTab === 'movements' ? 'إخفاء السجل الكامل' : 'عرض السجل الكامل بالصفحات'}
           </button>
+        </div>
+
+        <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
+          <h3 className="font-bold flex items-center gap-2"><FileText className="w-5 h-5 text-teal-600" /> تسويات العملاء</h3>
+          <p className="text-xs text-slate-500">
+            {filteredSettlements.length} تسوية — الإجمالي {formatCurrency(totalSettlements)} (خصم من المديونية، مش تحصيل)
+            {settlementsScope.excludedRecords > 0 ? ` (${settlementsScope.excludedRecords} غير مقروءة مستبعدة)` : ''}
+          </p>
+          <div className="flex gap-2">
+            <button onClick={exportSettlementsExcel} className="flex-1 flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 py-2 rounded-xl text-sm">
+              <FileSpreadsheet className="w-4 h-4" /> Excel
+            </button>
+            <button onClick={exportSettlementsPdf} className="flex-1 flex items-center justify-center gap-1 bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300 py-2 rounded-xl text-sm">
+              PDF
+            </button>
+          </div>
         </div>
 
         <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">

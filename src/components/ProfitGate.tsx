@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useApp } from '../store/AppContext';
 import { RecoveryCodeReveal, ForgotProfitPassword } from './ProfitRecovery';
+import { MIN_PROFIT_PASSWORD_LENGTH } from '../lib/profitPassword';
 
 /** Profit/cost gate shared by every surface that shows purchase cost or profit.
  * No password set is NOT open: it is a setup state, and cost stays masked
@@ -18,7 +19,7 @@ export function useProfitUnlock() {
   const submit = async () => {
     setError('');
     if (needsSetup) {
-      if (password.length < 8) { setError('كلمة المرور ٨ أحرف على الأقل.'); return; }
+      if (password.length < MIN_PROFIT_PASSWORD_LENGTH) { setError('كلمة المرور ٤ أحرف على الأقل.'); return; }
       if (password !== confirm) { setError('التأكيد مش مطابق.'); return; }
       const res = await setProfitPassword('', password);
       if (!res?.success) { setError(res?.error || 'ما اتحفظتش كلمة المرور.'); return; }
@@ -37,7 +38,7 @@ export function useProfitUnlock() {
     <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-surface px-4 py-3 flex flex-wrap items-center gap-2" data-profit-gate={needsSetup ? 'setup' : 'locked'}>
       <span className="text-sm font-bold">{needsSetup ? 'عيّن كلمة مرور الأرباح لعرض التكلفة' : 'التكلفة مقفولة بكلمة مرور الأرباح'}</span>
       <input type="password" value={password} onChange={(e) => setPassword(e.target.value)}
-        placeholder={needsSetup ? 'كلمة مرور جديدة (٨+)' : 'كلمة المرور'}
+        placeholder={needsSetup ? 'كلمة مرور جديدة (٤+)' : 'كلمة المرور'}
         className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-transparent text-sm" />
       {needsSetup && (
         <input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)}

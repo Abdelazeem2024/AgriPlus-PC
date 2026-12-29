@@ -36,7 +36,7 @@ function money(value: number, currency: string): string {
 
 export function customerRiskOf(
   customer: any,
-  data: { invoices?: any[]; collections?: any[]; returns?: any[]; customers?: any[]; settings?: any },
+  data: { invoices?: any[]; collections?: any[]; customerSettlements?: any[]; returns?: any[]; customers?: any[]; settings?: any },
   currency?: string
 ): CustomerRisk {
   if (!customer) return { balance: 0, oldestUnpaidDate: null, inactive: false, lines: [] };
@@ -55,6 +55,13 @@ export function customerRiskOf(
     const id = String((c as any)?.invoiceId || '');
     if (!id) { freeCollections += amount; continue; }
     paidByInvoice[id] = (paidByInvoice[id] || 0) + amount;
+  }
+  // تسوية العميل خصم غير مربوط بفاتورة: تُوزَّع على أقدم مديونية مثل التحصيل الحر
+  // عند تحديد أقدم فاتورة غير مسددة، لكنها لا تُسمّى تحصيلاً ولا تدخل الخزينة.
+  for (const s of (data.customerSettlements || [])) {
+    if (String((s as any)?.customerId || '') !== String(customer.id)) continue;
+    const amount = Number((s as any)?.amount);
+    if (Number.isFinite(amount) && amount > 0) freeCollections += amount;
   }
   const returnedByInvoice: Record<string, number> = {};
   for (const r of liveReturns(data.returns as any)) {

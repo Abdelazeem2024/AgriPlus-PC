@@ -26,7 +26,7 @@ eq('٥) البيانات لسه موجودة', db.loadAllData().customers.length
 eq('٦) «1234» مرفوضة ككلمة جديدة', db.setProfitPassword('', '1234').success, false);
 eq('٧) كلمة قصيرة مرفوضة', db.setProfitPassword('', 'abc').success, false);
 const set = db.setProfitPassword('', 'strong-pass-9');
-eq('٨) تعيين كلمة جديدة (٨+) من غير كلمة قديمة نجح', set.success, true);
+eq('٨) تعيين كلمة جديدة (٤+) من غير كلمة قديمة نجح', set.success, true);
 eq('٩) الكلمة الجديدة بتفتح', db.verifyProfitPassword('strong-pass-9').valid, true);
 eq('١٠) «1234» بقت غلط', db.verifyProfitPassword('1234').valid, false);
 eq('١١) المسح بالكلمة الحقيقية متاح (الكلمة صح)', /غير صحيحة/.test(String((await db.clearAllDataVerified('1234')).error || '')), true);

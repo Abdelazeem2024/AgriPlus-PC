@@ -62,6 +62,8 @@ export interface PrintReportOptions {
     totalRefunds?: number;  // إجمالي المبالغ المستردة نقداً للعميل إن وُجدت
     /** PC-050: كاش فضل مع العميل بعد إلغاء مرتجع — كان بيغيب من إجماليات الملخص خالص. */
     cashKept?: number;
+    /** تسويات العميل: خصم من المديونية بلا كاش — بند مستقل في الملخص، لا داخل التحصيلات. */
+    totalSettlements?: number;
     remaining: number | string; // الرصيد المتبقي — أو «غير معروف» لما فيه مستند مجهول
     debitLabel?: string;    // تسمية مخصّصة لعمود "أخذ" (افتراضي: أخذ بضاعة)
     creditLabel?: string;   // تسمية مخصّصة لعمود "دفع/حصّلنا"
@@ -244,6 +246,11 @@ export async function buildReportHtml(opts: PrintReportOptions, includeAutoPrint
         <div class="balance-item">
           <span class="balance-item-label">مسترد نقداً للعميل</span>
           <span class="balance-item-value refund">${escapeHtml(formatMoney(bs.totalRefunds, opts.currency))}</span>
+        </div>` : ''}
+        ${bs.totalSettlements ? `
+        <div class="balance-item">
+          <span class="balance-item-label">تسويات العميل (خصم من المديونية)</span>
+          <span class="balance-item-value credit">${escapeHtml(formatMoney(bs.totalSettlements, opts.currency))}</span>
         </div>` : ''}
         ${bs.cashKept ? `
         <div class="balance-item">

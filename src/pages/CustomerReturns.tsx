@@ -626,7 +626,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                 الرصيد الحالي المستحق على العميل (قبل هذا المرتجع): <strong>{formatCurrency(customerCurrentBalance)}</strong>
                 {customerUnreadable && customerUnreadable.total > 0 && (
                   <span className="block mt-1 text-amber-700 dark:text-amber-400 text-xs">
-                    {customerUnreadable.total} مبلغ في رصيد هذا العميل لا يُقرأ ومستبعد منه ({customerUnreadable.invoices} فاتورة، {customerUnreadable.collections} تحصيل، {customerUnreadable.returns} مرتجع) — لم يُحسب صفراً. النطاق: رصيد هذا العميل وحده. المرتجع الجديد يُسجَّل كما هو، والرصيد يبقى ناقص السجل المستبعد حتى يُصحَّح مبلغه.
+                    {customerUnreadable.total} مبلغ في رصيد هذا العميل لا يُقرأ ومستبعد منه ({customerUnreadable.invoices} فاتورة، {customerUnreadable.collections} تحصيل، {customerUnreadable.settlements} تسوية عميل، {customerUnreadable.returns} مرتجع) — لم يُحسب صفراً. النطاق: رصيد هذا العميل وحده. المرتجع الجديد يُسجَّل كما هو، والرصيد يبقى ناقص السجل المستبعد حتى يُصحَّح مبلغه.
                     <ul className="mt-0.5 space-y-0.5">
                       {customerUnreadable.rows.map(r => (
                         <li key={r.table + r.id} data-unreadable-row={`${r.table}:${r.id}`}>

@@ -16,12 +16,14 @@ export interface CustomerUsageCounts {
   invoices: number | null;
   returns: number | null;
   collections: number | null;
+  customerSettlements: number | null;
 }
 
 type UsageSource = {
   invoices?: unknown;
   returns?: unknown;
   collections?: unknown;
+  customerSettlements?: unknown;
 };
 
 const countLinked = (rows: unknown, customerId: string): number | null => {
@@ -33,7 +35,8 @@ export function customerUsageCounts(data: UsageSource, customerId: string): Cust
   return {
     invoices: countLinked(data.invoices, customerId),
     returns: countLinked(data.returns, customerId),
-    collections: countLinked(data.collections, customerId)
+    collections: countLinked(data.collections, customerId),
+    customerSettlements: countLinked(data.customerSettlements, customerId)
   };
 }
 
@@ -46,7 +49,8 @@ const word = (n: number, one: string, few: string, many: string) =>
 const LABELS: Array<{ key: keyof CustomerUsageCounts; one: string; few: string; many: string; plural: string }> = [
   { key: 'invoices', one: 'فاتورة', few: 'فواتير', many: 'فاتورة', plural: 'الفواتير' },
   { key: 'returns', one: 'مرتجع', few: 'مرتجعات', many: 'مرتجع', plural: 'المرتجعات' },
-  { key: 'collections', one: 'تحصيل', few: 'تحصيلات', many: 'تحصيل', plural: 'التحصيلات' }
+  { key: 'collections', one: 'تحصيل', few: 'تحصيلات', many: 'تحصيل', plural: 'التحصيلات' },
+  { key: 'customerSettlements', one: 'تسوية عميل', few: 'تسويات عميل', many: 'تسوية عميل', plural: 'تسويات العملاء' }
 ];
 
 const USED_TAIL = '\nلإخفائه من القوائم النشطة مع الاحتفاظ بسجله الكامل، عدّل حالته إلى "غير نشط" من زر التعديل.';
@@ -77,5 +81,5 @@ export function customerDeleteConfirmMessage(counts: CustomerUsageCounts): strin
   if (unknown.length) {
     return `مش قادر أتأكد إن العميل مش مستخدم — ${unknown.join(' و')} مش محمّلة. أعد تحميل الشاشة قبل الحذف.`;
   }
-  return 'هذا العميل مش مستخدم في أي فاتورة ولا مرتجع ولا تحصيل — هل أنت متأكد من حذفه؟';
+  return 'هذا العميل مش مستخدم في أي فاتورة ولا مرتجع ولا تحصيل ولا تسوية — هل أنت متأكد من حذفه؟';
 }

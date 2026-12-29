@@ -39,6 +39,7 @@ const FIELD_SPECS: Record<string, FieldSpec> = {
   invoices: { money: ['subtotal', 'discount', 'total'], items: { rate: ['unitPrice'], money: ['total'] } },
   returns: { money: ['subtotal', 'discount', 'total'], items: { rate: ['unitPrice'], money: ['total'] } },
   collections: { money: ['amount'] },
+  customerSettlements: { money: ['amount'] },
   payments: { money: ['amount'] },
   stockReceipts: {
     money: ['subtotal', 'discount', 'total', 'paidAmount', 'totalCost', 'totalValuedAmount', 'totalValue'],

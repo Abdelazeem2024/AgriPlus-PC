@@ -112,7 +112,7 @@ async function renderProfits(returns, invoices = []) {
   const tree = mounted.mod.ProfitsPage({});
   await mounted.settle(30);
   // البوابة: صفحة الأرباح بتطلب كلمة السر لو الإعداد فيه واحدة. لو ظهرت، بندخلها زي المستخدم.
-  // قرار المالك «مفيش كلمة سر افتراضية»: أول فتح = تعيين إجباري بكلمة يختارها المحل (٨ أحرف على الأقل)
+  // قرار المالك «مفيش كلمة سر افتراضية»: أول فتح = تعيين إجباري بكلمة يختارها المحل (٤ أحرف على الأقل)
   const pass = '24682468';
   const pwInputs = collect(tree).filter((n) => n.type === 'input' && n.props && typeof n.props.onChange === 'function');
   if (pwInputs.length) {

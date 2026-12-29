@@ -4,7 +4,7 @@
  *  - أول فتح = تعيين إجباري بكلمة يختارها المحل + تأكيد.
  *  - مفيش كلمة بتفتح قبل التعيين (ولا 1234 ولا غيرها).
  *  - «1234» المخزَّنة من نسخة قديمة = «لسه ما اتعيّنتش» (ترحيل) — بتترفض كدخول.
- *  - الكلمة الجديدة: ٨ أحرف على الأقل، ومش 1234، والتأكيد لازم يطابق.
+ *  - الكلمة الجديدة: ٤ خانات على الأقل (قرار ٢٩ ديسمبر)، ومش 1234، والتأكيد لازم يطابق.
  *  - الرقم ما يظهرش في أي نص موجّه للعميل.
  */
 import assert from 'node:assert/strict';
@@ -51,9 +51,9 @@ eq('٤) «1234» مخزَّنة = لسه ما اتعيّنتش (ترحيل) وم
 eq('٥) الكلمة الجديدة (مُجزَّأة) بتفتح', hashedStored, { valid: false, hasPassword: true, needsSetup: false });
 eq('٦) الكلمة الجديدة (نص) بتفتح', plainStored, { valid: true, hasPassword: true, needsSetup: false });
 eq('٧) «1234» مرفوضة ككلمة جديدة', validateNewProfitPassword('1234').ok, false);
-eq('٨) كلمة أقل من ٨ مرفوضة', validateNewProfitPassword('abc').ok, false);
+eq('٨) كلمة ٣ خانات مرفوضة وكلمة ٤ خانات مقبولة', [validateNewProfitPassword('abc').ok, validateNewProfitPassword('4321').ok], [false, true]);
 eq('٩) تأكيد غير مطابق مرفوض', validateNewProfitPassword('strong-pass-9', 'strong-pass-8').ok, false);
-eq('١٠) كلمة ٨+ ومطابقة مقبولة', validateNewProfitPassword('strong-pass-9', 'strong-pass-9').ok, true);
+eq('١٠) كلمة طويلة ومطابقة مقبولة', validateNewProfitPassword('strong-pass-9', 'strong-pass-9').ok, true);
 eq('١١) شاشة الأرباح: التعيين الإجباري ظاهر (مفيش علم مطفّي)', /if \(needsSetup\)/.test(profitsSrc) && !/FIRST_RUN_SETUP_FORM\s*=\s*false/.test(profitsSrc), true);
 eq('١٢) الرقم القديم مش كلمة مرور مخزَّنة جديدة', isLegacyDefaultStored('scrypt:abcd:efgh'), false);
 assert.equal(fail, 0, 'في فحوصات فاشلة في الحارس ده');
