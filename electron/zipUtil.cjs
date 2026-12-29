@@ -63,7 +63,25 @@ function dosDateTime(date = new Date()) {
 /**
  * Create a standard ZIP Buffer from entries: Array<{ name: string, data: Buffer }>
  */
+// Low: ZIP64 غير مدعوم قراءةً ولا كتابةً — الكاتب يرفض صراحة قبل أي رأس
+// مقصوص بدل أرشيف تالف عند 4GiB أو 65535 مدخلاً.
+function assertZip32(value, label) {
+  if (!Number.isFinite(value) || value >= 0xFFFFFFFF) {
+    const err = new Error(`حجم ${label} تجاوز حد ZIP العادي (4 جيجا) وZIP64 غير مدعوم — لم تُكتب نسخة. قسّم البيانات أو اتصل بالدعم.`);
+    err.code = 'ZIP64_UNSUPPORTED';
+    throw err;
+  }
+}
+function assertZipEntryCount(entries) {
+  if (!Array.isArray(entries) || entries.length > 0xFFFF) {
+    const err = new Error('عدد ملفات الأرشيف تجاوز حد ZIP العادي وZIP64 غير مدعوم — لم تُكتب نسخة.');
+    err.code = 'ZIP64_UNSUPPORTED';
+    throw err;
+  }
+}
+
 function buildZipBuffer(entries) {
+  assertZipEntryCount(entries);
   const localParts = [];
   const centralParts = [];
   let offset = 0;
@@ -73,6 +91,9 @@ function buildZipBuffer(entries) {
     const entryName = sanitizeZipEntryName(entry.name);
     const nameBuf = Buffer.from(entryName, 'utf8');
     const rawBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data || '');
+    assertZip32(rawBuf.length, 'ملف داخل الأرشيف');
+    assertZip32(offset, 'موضع داخل الأرشيف');
+    if (nameBuf.length >= 0xFFFF) assertZip32(0xFFFFFFFF, 'اسم ملف داخل الأرشيف');
     const crc = crc32(rawBuf);
 
     let method = 0;
@@ -121,11 +142,14 @@ function buildZipBuffer(entries) {
     cdh.writeUInt32LE(0, 38);        // external attrs
     cdh.writeUInt32LE(offset, 42);   // relative offset of local header
 
+    assertZip32(payload.length, 'ملف مضغوط داخل الأرشيف');
     centralParts.push(cdh, nameBuf);
     offset += 30 + nameBuf.length + payload.length;
+    assertZip32(offset, 'الأرشيف');
   }
 
   const centralDirBuf = Buffer.concat(centralParts);
+  assertZip32(centralDirBuf.length, 'فهرس الأرشيف');
   const eocd = Buffer.allocUnsafe(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(0, 4);
@@ -202,6 +226,7 @@ async function deflateFileTo(srcPath, destPath) {
  * الذاكرة المستخدمة لا تتجاوز قطعة واحدة.
  */
 async function writeZipFileStreaming(filePath, entries, opts = {}) {
+  assertZipEntryCount(entries);
   const tmpDir = opts.tmpDir || path.dirname(filePath);
   const { dosTime, dosDate } = dosDateTime();
   const fd = fs.openSync(filePath, 'w');
@@ -244,6 +269,10 @@ async function writeZipFileStreaming(filePath, entries, opts = {}) {
           }
         }
       }
+      assertZip32(size, 'ملف داخل الأرشيف');
+      assertZip32(payloadSize, 'ملف مضغوط داخل الأرشيف');
+      assertZip32(offset, 'موضع داخل الأرشيف');
+      if (nameBuf.length >= 0xFFFF) assertZip32(0xFFFFFFFF, 'اسم ملف داخل الأرشيف');
       if (!payloadPath) payloadPath = writeTemp(rawBuf, tmpDir, tmpFiles);
 
       const lfh = Buffer.allocUnsafe(30);
@@ -289,9 +318,11 @@ async function writeZipFileStreaming(filePath, entries, opts = {}) {
       cd.writeUInt32LE(offset, 42);
       centralParts.push(cd, nameBuf);
       offset += 30 + nameBuf.length + payloadSize;
+      assertZip32(offset, 'الأرشيف');
     }
 
     const cdBuf = Buffer.concat(centralParts);
+    assertZip32(cdBuf.length, 'فهرس الأرشيف');
     fs.writeSync(fd, cdBuf);
     const eocd = Buffer.allocUnsafe(22);
     eocd.writeUInt32LE(0x06054b50, 0);
@@ -849,6 +880,7 @@ async function readOwnArchiveStreamedEntriesFromFile(srcPath, opts = {}, streamE
 }
 
 module.exports = {
+  assertZip32,
   crc32,
   sanitizeZipEntryName,
   buildZipBuffer,

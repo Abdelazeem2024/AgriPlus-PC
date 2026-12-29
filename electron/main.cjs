@@ -1490,9 +1490,28 @@ handle('auth-verify-profit-password', (_, password) => {
   }
 });
 
+
+// M4: تغيير كلمة سر الأرباح يزامن كلمة النسخ التلقائي فوراً إن كان مفعّلاً؛
+// فشل المزامنة تحذير صريح، ورفض النسخ عند عدم التزامن شبكة الأمان.
+function syncAutoBackupPasswordAfterProfitChange(result, newPassword) {
+  if (!result || result.success === false) return result;
+  try {
+    const cfg = backupMod.loadConfig(app.getPath('userData'));
+    if (cfg && cfg.encryptAutoBackup && cfg.autoBackupPasswordEnc) {
+      const upd = backupMod.setAutoBackupPassword(String(newPassword || ''), true, app.getPath('userData'));
+      if (!upd || upd.success === false) {
+        return { ...result, warning: 'كلمة سر الأرباح اتغيّرت لكن تعذّر تحديث كلمة النسخ التلقائي — النسخ التلقائي هيرفض لحد ما تعيد تفعيل تشفيره بالكلمة الجديدة.' };
+      }
+    }
+  } catch {
+    return { ...result, warning: 'كلمة سر الأرباح اتغيّرت لكن تعذّر تحديث كلمة النسخ التلقائي — النسخ التلقائي هيرفض لحد ما تعيد تفعيل تشفيره بالكلمة الجديدة.' };
+  }
+  return result;
+}
+
 handle('auth-set-profit-password', (_, oldPassword, newPassword) => {
   try {
-    return getDb().setProfitPassword(String(oldPassword || ''), String(newPassword || ''));
+    return syncAutoBackupPasswordAfterProfitChange(getDb().setProfitPassword(String(oldPassword || ''), String(newPassword || '')), newPassword);
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -1503,11 +1522,11 @@ handle('auth-regenerate-profit-recovery', (_, password) => {
   catch (err) { return { success: false, error: err.message }; }
 });
 handle('auth-reset-profit-recovery-code', (_, code, newPassword) => {
-  try { return getDb().resetProfitPasswordWithRecoveryCode(String(code || ''), String(newPassword || '')); }
+  try { return syncAutoBackupPasswordAfterProfitChange(getDb().resetProfitPasswordWithRecoveryCode(String(code || ''), String(newPassword || '')), newPassword); }
   catch (err) { return { success: false, error: err.message }; }
 });
 handle('auth-reset-profit-developer-token', (_, token, newPassword) => {
-  try { return getDb().resetProfitPasswordWithDeveloperCode(String(token || ''), String(newPassword || '')); }
+  try { return syncAutoBackupPasswordAfterProfitChange(getDb().resetProfitPasswordWithDeveloperCode(String(token || ''), String(newPassword || '')), newPassword); }
   catch (err) { return { success: false, error: err.message }; }
 });
 handle('auth-profit-recovery-device', () => {
@@ -1556,6 +1575,7 @@ handle('db-export-json-file', async (_, opts) => {
     if (canceled || !filePath) return { success: false, canceled: true };
     return getDb().exportJsonToFile(filePath, {
       mode,
+      onProgress: (info) => sendBackupProgress(info),
       uiPreferences: opts && opts.uiPreferences,
       backupConfig: (() => { try { return backupMod.loadConfig(app.getPath('userData')); } catch { return undefined; } })()
     });
@@ -1564,6 +1584,13 @@ handle('db-export-json-file', async (_, opts) => {
   }
 });
 
+handle('db-archive-preview', async (_, year) => {
+  try { return getDb().archivePreview(year); } catch (err) { return { success: false, error: err.message }; }
+});
+handle('db-archive-old-years', async (_, opts) => {
+  try { return getDb().archiveOldYears(opts && opts.cutoffYear, { confirmed: !!(opts && opts.confirmed) }); }
+  catch (err) { return { success: false, error: err.message }; }
+});
 handle('db-import-json-file', async (_, opts) => {
   try {
     let filePath = opts && typeof opts.filePath === 'string' ? opts.filePath : '';
@@ -1578,7 +1605,11 @@ handle('db-import-json-file', async (_, opts) => {
     }
     return getDb().importJsonFromFile(filePath, {
       destructiveConfirmed: !!(opts && opts.destructiveConfirmed),
-      dateDecisions: opts && opts.dateDecisions ? opts.dateDecisions : undefined
+      sanitizedConfirmed: !!(opts && opts.sanitizedConfirmed),
+      noFingerprintConfirmed: !!(opts && opts.noFingerprintConfirmed),
+      differencesConfirmed: !!(opts && opts.differencesConfirmed),
+      dateDecisions: opts && opts.dateDecisions ? opts.dateDecisions : undefined,
+      onProgress: (info) => sendBackupProgress(info)
     });
   } catch (err) {
     return { success: false, error: err.message, message: err.message };
@@ -1595,7 +1626,12 @@ handle('db-import-json', (_, jsonStr, absentFromFile, opts) => {
     // PC-001 (مقاس ١٤ ديسمبر): الواجهة بتطبّع الملف قبل الإرسال (بتحوّل الجداول الغايبة لقوائم
     // فاضية)، فالعملية الرئيسية ما كانتش شايفة الغياب أبداً — والاستيراد كان بيمسح مرتجعات
     // المندوبين والدفعات والطبقات والتحصيلات بصمت. الواجهة بقت تبعت أسماء الجداول الغايبة.
-    return getDb().importJson(jsonStr, absentFromFile, opts && opts.preparedInternal === true ? { preparedInternal: true } : undefined);
+    return getDb().importJson(jsonStr, absentFromFile, {
+      ...(opts && opts.preparedInternal === true ? { preparedInternal: true } : {}),
+      sanitizedConfirmed: !!(opts && opts.sanitizedConfirmed),
+      noFingerprintConfirmed: !!(opts && opts.noFingerprintConfirmed),
+      differencesConfirmed: !!(opts && opts.differencesConfirmed)
+    });
   } catch (err) {
     return { success: false, message: err.message };
   }

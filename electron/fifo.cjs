@@ -254,7 +254,8 @@ function reallocateProductFifo(params) {
       const qty = toAmount(l?.quantity);
       if (!(qty > 0)) continue;
       addIn(String(l?.date || ''), -0.9, rawRid || String(l?.id || ''), qty, cost,
-        l?.costUnknown === true || !(cost > 0), 'x' + String(l?.id || ''), String(l?.createdAt || ''));
+        l?.costUnknown === true || !(cost > 0), 'x' + String(l?.id || ''), String(l?.createdAt || ''), undefined,
+        l?.availableFrom ? String(l.availableFrom).slice(0, 10) : undefined);
     }
   }
   // R-016: نفس اليوم بترتيب الإنشاء الحقيقي لا أبجديًا بالمعرّف.

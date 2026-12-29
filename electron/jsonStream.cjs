@@ -61,6 +61,17 @@ function createSectionDigest() {
       hash.update(stableStringify(row === undefined ? null : row), 'utf8');
       count += 1;
     },
+    addRowText(text) {
+      if (!started) { hash.update('[', 'utf8'); started = true; }
+      if (count > 0) hash.update(',', 'utf8');
+      hash.update(text, 'utf8');
+      count += 1;
+    },
+    addValueText(text) {
+      hash.update(text, 'utf8');
+      count = 1;
+      started = true;
+    },
     addValue(value) {
       hash.update(stableStringify(value === undefined ? null : value), 'utf8');
       count = 1;
@@ -109,6 +120,8 @@ function chunksSource(chunks) {
     close() {}
   };
 }
+
+const STRING_STOP_RE = /["\\]/g;
 
 class Parser {
   constructor(source, options) {
@@ -183,12 +196,13 @@ class Parser {
       if (!this.ensure()) this.fail();
       const buf = this.buf;
       const start = this.pos;
-      const quoteAt = buf.indexOf('"', start);
-      const slashAt = buf.indexOf('\\', start);
+      // U04: مسح واحد لأقرب اقتباس/هروب — indexOf منفصل للهروب كان يمسح
+      // باقي المقطع كله لكل نص بلا هروب (تربيعي داخل المقطع).
+      STRING_STOP_RE.lastIndex = start;
+      const stopMatch = STRING_STOP_RE.exec(buf);
       let stop = -1;
       let isQuote = false;
-      if (quoteAt !== -1 && (slashAt === -1 || quoteAt < slashAt)) { stop = quoteAt; isQuote = true; }
-      else if (slashAt !== -1) stop = slashAt;
+      if (stopMatch) { stop = stopMatch.index; isQuote = stopMatch[0] === '"'; }
       if (stop === -1) {
         const segment = buf.slice(start);
         if (/[\u0000-\u001f]/.test(segment)) this.fail();

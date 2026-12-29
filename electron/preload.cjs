@@ -45,7 +45,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Band A: مسار ملف فقط — محتوى JSON لا يعبر للواجهة
   dbExportJsonFile: (opts) => ipcRenderer.invoke('db-export-json-file', opts || {}),
   dbImportJsonFile: (opts) => ipcRenderer.invoke('db-import-json-file', opts || {}),
-  dbImportJson: (json, absentFromFile, opts) => ipcRenderer.invoke('db-import-json', json, absentFromFile, opts && opts.preparedInternal === true ? { preparedInternal: true } : undefined),
+  dbArchivePreview: (year) => ipcRenderer.invoke('db-archive-preview', year),
+  dbArchiveOldYears: (opts) => ipcRenderer.invoke('db-archive-old-years', opts || {}),
+  dbImportJson: (json, absentFromFile, opts) => ipcRenderer.invoke('db-import-json', json, absentFromFile, opts || undefined),
   // (ب-٢): تحضير الاستيراد بلا كتابة — الواجهة تعيد تخصيص التكلفة في الذاكرة ثم تحفظ مرة واحدة.
   dbPrepareImportJson: (json, absentFromFile) => ipcRenderer.invoke('db-prepare-import-json', json, absentFromFile),
   dbDismissMigrationNotice: () => ipcRenderer.invoke('db-dismiss-migration-notice'),

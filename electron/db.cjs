@@ -22,6 +22,7 @@ const licenseRecord = require('./licenseRecord.cjs');
 const activationExpiry = require('./activationExpiry.cjs');
 // ربط الموبايل: سجل المخزون (append-only) وجداول الطابور. نفس الاتصال، نفس المعاملة.
 const syncStore = require('./sync/syncStore.cjs');
+const { repairLayerData } = require('./layerRepair.cjs');
 
 let db = null;
 let writeLocked = false;
@@ -799,6 +800,8 @@ function applySchemaAndMigrations(database) {
     // قرار 10 ديسمبر: طبقة تكلفتها غير معروفة تُحفظ موسومة. العمود nullable، والقيمة الغائبة (NULL)
     // معناها «التكلفة معروفة» — فالبيانات القديمة كلها تُقرأ معروفة زي ما هي، وما بيتغيّر رقم حد شافه.
     addColumnIfMissing(database, 'inventory_layers', 'cost_unknown', 'INTEGER');
+    // U01 (1.7.56): تاريخ إتاحة طبقة المرتجع يُحفظ في القاعدة — غيابه كان يغيّر الربح بعد إعادة التشغيل.
+    addColumnIfMissing(database, 'inventory_layers', 'available_from', 'TEXT');
     database.exec('UPDATE inventory_layers SET seq = rowid WHERE seq IS NULL OR seq = 0');
 
     addColumnIfMissing(database, 'payments', 'stock_receipt_id', 'TEXT DEFAULT ""');
@@ -1553,7 +1556,10 @@ function computeLicenseSnapshot(database) {
     expiryBasis: licenseRow?.expiry_basis || undefined,
     activatedAt: licenseRow?.activated_at || undefined,
     licenseCode: decLicenseCode(licenseRow?.license_code) || undefined,
-    lastSeenAt: licenseRow?.last_seen_at || null
+    lastSeenAt: licenseRow?.last_seen_at || null,
+    // M2: علامة الدفع القديم وبصمة جهازها جزء من «كل شيء» — كانت تسقط من اللقطة
+    legacyPaidAt: licenseRow?.legacy_paid_at || null,
+    machineIdHash: licenseRow?.machine_id_hash || null
   };
   try {
     // ١٢ ديسمبر: نفس مصدر الإقلاع — المشترك على الجهاز الأول، وبعده ملف الحساب.
@@ -2448,7 +2454,7 @@ function loadAllDataInner(options = {}) {
       stockMovementsTotal: 0, stockMovementsTruncated: false,
       safeMode: {
         count: openCapacity.count, wall: openCapacity.wall, limit: openCapacity.limit,
-        message: 'محلك فيه ' + new Intl.NumberFormat('ar-EG').format(openCapacity.count) + ' فاتورة، وهذا أكبر من أن يفتحه هذا الجهاز. بياناتك في مكانها ولم يُحذف منها شيء. خد نسخة احتياطية الآن واحتفظ بها، ثم اتصل بالدعم.'
+        message: 'محلك فيه ' + new Intl.NumberFormat('ar-EG').format(openCapacity.count) + ' فاتورة، وجدار هذا الجهاز ' + new Intl.NumberFormat('ar-EG').format(openCapacity.wall) + ' فاتورة — البيع والحفظ متوقفان في الوضع الآمن حتى لا تضيع بيانات، لكن القراءة والتصدير ونسخة احتياطية شغالة من القاعدة نفسها. الحل بدل الوقوف: من الإعدادات ← النسخ الاحتياطي ← «أرشفة السنوات القديمة» صدّر السنوات القديمة ملفًا للقراءة فقط ثم أكمل البيع، وأرصدة العملاء تفضل كما هي بالقرش.'
       }
     };
   }
@@ -2684,6 +2690,18 @@ function loadAllDataInner(options = {}) {
     try { return Number(database.prepare('SELECT COUNT(*) AS n FROM stock_movements').get()?.n || 0); }
     catch (e) { throw new Error('تعذّر عدّ حركات المخزون — لم تُفتح البيانات ناقصة بصمت: ' + String(e && e.message || e)); }
   })();
+  // U10: أقدم نشاط من القاعدة كلها بـMIN — القائمة المقصوصة (10,000 حركة/500 تدقيق)
+  // كانت تقرأ تاريخاً متأخراً فيُبنى عليه حكم أول المدة.
+  const oldestActivityDate = (() => {
+    try {
+      const row = database.prepare(`SELECT MIN(d) AS d FROM (
+        SELECT MIN(substr(date,1,10)) AS d FROM invoices WHERE date IS NOT NULL AND date <> ''
+        UNION ALL SELECT MIN(substr(date,1,10)) FROM stock_receipts WHERE date IS NOT NULL AND date <> ''
+        UNION ALL SELECT MIN(substr(date,1,10)) FROM stock_movements WHERE date IS NOT NULL AND date <> ''
+      )`).get();
+      return row && row.d ? String(row.d) : null;
+    } catch (e) { throw new Error('تعذّرت قراءة أقدم نشاط — لم تُفتح البيانات ناقصة بصمت: ' + String(e && e.message || e)); }
+  })();
   const stockMovements = database.prepare(`SELECT * FROM stock_movements ORDER BY date DESC, rowid DESC LIMIT ${STOCK_MOVEMENT_LOAD_LIMIT}`).all().map(r => ({
     id: r.id, productId: r.product_id, productName: r.product_name, type: r.type,
     quantity: r.quantity, reference: r.reference || '', date: r.date, notes: r.notes || ''
@@ -2713,6 +2731,7 @@ function loadAllDataInner(options = {}) {
       id: r.id, productId: r.product_id, quantity: r.quantity, unitCost: r.unit_cost,
       ...(r.cost_unknown === 1 || r.cost_unknown === '1' ? { costUnknown: true } : {}),
       receiptId: r.receipt_id, date: r.date,
+      ...(r.available_from ? { availableFrom: r.available_from } : {}),
       seq: r.seq || undefined,
       createdAt: r.created_at || undefined
     }));
@@ -2868,7 +2887,7 @@ function loadAllDataInner(options = {}) {
     }
     return d;
   };
-  return restoreRawTextOfMarks(normalizeLoadedAmounts({
+  const assembledLoad = restoreRawTextOfMarks(normalizeLoadedAmounts({
     // PC-031/PC-027: تعديل من برّه البرنامج — الشاشة بتحذّر منه. `match:true` = سليم.
     externalModification: (dbSealStatus && dbSealStatus.known && dbSealStatus.match === false)
       ? { detected: true, at: String(dbSealStatus.at || ''), expected: String(dbSealStatus.expected || ''), actual: String(dbSealStatus.actual || ''), ...sealPendingInfo(dbSealStatus) }
@@ -2892,6 +2911,7 @@ function loadAllDataInner(options = {}) {
     damagedInvoiceIds,
     duplicateNumberIds,
     stockMovementsTotal,
+    oldestActivityDate,
     stockMovementsTruncated: stockMovementsTotal > stockMovements.length,
     auditLogsTotal,
     auditLogsTruncated: auditLogsTotal > auditLogs.length,
@@ -2906,7 +2926,7 @@ function loadAllDataInner(options = {}) {
       wall: openCapacity.wall,
       limit: openCapacity.limit,
       message: openCapacity.state === 'warn'
-        ? `محلك فيه ${new Intl.NumberFormat('ar-EG').format(openCapacity.count)} فاتورة، وهو أكبر من أن يفتح بسرعة على هذا الجهاز. البيانات كاملة ولم يُحذف منها شيء، لكن الفتح قد يبطؤ — والنسخ الاحتياطي يعمل كالمعتاد.`
+        ? `تنبيه قبل الجدار: محلك فيه ${new Intl.NumberFormat('ar-EG').format(openCapacity.count)} فاتورة، وجدار هذا الجهاز ${new Intl.NumberFormat('ar-EG').format(openCapacity.wall)} فاتورة — فاضل ${new Intl.NumberFormat('ar-EG').format(Math.max(0, openCapacity.wall - openCapacity.count))} فاتورة ويقف الحفظ في الوضع الآمن. أرشف السنوات القديمة من الإعدادات ← النسخ الاحتياطي قبل ما توصل للجدار، وأرصدة العملاء تفضل كما هي.`
         : ''
     } } : {}),
     // ص13: قاعدة أخرى على الجهاز نفسه لمستخدم ويندوز آخر — تُقال للمحل بدل أن يُفتح على قاعدة فارغة بصمت.
@@ -2918,6 +2938,13 @@ function loadAllDataInner(options = {}) {
       }
     } : {})
   }));
+  // 1.7.58: قاعدة متضررة أصلًا تُرمَّم عند الفتح؛ الحفظ التالي يكتب الترميم.
+  const loadRepair = repairLayerData(assembledLoad);
+  if (loadRepair.report.warnings.length) {
+    loadRepair.data.layerRepairNotice = loadRepair.report.warnings.join(' ');
+    return loadRepair.data;
+  }
+  return assembledLoad;
 }
 
 // AG-P1-10: جدول ناقص في الحمولة كان يعني مسحاً صامتاً للجدول كله. نرفض الحفظ قبل أي كتابة
@@ -2985,6 +3012,20 @@ const TABLE_LABELS = {
   stockMovements: 'حركات المخزون', auditLogs: 'سجل التدقيق'
 };
 function tableLabel(table) { return TABLE_LABELS[table] || table; }
+const IMPORT_SECTION_LABELS = {
+  customers: 'العملاء', representatives: 'المناديب', products: 'الأصناف', invoices: 'الفواتير',
+  collections: 'التحصيلات', returns: 'مرتجعات العملاء', stockReceipts: 'استلامات المخزون',
+  representativeReturns: 'مرتجعات المناديب', payments: 'دفعات المناديب', expenses: 'المصروفات',
+  stockMovements: 'حركات المخزون', inventoryLayers: 'طبقات المخزون', auditLogs: 'سجل التدقيق',
+  openingInventoryDocs: 'مستندات أول المدة', openingInventoryAdjustments: 'تسويات أول المدة',
+  appliedSyncOpIds: 'عمليات المزامنة المطبقة', damagedJsonCells: 'الخلايا التالفة',
+  damagedDocuments: 'المستندات التالفة', damagedInvoiceIds: 'الفواتير التالفة',
+  duplicateNumberIds: 'أرقام الفواتير المكررة', moneyMarks: 'علامات المبالغ'
+};
+function importSectionLabel(section) {
+  const base = String(section || '').split('.')[0];
+  return IMPORT_SECTION_LABELS[base] || 'قسم غير معروف';
+}
 
 /** مقارنة قيم: نفس الشكل بعد التحميل، لا نص JSON ولا صف SQL خام. */
 function deepEqualValues(a, b) {
@@ -3715,6 +3756,12 @@ function saveAllDataInner(data, options = {}) {
   // واحدة في المعاملة الخارجية للاستيراد، لا في كل قطعة (ختم لكل قطعة =
   // بصمة ملف القاعدة كله مئات المرات). القطعة تكتب صفوفها بنفس قواعد الحفظ.
   const streamChunk = options.streamImportChunk === true;
+  // H2 دلالات البابين حرفياً: الاستيراد = اتحاد (صفوف الهدف فقط تبقى في
+  // الجداول الإلحاقية، وعند نفس المعرّف الملف يكسب)؛ الاستعادة الكاملة =
+  // استبدال دقيق (لا بقاء لصف هدف فقط). في الحالتين إجماليات الفاتورة من
+  // الملف كما هي — قاعدة «بنود لم تتغيّر ⇒ إجمالي مخزَّن» للحفظ العادي فقط،
+  // وكانت تسقط إجمالي الملف (ملف 20 وهدف 999 يبقى 999).
+  const importFileWins = streamChunk || options.importFileWins === true;
   // PC-027 (قرار ١٤ ديسمبر): رقم المراجعة/الختم يُقرأ من **القرص** وقت الحفظ، مش من الذاكرة.
   // أي تعديل خارجي بين آخر حفظ وده يوقف الحفظ برسالة صريحة بدل ما يدهس التعديل بصمت.
   try {
@@ -3827,8 +3874,9 @@ function saveAllDataInner(data, options = {}) {
   // AG-P1-11/12: الاستعادة الكاملة الصريحة (options.fullRestore) هي المسار الوحيد الذي يجوز فيه
   // استبدال جدولي الحركات والتدقيق، لأن حالة الملف هي الحالة المطلوبة.
   const fullRestore = options.fullRestore === true;
-  const allowedReplace = fullRestore ? [...REPLACEABLE_TABLES, ...APPEND_ONLY_TABLES] : REPLACEABLE_TABLES;
-  const requestedWithRestore = fullRestore && replaceAll ? [...requestedReplace, ...APPEND_ONLY_TABLES] : requestedReplace;
+  const fullImportReplace = options.fullImportReplace === true;
+  const allowedReplace = (fullRestore || fullImportReplace) ? [...REPLACEABLE_TABLES, ...APPEND_ONLY_TABLES] : REPLACEABLE_TABLES;
+  const requestedWithRestore = (fullRestore || fullImportReplace) && replaceAll ? [...requestedReplace, ...APPEND_ONLY_TABLES] : requestedReplace;
   const replaceTables = streamChunk ? [] : requestedWithRestore.filter((t) => allowedReplace.includes(t) && !keepTables.includes(t));
   const validationReplaceTables = streamChunk && Array.isArray(options.streamReplaceTables)
     ? options.streamReplaceTables : replaceTables;
@@ -3862,9 +3910,16 @@ function saveAllDataInner(data, options = {}) {
   if (destructive) {
     return { success: false, needsDestructiveConfirmation: true, removal: destructive.removal, error: destructive.message };
   }
+  // 1.7.58: ترميم طبقات متضررة قبل فحص التكرار — حذف مرتجع مندوب قديم كان
+  // ينتج طبقة بلا صنف أو بمعرّف مكرر فيُرفض الحفظ كله. الدليل الوحيد فقط.
+  let layerRepairWarnings = [];
+  if (Array.isArray(data.inventoryLayers) && data.inventoryLayers.length) {
+    const repairedSave = repairLayerData(data);
+    if (repairedSave.report.warnings.length) { data = repairedSave.data; layerRepairWarnings = repairedSave.report.warnings; }
+  }
   const validation = validateSavePayload(data, { replaceTables: validationReplaceTables, keepTables, storedRows, restoreMode: replaceAll || fullRestore || streamChunk });
   const refusals = validation.refusals;
-  const validationWarnings = validation.warnings;
+  const validationWarnings = [...layerRepairWarnings, ...validation.warnings];
   if (refusals.length > 0) {
     // الرفض بسبب بيانات لا ينجح بإعادة المحاولة: نفس الحمولة تُرفض مرة أخرى، فلا يُعرض زر «إعادة المحاولة».
     return { success: false, error: describeRefusals(refusals), refusals, retryable: false };
@@ -4075,7 +4130,7 @@ function saveAllDataInner(data, options = {}) {
       const unreadableDiscount = isUnreadableMoneyText(inv.discount);
       let derivedSubtotal = unreadableSubtotal ? inv.subtotal : (Number(inv.subtotal) || 0);
       let derivedTotal = unreadableTotal ? inv.total : (Number(inv.total) || 0);
-      if (storedInvoice && !itemsChanged) {
+      if (!importFileWins && storedInvoice && !itemsChanged) {
         derivedSubtotal = unreadableSubtotal ? inv.subtotal : storedInvoice.subtotal;
         // AG-P1-15/J (حكم الخصم): بنود لم تتغيّر لكن الخصم تغيّر — الإجمالي يُشتق من المجموع المخزَّن
         // ناقص الخصم الجديد. تركه على قيمته القديمة ينتج صفاً مجموعه الفرعي ناقص خصمه لا يساوي إجماليه،
@@ -4087,7 +4142,7 @@ function saveAllDataInner(data, options = {}) {
           : (storedDiscount !== newDiscount
             ? Math.max(0, (Number(storedInvoice.subtotal) || 0) - Math.min(newDiscount, Number(storedInvoice.subtotal) || 0))
             : storedInvoice.total);
-      } else if (!keepDamagedCell && itemsArr.length > 0) {
+      } else if (!importFileWins && !keepDamagedCell && itemsArr.length > 0) {
         const itemsTotal = itemsArr.reduce((sum, it) => {
           const lineTotal = Number(it && it.total);
           if (Number.isFinite(lineTotal)) return sum + lineTotal;
@@ -4341,8 +4396,14 @@ function saveAllDataInner(data, options = {}) {
     } catch (e) {
       throw new Error('تعذّر تنظيف حركات المخزون — لم يُحفظ شيء: ' + String(e && e.message || e));
     }
-    const insMov = database.prepare(`INSERT OR IGNORE INTO stock_movements (id,product_id,product_name,type,quantity,reference,date,notes)
-      VALUES (@id,@productId,@productName,@type,@quantity,@reference,@date,@notes)`);
+    const insMov = database.prepare(importFileWins
+      ? `INSERT INTO stock_movements (id,product_id,product_name,type,quantity,reference,date,notes)
+        VALUES (@id,@productId,@productName,@type,@quantity,@reference,@date,@notes)
+        ON CONFLICT(id) DO UPDATE SET product_id=excluded.product_id, product_name=excluded.product_name,
+          type=excluded.type, quantity=excluded.quantity, reference=excluded.reference,
+          date=excluded.date, notes=excluded.notes`
+      : `INSERT OR IGNORE INTO stock_movements (id,product_id,product_name,type,quantity,reference,date,notes)
+        VALUES (@id,@productId,@productName,@type,@quantity,@reference,@date,@notes)`);
     for (const m of rows.stockMovements) {
       insMov.run({
         id: m.id, productId: m.productId || '', productName: m.productName || '', type: m.type || '',
@@ -4427,7 +4488,11 @@ function saveAllDataInner(data, options = {}) {
         ? licenseMod.verifyLicenseCodeForDevice(lic.licenseCode)
         : licenseMod.isStoredLicenseValid(lic.licenseCode, currentMachineId))
       : { valid: false };
-    if (verified.valid) {
+    const preserveExistingActivation = options.preserveExistingActivation === true && (() => {
+      try { const r = database.prepare('SELECT activated, license_code, legacy_paid_at FROM license WHERE id = 1').get();
+        return !!(r && Number(r.activated) === 1); } catch { return false; }
+    })();
+    if (verified.valid && !preserveExistingActivation) {
       // activated_at: الختم بيتكتب عند **أول** تفعيل ناجح (لحظة الحفظ) وما بيتغيّرش بعد كده —
       // `COALESCE(activated_at, @activatedAt)` بتحفظ المخزَّن. ١٢ ديسمبر (مراجعة عدائية): كان
       // بيفضل NULL لما الحمولة مش حاملة تاريخ، والصف السنوي كان بيطلع بانتهاء صح وتاريخ تفعيل
@@ -4466,8 +4531,8 @@ function saveAllDataInner(data, options = {}) {
     // علامة أعلى ساعة بتتكتب هنا بس (حكم 13:58): مسار القراءة ما بيكتبش على القرص.
     persistTrialHighWater(database);
 
-    const insLayer = database.prepare(`INSERT OR REPLACE INTO inventory_layers (id,product_id,quantity,unit_cost,cost_unknown,receipt_id,date,seq,created_at)
-      VALUES (@id,@productId,@quantity,@unitCost,@costUnknown,@receiptId,@date,@seq,@createdAt)`);
+    const insLayer = database.prepare(`INSERT OR REPLACE INTO inventory_layers (id,product_id,quantity,unit_cost,cost_unknown,receipt_id,date,available_from,seq,created_at)
+      VALUES (@id,@productId,@quantity,@unitCost,@costUnknown,@receiptId,@date,@availableFrom,@seq,@createdAt)`);
     let fallbackSeq = 0;
     for (const l of rows.inventoryLayers) {
       fallbackSeq++;
@@ -4476,10 +4541,11 @@ function saveAllDataInner(data, options = {}) {
         // التكلفة غير المعروفة تُوسم، مش تُقرأ صفراً: الوسم الصريح، أو غياب تكلفة مقروءة
         // (null/undefined/غير رقم) — وهي الشكل اللي بيجي من نسخة قديمة أو استيراد معدّل يدوياً.
         // العمود unit_cost لا يقبل null، فالقيمة تُكتب 0 والحقيقة في cost_unknown.
-        unitCost: layerCostIsUnknown(l) ? 0 : l.unitCost,
+        unitCost: layerCostIsUnknown(l) && String(l.productId || '').trim() ? 0 : (Number(l.unitCost) || 0),
         // 1 لما التكلفة غير معروفة، وNULL (غائب) لما تكون معروفة
         costUnknown: layerCostIsUnknown(l) ? 1 : null,
         receiptId: l.receiptId, date: l.date,
+        availableFrom: (typeof l.availableFrom === 'string' && l.availableFrom.trim()) ? l.availableFrom.trim().slice(0, 10) : null,
         seq: Number.isFinite(Number(l.seq)) && Number(l.seq) > 0 ? Number(l.seq) : fallbackSeq,
         createdAt: l.createdAt || saveNow
       });
@@ -4551,7 +4617,11 @@ function saveAllDataInner(data, options = {}) {
       if (!streamChunk && rows.auditLogs.length > 500) rows.auditLogs = rows.auditLogs.slice(0, 500);
       auditRowForResult = generatedAudit;
     }
-    const insAudit = database.prepare(`INSERT OR IGNORE INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES (@id,@action,@entity,@entityId,@details,@timestamp)`);
+    const insAudit = database.prepare(importFileWins
+      ? `INSERT INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES (@id,@action,@entity,@entityId,@details,@timestamp)
+        ON CONFLICT(id) DO UPDATE SET action=excluded.action, entity=excluded.entity,
+          entity_id=excluded.entity_id, details=excluded.details, timestamp=excluded.timestamp`
+      : `INSERT OR IGNORE INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES (@id,@action,@entity,@entityId,@details,@timestamp)`);
     for (const a of rows.auditLogs) {
       insAudit.run({ id: a.id, action: a.action, entity: a.entity, entityId: a.entityId || '', details: a.details || '', timestamp: a.timestamp });
     }
@@ -4653,6 +4723,19 @@ function saveAllDataInner(data, options = {}) {
   // الدمج النهائي مرة واحدة قبل الختم تحت (كان مرتين في كل حفظ).
 
   const warnings = [...validationWarnings];
+  // U05: فجوة تحصيل بلا فاتورة تُسمّى في الحفظ الكامل كما في التفاضلي والشاشة.
+  if (!streamChunk) {
+    try {
+      const gaps = database.prepare(`SELECT c.amount, c.date FROM collections c
+        WHERE c.invoice_id IS NOT NULL AND c.invoice_id <> ''
+          AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.id = c.invoice_id)
+        ORDER BY c.date LIMIT 20`).all();
+      if (gaps.length) {
+        const total = gaps.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+        warnings.push(`تحصيل بلا فاتورة (فجوة مقصودة): ${gaps.length} تحصيل بمجموع ${Math.round(total * 100) / 100} (${gaps.map((r) => `${r.amount} بتاريخ ${r.date}`).join('، ')}) — المال المقبوض ما اتمسحش. الخطوة التالية لو عايز تسدّ الفجوة: احذف التحصيل نفسه من شاشة التحصيلات أو اربطه بفاتورة تانية لنفس العميل.`);
+      }
+    } catch { /* جدول قديم */ }
+  }
   // M46: تحديث فهرس التلف للمستندات المكتوبة فقط.
   try {
     const rawIndex = database.prepare("SELECT value FROM meta WHERE key = 'damaged_items_index'").get()?.value;
@@ -4880,7 +4963,23 @@ function saveDeltaData(payload, options = {}) {
   for (const t of Object.keys(DELTA_SQL_TABLES)) {
     const spec = delta.tables[t] || {};
     tables[t] = Array.isArray(spec.upsert) ? spec.upsert : [];
-    deleteIds[t] = Array.isArray(spec.deleteIds) ? spec.deleteIds.map(String) : [];
+    deleteIds[t] = Array.isArray(spec.deleteIds) ? [...new Set(spec.deleteIds.map(String))] : [];
+  }
+  // 1.7.59 (توصية دليل خارجي): معرّف مكرر داخل upsert تفاضلي يُرفض قبل أي
+  // كتابة، لا يسحق صفٌّ آخر بصمت. الطبقات مستثناة هنا فقط لأن ترميم 1.7.58
+  // يدمج المتضررة بتحذير مسمّى ويحفظ الكمية والقيمة، أو يرفض السالب المكرر.
+  for (const t of Object.keys(DELTA_SQL_TABLES)) {
+    if (t === 'inventoryLayers') continue;
+    const seen = new Set();
+    for (const row of tables[t]) {
+      const id = row && row.id !== undefined && row.id !== null ? String(row.id) : '';
+      if (!id) continue;
+      if (seen.has(id)) {
+        return { success: false, retryable: false,
+          error: 'لم يُحفظ شيء — صفّان في ' + (TABLE_SHOP_LABELS[t] || t) + ' يحملان المعرّف نفسه في حفظ واحد. احذف الصف المكرر ثم أعد المحاولة.' };
+      }
+      seen.add(id);
+    }
   }
   // حذف واسع: نفس عتبات الحفظ الكامل، بعدد المحذوف صراحة مقابل المخزَّن.
   if (options.destructiveConfirmed !== true) {
@@ -4919,7 +5018,8 @@ function saveDeltaData(payload, options = {}) {
     ['representatives', 'payments', 'representative_id', 'دفعة', 'payments'],
     ['representatives', 'customers', 'representative_id', 'عميل', 'customers'],
     ['representatives', 'expenses', 'representative_id', 'مصروف', 'expenses'],
-    ['invoices', 'collections', 'invoice_id', 'تحصيل', 'collections'],
+    // U05: حذف فاتورة عليها تحصيل فجوة مقصودة (المال المقبوض لا يُمسح) —
+    // التفاضلي لا يناقض الكامل/الشاشة؛ الفجوة تُسمّى تحذيراً تحت.
     ['invoices', 'returns', 'invoice_id', 'مرتجع', 'returns'],
     ['stockReceipts', 'payments', 'stock_receipt_id', 'دفعة', 'payments']
   ];
@@ -4964,7 +5064,7 @@ function saveDeltaData(payload, options = {}) {
     }
   }
   const refFields = [
-    ['invoices','customerId','customers'],['collections','customerId','customers'],['collections','invoiceId','invoices'],
+    ['invoices','customerId','customers'],['collections','customerId','customers'],
     ['returns','customerId','customers'],['returns','invoiceId','invoices'],
     ['stockReceipts','representativeId','representatives'],['representativeReturns','representativeId','representatives'],
     ['payments','representativeId','representatives'],['payments','stockReceiptId','stockReceipts'],
@@ -5006,7 +5106,20 @@ function saveDeltaData(payload, options = {}) {
     return { success: false, error: 'الحفظ التفاضلي فشل كله (تعديلات وحذف في معاملة واحدة، لم يُكتب شيء): ' + String(e && e.message || e) };
   }
   if (!result || result.success === false) return result;
-  return { ...result, delta: true, deleted: result.deleted || {} };
+  const gapWarnings = [];
+  if ((deleteIds.invoices || []).length) {
+    const deletedCollections = new Set(deleteIds.collections || []);
+    for (const invId of deleteIds.invoices) {
+      const rows = database.prepare('SELECT id, amount, date FROM collections WHERE invoice_id = ?').all(invId)
+        .filter((r) => !deletedCollections.has(String(r.id)));
+      if (rows.length) {
+        const total = rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+        gapWarnings.push(`تحصيل بلا فاتورة (فجوة مقصودة): ${rows.length} تحصيل بمجموع ${Math.round(total * 100) / 100} بتاريخ ${rows.map((r) => r.date).join('، ')} بقى بعد حذف فاتورته — المال المقبوض ما اتمسحش، وهيظهر في التقارير كتحصيل بلا فاتورة. الخطوة التالية لو عايز تسدّ الفجوة: احذف التحصيل نفسه من شاشة التحصيلات أو اربطه بفاتورة تانية لنفس العميل.`);
+      }
+    }
+  }
+  return { ...result, delta: true, deleted: result.deleted || {},
+    warnings: [...(Array.isArray(result.warnings) ? result.warnings : []), ...gapWarnings] };
 }
 
 /** M06: بنود فواتير بالمعرّفات — استعلام واحد لكل دفعة، لا استعلام لكل فاتورة. */
@@ -5094,6 +5207,18 @@ function verifyProfitPassword(password) {
     attemptsLeft: fail.attemptsLeft, maxAttempts: PROFIT_PW_MAX_ATTEMPTS,
     ...(fail.locked ? { error: `محاولات كثيرة خاطئة — الصفحة مقفولة ${Math.round(PROFIT_PW_LOCK_MS / 1000)} ثانية.` } : {})
   };
+}
+
+
+/** مطابقة هادئة بلا عدّاد محاولات — لفحص تزامن كلمة النسخ التلقائي (M4). */
+function profitPasswordMatches(password) {
+  try {
+    const database = initDatabase();
+    const row = database.prepare('SELECT profit_password FROM settings WHERE id = 1').get();
+    const stored = row?.profit_password || '';
+    if (!stored || !String(stored).trim() || isLegacyDefaultStored(stored)) return false;
+    return verifyPasswordAgainstStored(String(password || ''), stored);
+  } catch { return false; }
 }
 
 function setProfitPassword(oldPassword, newPassword) {
@@ -5251,7 +5376,8 @@ function developerDailyBase() {
   return out;
 }
 function deriveDeveloperDailyCode(dateStr) {
-  // الشكل بقرار المالك: جزء ثابت سري + جزء يومي (اليوم + الشهر + ٥) بحرف تحقق.
+  // الشكل النهائي بقرار المالك (1.7.56): جزء ثابت سري يليه مباشرة (اليوم + الشهر + ٥) رقمان فقط، بلا شرطة.
+  // لا حرف تحقق ولا مولّد: المالك يحسبها بنفسه ويلصق الرقمين بجوار الجزء الثابت.
   const mac = crypto.createHmac('sha256', developerDailyBase()).update('AGP-DEV-FIXED').digest();
   let bits = 0, value = 0, fixed = '';
   for (const b of mac) {
@@ -5260,11 +5386,8 @@ function deriveDeveloperDailyCode(dateStr) {
     if (fixed.length >= 6) break;
   }
   const [, m, d] = String(dateStr).split('-').map(Number);
-  const daily = d + m + 5;
-  let sum = daily * 7;
-  for (let i = 0; i < fixed.length; i++) sum += RECOVERY_ALPHABET.indexOf(fixed[i]) * (i + 3);
-  const check = RECOVERY_ALPHABET[sum % 32];
-  return fixed + '-' + String(daily).padStart(2, '0') + check;
+  const daily = d + m + 5; // ٧..٤٨ دائمًا رقمان
+  return fixed + String(daily).padStart(2, '0');
 }
 function resetProfitPasswordWithDeveloperCode(code, newPassword, nowOverride) {
   const database = initDatabase();
@@ -5276,13 +5399,15 @@ function resetProfitPasswordWithDeveloperCode(code, newPassword, nowOverride) {
     const f = noteProfitRecoveryFailure(database);
     return { success: false, locked: f.locked, attemptsLeft: f.attemptsLeft, error };
   };
-  const entered = String(code || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+  // بلا شرطة نهائيًا بقرار المالك: ٨ خانات متصلة فقط (ثابت ٦ + رقمان)، وأي شرطة تُرفض.
+  const entered = String(code || '').trim().toUpperCase();
+  if (!/^[0-9A-Z]{8}$/.test(entered)) return fail('كود الاسترداد غير صحيح');
   const fmt = (d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
   const now = nowOverride instanceof Date && !Number.isNaN(nowOverride.getTime()) ? nowOverride : new Date();
   const dates = [0, -1, 1].map((off) => fmt(new Date(now.getFullYear(), now.getMonth(), now.getDate() + off)));
   let matchedDate = '';
   for (const ds of dates) {
-    const expected = deriveDeveloperDailyCode(ds).replace(/-/g, '');
+    const expected = deriveDeveloperDailyCode(ds);
     const a = Buffer.from(entered), b = Buffer.from(expected);
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) { matchedDate = ds; break; }
   }
@@ -5728,12 +5853,14 @@ function stableStringify(v){
 // Key-name based (snake_case + camelCase), so consumedLayers.unitCost, returnCostParts,
 // returns.total_cost, opening costs and sync payloads cannot leak through a new nesting.
 const SANITIZED_STRIP_KEYS = new Set([
-  'costAtSale','unitCost','cost','purchasePrice','purchase_price','totalCost','total_cost',
-  'totalValue','total_value','totalValuedAmount','consumedLayers','returnCostParts','costParts',
+  'costAtSale','manualUnitCost','unitCost','cost','purchasePrice','purchase_price','totalCost','total_cost',
+  'totalValue','total_value','totalValuedAmount','total_valued_amount','consumedLayers','returnCostParts','costParts',
+  'legacyPaidAt','legacy_paid_at','expiryBasis','expiry_basis','profit_recovery_hash','profit_recovery_created_at',
+  'profit_dev_code_used_dates','profit_dev_token_used_nonces','db_seal','seal_anchor',
   'licenseCode','license_code','hwFingerprint','hw_fingerprint','machineId','machine_id',
   'machineIdHash','machine_id_hash','lastSeenAt','last_seen_at','profitPassword','profit_password',
   'settingsPasswordHash','autoBackupPasswordEnc','password','passwordHash','token','tokens',
-  'syncToken','pairCode','pair_code','secret','secrets','privateKey','apiKey','authToken',
+  'syncToken','pairCode','pair_code','secret','secrets','privateKey','apiKey','authToken','inviteCode','invite_code','deviceId','device_id',
   'databaseTables','uiPreferences','backupConfig','stock_ledger','sync_ops','sync_devices',
   'sync_pair_codes','sync_conflicts','sync_applied_ops','sync_op_rejections'
 ]);
@@ -5749,21 +5876,106 @@ function redactSanitizedAuditDetails(text){
   out = out.replace(/("(?:purchasePrice|unitCost|costAtSale|totalCost|profitPassword|settingsPasswordHash|licenseCode)"\s*:\s*)("[^"]*"|[^,}\s]+)/g, '$1"[محذوف]"');
   return out;
 }
-function stripSanitizedDeep(v){
+function stripSanitizedDeep(v, contextKey=''){
   if(typeof v === 'string') return redactSanitizedAuditDetails(v);
-  if(Array.isArray(v)) return v.map(stripSanitizedDeep);
+  if(Array.isArray(v)) return v.map((x)=>stripSanitizedDeep(x, contextKey));
   if(v && typeof v==='object'){
     const out={};
     for(const [k,val] of Object.entries(v)){
       if(SANITIZED_STRIP_KEYS.has(k)) continue;
+      // صف الترخيص كله حالة جهاز (activated/type/machine/legacy) — لا حقل منه يخرج منقّحاً
+      if(k==='license') { out[k]={}; continue; }
       // payload JSON strings inside sync rows can embed costs/secrets: drop payload-ish keys too
       if(/^(payload|payload_json|op_payload)$/i.test(k)) continue;
-      out[k]=stripSanitizedDeep(val);
+      if((contextKey==='representativeReturns'||contextKey==='stockReceipts') && (k==='unitPrice'||k==='total')) continue;
+      out[k]=stripSanitizedDeep(val, (k==='representativeReturns'||k==='stockReceipts') ? k : ((contextKey==='representativeReturns'||contextKey==='stockReceipts') && k==='items' ? contextKey : ''));
     }
     return out;
   }
   return v;
 }
+
+/**
+ * 1.7.56 (H1): تنقية لقطة .agpbackup منقّحة — صنف كامل لا قائمة أعمدة
+ * ناقصة. كان يتسرّب: returns.total_cost، opening.total_valued_amount،
+ * groups_json.unitCost، consumedLayers.unitCost داخل items_json،
+ * sync_ops.payload_json وsync_conflicts، meta.profit_recovery_hash،
+ * وصف الترخيص (activated/type/machine/legacy)، وunit_cost الطبقات
+ * (UPDATE ...=NULL كان يفشل على NOT NULL فيبقى الرقم).
+ * الحكم: كل جدول يُفحص بمخططه الحي — عمود تكلفة/سر يُصفَّر بقيمة
+ * يقبلها عموده مع وسم مجهول، كل *_json يُنقّى عميقاً (التالف يُفرَّغ
+ * لأنه قد يحمل تكلفة نصية)، جداول sync_* وstock_ledger تُفرَّغ،
+ * meta بقائمة سماح، الترخيص يرجع trial فارغاً، ونصوص details/notes
+ * تُحجب عناوين التكلفة/السر فيها. القاعدة الحية لا تُمسّ (لقطة فقط).
+ */
+function sanitizeSnapshotDatabase(database) {
+  const tables = database.prepare(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().map((r) => String(r.name));
+  const COST_SECRET_COL = /(cost|purchase_price|total_value|total_valued|profit_password|password|token|secret|license_code|machine|hw_fingerprint|legacy_paid)/i;
+  for (const table of tables) {
+    const cols = database.prepare(`PRAGMA table_info(${table})`).all();
+    const colNames = cols.map((c) => String(c.name));
+    if (/^sync_/.test(table) || table === 'stock_ledger') {
+      if (table === 'stock_ledger') {
+        try { database.exec('DROP TRIGGER IF EXISTS stock_ledger_no_delete'); } catch { /* */ }
+        try { database.exec('DROP TRIGGER IF EXISTS stock_ledger_no_update'); } catch { /* */ }
+        try { database.exec('DROP TRIGGER IF EXISTS stock_ledger_no_replace'); } catch { /* */ }
+      }
+      database.exec(`DELETE FROM ${table}`);
+      continue;
+    }
+    if (table === 'meta') {
+      database.exec("DELETE FROM meta WHERE key NOT IN ('invoice_seq','schema_version')");
+      continue;
+    }
+    if (table === 'license') {
+      const sets = [];
+      const vals = { activated: 0, type: 'trial', machine_id: '', expires_at: null, activated_at: null,
+        license_code: '', expiry_basis: null, last_seen_at: null, hw_fingerprint: null,
+        legacy_paid_at: null, machine_id_hash: null };
+      for (const [col, val] of Object.entries(vals)) {
+        if (colNames.includes(col)) sets.push(`${col} = ${val === null ? 'NULL' : typeof val === 'number' ? String(val) : `'${val}'`}`);
+      }
+      if (sets.length) database.exec(`UPDATE license SET ${sets.join(', ')}`);
+      continue;
+    }
+    for (const col of cols) {
+      const name = String(col.name);
+      if (COST_SECRET_COL.test(name) && !/cost_unknown|unknown_cost/.test(name)) {
+        const isText = /TEXT|CHAR|CLOB/i.test(String(col.type || ''));
+        const empty = col.notnull ? (isText ? "''" : '0') : 'NULL';
+        database.exec(`UPDATE ${table} SET ${name} = ${empty}`);
+      }
+    }
+    if (colNames.includes('cost_unknown')) {
+      try { database.exec(`UPDATE ${table} SET cost_unknown = 1`); } catch { /* */ }
+    }
+    if (table === 'opening_inventory_docs' && colNames.includes('unknown_cost_count') && colNames.includes('item_count')) {
+      try { database.exec('UPDATE opening_inventory_docs SET unknown_cost_count = item_count'); } catch { /* */ }
+    }
+    for (const col of cols) {
+      const name = String(col.name);
+      if (/_json$/i.test(name)) {
+        const rows = database.prepare(`SELECT rowid AS __rid, ${name} AS __v FROM ${table}`).all();
+        const upd = database.prepare(`UPDATE ${table} SET ${name} = ? WHERE rowid = ?`);
+        for (const r of rows) {
+          if (r.__v === null || r.__v === undefined || r.__v === '') continue;
+          let parsed;
+          try { parsed = JSON.parse(String(r.__v)); } catch { upd.run('[]', r.__rid); continue; }
+          upd.run(JSON.stringify(stripSanitizedDeep(parsed, table==='representative_returns' ? 'representativeReturns' : table==='stock_receipts' ? 'stockReceipts' : '')), r.__rid);
+        }
+      } else if (name === 'details' || name === 'notes') {
+        const rows = database.prepare(`SELECT rowid AS __rid, ${name} AS __v FROM ${table} WHERE ${name} IS NOT NULL AND ${name} <> ''`).all();
+        const upd = database.prepare(`UPDATE ${table} SET ${name} = ? WHERE rowid = ?`);
+        for (const r of rows) upd.run(redactSanitizedAuditDetails(String(r.__v || '')), r.__rid);
+      }
+    }
+  }
+  try { database.exec('VACUUM'); } catch { /* اللقطة صالحة حتى لو تعذّر */ }
+  try { database.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* */ }
+  return { sanitized: true, tables: tables.length };
+}
+
 function exportDigestOf(payload){
   const clone={...payload}; const meta={...(clone.exportMeta||{})}; delete meta.digest; clone.exportMeta=meta;
   return require('crypto').createHash('sha256').update(stableStringify(clone),'utf8').digest('hex');
@@ -5794,6 +6006,8 @@ function exportJson(options = {}) {
         licenseCode: decLicenseCode(licenseRow?.license_code) || full.license.licenseCode || '',
         machineId: licenseRow?.machine_id || full.license.machineId || '',
         hwFingerprint: licenseRow?.hw_fingerprint || undefined,
+        legacyPaidAt: licenseRow?.legacy_paid_at || null,
+        machineIdHash: licenseRow?.machine_id_hash || null,
         lastSeenAt: licenseRow?.last_seen_at || undefined } : full.license)
     : (full.license
       ? { ...full.license, licenseCode: undefined, hwFingerprint: undefined, lastSeenAt: undefined, machineId: undefined }
@@ -5809,7 +6023,7 @@ function exportJson(options = {}) {
     })
   }));
   const stripCostFields = (obj) => {
-    const { costAtSale, unitCost, cost, purchasePrice, ...rest } = obj || {};
+    const { costAtSale, unitCost, cost, purchasePrice, manualUnitCost, ...rest } = obj || {};
     return rest;
   };
   const stripItemCosts = (rows) => (rows || []).map((row) => ({
@@ -6043,8 +6257,10 @@ function exportContext(database, mode, options) {
         licenseCode: decLicenseCode(licenseRow?.license_code) || licenseSnapshot.licenseCode || '',
         machineId: licenseRow?.machine_id || licenseSnapshot.machineId || '',
         hwFingerprint: licenseRow?.hw_fingerprint || undefined,
+        legacyPaidAt: licenseRow?.legacy_paid_at || null,
+        machineIdHash: licenseRow?.machine_id_hash || null,
         lastSeenAt: licenseRow?.last_seen_at || undefined }
-    : { ...licenseSnapshot, licenseCode: undefined, hwFingerprint: undefined, lastSeenAt: undefined, machineId: undefined };
+    : { ...licenseSnapshot, licenseCode: undefined, hwFingerprint: undefined, lastSeenAt: undefined, machineId: undefined, legacyPaidAt: undefined, machineIdHash: undefined };
   const settings = mode === 'full'
     ? { ...settingsBase, profitPassword: settingsPasswordHash, settingsPasswordHash: settingsPasswordHash || undefined, hasProfitPassword: !!settingsPasswordHash }
     : { ...settingsBase, profitPassword: '', settingsPasswordHash: undefined, hasProfitPassword: undefined };
@@ -6070,6 +6286,7 @@ function exportContext(database, mode, options) {
     __loadRevision: readWriteRevision(database),
     damagedNonInvoiceCount: damagedReport.filter((c) => c && c.field === 'items' && String(c.table) !== 'invoices').length,
     stockMovementsTotal,
+    oldestActivityDate: (() => { try { const r = database.prepare(`SELECT MIN(d) AS d FROM (SELECT MIN(substr(date,1,10)) AS d FROM invoices WHERE date <> '' UNION ALL SELECT MIN(substr(date,1,10)) FROM stock_receipts WHERE date <> '' UNION ALL SELECT MIN(substr(date,1,10)) FROM stock_movements WHERE date <> '')`).get(); return r && r.d ? String(r.d) : null; } catch { return null; } })(),
     stockMovementsTruncated: stockMovementsTotal > Math.min(stockMovementsTotal, STOCK_MOVEMENT_LOAD_LIMIT),
     auditLogsTotal,
     auditLogsTruncated: auditLogsTotal > Math.min(auditLogsTotal, 500)
@@ -6084,7 +6301,7 @@ function exportContext(database, mode, options) {
   if (openCapacity && openCapacity.state === 'safe') {
     values.safeMode = {
       count: openCapacity.count, wall: openCapacity.wall, limit: openCapacity.limit,
-      message: 'محلك فيه ' + new Intl.NumberFormat('ar-EG').format(openCapacity.count) + ' فاتورة، وهذا أكبر من أن يفتحه هذا الجهاز. بياناتك في مكانها ولم يُحذف منها شيء. خد نسخة احتياطية الآن واحتفظ بها، ثم اتصل بالدعم.'
+      message: 'محلك فيه ' + new Intl.NumberFormat('ar-EG').format(openCapacity.count) + ' فاتورة، وجدار هذا الجهاز ' + new Intl.NumberFormat('ar-EG').format(openCapacity.wall) + ' فاتورة — البيع والحفظ متوقفان في الوضع الآمن حتى لا تضيع بيانات، لكن القراءة والتصدير ونسخة احتياطية شغالة من القاعدة نفسها. الحل بدل الوقوف: من الإعدادات ← النسخ الاحتياطي ← «أرشفة السنوات القديمة» صدّر السنوات القديمة ملفًا للقراءة فقط ثم أكمل البيع، وأرصدة العملاء تفضل كما هي بالقرش.'
     };
   } else if (openCapacity && openCapacity.state === 'warn') {
     values.openCapacityNotice = {
@@ -6256,6 +6473,7 @@ function* exportSectionRows(database, ctx, section) {
           id: r.id, productId: r.product_id, quantity: r.quantity, unitCost: r.unit_cost,
           ...(r.cost_unknown === 1 || r.cost_unknown === '1' ? { costUnknown: true } : {}),
           receiptId: r.receipt_id, date: r.date,
+          ...(r.available_from ? { availableFrom: r.available_from } : {}),
           seq: r.seq || undefined,
           createdAt: r.created_at || undefined
         });
@@ -6402,12 +6620,12 @@ function verifyExportedJsonFile(filePath, expectedMeta, expectedDigest) {
 
 function exportJsonToFile(destPath, options = {}) {
   const mode = options && options.mode === 'sanitized' ? 'sanitized' : 'full';
+  const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : null;
   const database = initDatabase();
   const target = path.resolve(String(destPath || ''));
   if (!target || !/\.json$/i.test(target)) {
     return { success: false, error: 'مسار ملف JSON غير صالح' };
   }
-  // trial_start: نفس ما يفعله loadAllData عند غيابه، قبل معاملة القراءة.
   try {
     const existing = database.prepare("SELECT value FROM meta WHERE key = 'trial_start'").get()?.value;
     if (!existing) {
@@ -6415,66 +6633,33 @@ function exportJsonToFile(destPath, options = {}) {
       withSeal(database, () => database.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('trial_start', ?)")
         .run(nowIso));
     }
-  } catch { /* القيمة في الملف قد تكون null، والاستيراد لا يكتبها أصلًا */ }
+  } catch { /* القيمة في الملف قد تكون null */ }
 
   const exportedAt = new Date().toISOString();
   let result = null;
+  // U03: مرور واحد على القاعدة — الصف يُسلسل مرة واحدة بصيغته الثابتة،
+  // النص نفسه يُكتب في الملف ويُغذّي بصمة قسمه والبصمة الكلية. مقاطع ما بعد
+  // exportMeta (بترتيب المفاتيح) تُحفظ مؤقتًا في ملف مقاطع لأن بصمة
+  // exportMeta لا تُعرف إلا بعد عدّ كل الأقسام، ثم تُغذّى بالترتيب الصحيح.
+  // لا مرور عدّ/بصمات منفصل، ولا إعادة قراءة تحقق للملف المكتوب كله:
+  // الكتابة بـfsync والعدّادات والبصمات من نفس المرور، وحارس الاستيراد
+  // يثبت أن البصمة تُصادق على الملف كما كُتب.
   const run = database.transaction(() => {
     const ctx = exportContext(database, mode, options);
     const valueKeys = Object.keys(ctx.values);
     const topKeys = [...EXPORT_ARRAY_SECTIONS, ...valueKeys, 'exportMeta',
       ...(mode === 'full' ? ['databaseTables'] : [])].sort();
-    // المرور الأول: عدّادات وبصمات أقسام (بلا احتفاظ بصف)
+    const totalSections = topKeys.length;
     const sectionCounts = {};
     const sectionDigests = {};
-    for (const key of topKeys) {
-      if (key === 'exportMeta') continue;
-      if (EXPORT_ARRAY_SECTIONS.includes(key)) {
-        const d = jsonStream.createSectionDigest();
-        for (const row of exportSectionRows(database, ctx, key)) d.addRow(row);
-        sectionCounts[key] = d.count;
-        sectionDigests[key] = d.finishArray();
-      } else if (key === 'databaseTables') {
-        const tableDigests = {};
-        let total = 0;
-        for (const table of [...RAW_EXPORT_TABLES].sort()) {
-          const d = jsonStream.createSectionDigest();
-          for (const row of exportRawTableRows(database, table)) d.addRow(row);
-          sectionCounts['databaseTables.' + table] = d.count;
-          sectionDigests['databaseTables.' + table] = d.finishArray();
-          tableDigests[table] = sectionDigests['databaseTables.' + table];
-          total += d.count;
-        }
-        sectionCounts.databaseTables = total;
-        sectionDigests.databaseTables = jsonStream.sha256Hex(stableStringify(tableDigests));
-      } else {
-        const value = ctx.mode === 'sanitized' ? stripSanitizedDeep(ctx.values[key]) : ctx.values[key];
-        const d = jsonStream.createSectionDigest();
-        d.addValue(value);
-        sectionCounts[key] = Array.isArray(value) ? value.length : 1;
-        sectionDigests[key] = d.finishValue();
-      }
-    }
-    const exportMeta = mode === 'full' ? {
-      kind: 'full-json', mode: 'full', label: 'نسخة كاملة تشمل كل شيء (غير مشفرة)',
-      costsStripped: false, includesCosts: true, includesLicenseCode: true,
-      includesProfitPassword: true, sensitive: true,
-      safeMode: !!(ctx.openCapacity && ctx.openCapacity.state === 'safe'),
-      exportedAt, formatVersion: 2, sectionCounts, sectionDigests
-    } : {
-      kind: 'sanitized-json', mode: 'sanitized', label: 'ملف منقّح للمشاركة (منزوع التكلفة والأسرار)',
-      costsStripped: true, includesCosts: false, includesLicenseCode: false,
-      includesProfitPassword: false, sensitive: false,
-      safeMode: !!(ctx.openCapacity && ctx.openCapacity.state === 'safe'),
-      exportedAt, formatVersion: 2, sectionCounts, sectionDigests
-    };
-
-    // المرور الثاني: كتابة مرتّبة المفاتيح + تغذية بصمة v1 بنفس الترتيب
     const dir = path.dirname(target);
     fs.mkdirSync(dir, { recursive: true });
     const tmpPath = path.join(dir, `.agri-json-export-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
+    const segPath = path.join(dir, `.agri-json-export-seg-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
     const fd = fs.openSync(tmpPath, 'wx', 0o600);
-    let digestPlaceholderOffset = -1;
+    let segFd = null;
+    let metaOffset = -1;
+    const META_RESERVE = 262144;
     try {
       let buffered = '';
       let bytesQueued = 0;
@@ -6487,75 +6672,141 @@ function exportJsonToFile(destPath, options = {}) {
         }
       };
       const overall = crypto.createHash('sha256');
-      overall.update('{', 'utf8');
-      push('{');
+      let afterMeta = false;
+      let segBuffered = '';
+      const feedOverall = (text) => {
+        if (!afterMeta) { overall.update(text, 'utf8'); return; }
+        segBuffered += text;
+        if (segBuffered.length >= 1024 * 1024) {
+          if (segFd === null) segFd = fs.openSync(segPath, 'wx', 0o600);
+          fs.writeSync(segFd, Buffer.from(segBuffered, 'utf8'));
+          segBuffered = '';
+        }
+      };
+      const emit = (text) => { push(text); feedOverall(text); };
+      emit('{');
       let first = true;
+      let sectionIndex = 0;
       for (const key of topKeys) {
-        if (!first) { push(','); overall.update(',', 'utf8'); }
+        sectionIndex += 1;
+        if (onProgress) {
+          try {
+            onProgress({
+              phase: 'export', section: key,
+              progress: Math.min(95, Math.round((sectionIndex / totalSections) * 95)),
+              message: `جارٍ تصدير قسم ${IMPORT_SECTION_LABELS[key] || key} (${sectionIndex} من ${totalSections})...`
+            });
+          } catch { /* تقدم فقط */ }
+        }
+        if (!first) emit(',');
         first = false;
-        push(JSON.stringify(key) + ':');
-        overall.update(JSON.stringify(key) + ':', 'utf8');
+        emit(JSON.stringify(key) + ':');
         if (key === 'exportMeta') {
-          const metaWithPlaceholder = { ...exportMeta, digest: '0'.repeat(64) };
-          const text = JSON.stringify(metaWithPlaceholder);
-          const at = text.indexOf('0'.repeat(64));
-          digestPlaceholderOffset = bytesQueued + Buffer.byteLength(text.slice(0, at), 'utf8');
-          push(text);
-          overall.update(stableStringify(exportMeta), 'utf8');
+          metaOffset = bytesQueued;
+          push(' '.repeat(META_RESERVE));
+          afterMeta = true;
         } else if (EXPORT_ARRAY_SECTIONS.includes(key)) {
-          push('[');
-          overall.update('[', 'utf8');
+          const d = jsonStream.createSectionDigest();
+          emit('[');
           let count = 0;
           for (const row of exportSectionRows(database, ctx, key)) {
-            if (count > 0) { push(','); overall.update(',', 'utf8'); }
-            push(JSON.stringify(row === undefined ? null : row));
-            overall.update(stableStringify(row === undefined ? null : row), 'utf8');
+            if (count > 0) emit(',');
+            const text = stableStringify(row === undefined ? null : row);
+            d.addRowText(text);
+            emit(text);
             count += 1;
           }
-          if (count !== sectionCounts[key]) throw new Error(`تغيّر عدد قسم ${key} أثناء التصدير`);
-          push(']');
-          overall.update(']', 'utf8');
+          sectionCounts[key] = count;
+          sectionDigests[key] = d.finishArray();
+          emit(']');
         } else if (key === 'databaseTables') {
-          push('{');
-          overall.update('{', 'utf8');
+          const tableDigests = {};
+          let total = 0;
+          emit('{');
           let firstTable = true;
           for (const table of [...RAW_EXPORT_TABLES].sort()) {
-            if (!firstTable) { push(','); overall.update(',', 'utf8'); }
+            if (!firstTable) emit(',');
             firstTable = false;
-            push(JSON.stringify(table) + ':[');
-            overall.update(JSON.stringify(table) + ':[', 'utf8');
+            emit(JSON.stringify(table) + ':[');
+            const d = jsonStream.createSectionDigest();
             let count = 0;
             for (const row of exportRawTableRows(database, table)) {
-              if (count > 0) { push(','); overall.update(',', 'utf8'); }
-              push(JSON.stringify(row));
-              overall.update(stableStringify(row), 'utf8');
+              if (count > 0) emit(',');
+              const text = stableStringify(row === undefined ? null : row);
+              d.addRowText(text);
+              emit(text);
               count += 1;
             }
-            if (count !== sectionCounts['databaseTables.' + table]) throw new Error(`تغيّر عدد جدول ${table} أثناء التصدير`);
-            push(']');
-            overall.update(']', 'utf8');
+            sectionCounts['databaseTables.' + table] = count;
+            sectionDigests['databaseTables.' + table] = d.finishArray();
+            tableDigests[table] = sectionDigests['databaseTables.' + table];
+            total += count;
+            emit(']');
           }
-          push('}');
-          overall.update('}', 'utf8');
+          sectionCounts.databaseTables = total;
+          sectionDigests.databaseTables = jsonStream.sha256Hex(stableStringify(tableDigests));
+          emit('}');
         } else {
           const value = ctx.mode === 'sanitized' ? stripSanitizedDeep(ctx.values[key]) : ctx.values[key];
-          push(JSON.stringify(value === undefined ? null : value));
-          overall.update(stableStringify(value === undefined ? null : value), 'utf8');
+          const text = stableStringify(value === undefined ? null : value);
+          const d = jsonStream.createSectionDigest();
+          d.addValueText(text);
+          sectionCounts[key] = Array.isArray(value) ? value.length : 1;
+          sectionDigests[key] = d.finishValue();
+          emit(text);
         }
       }
-      push('}');
-      overall.update('}', 'utf8');
+      emit('}');
       if (buffered) { fs.writeSync(fd, Buffer.from(buffered, 'utf8')); buffered = ''; }
+      const exportMeta = mode === 'full' ? {
+        kind: 'full-json', mode: 'full', label: 'نسخة كاملة تشمل كل شيء (غير مشفرة)',
+        costsStripped: false, includesCosts: true, includesLicenseCode: true,
+        includesProfitPassword: true, sensitive: true,
+        safeMode: !!(ctx.openCapacity && ctx.openCapacity.state === 'safe'),
+        exportedAt, formatVersion: 2, sectionCounts, sectionDigests
+      } : {
+        kind: 'sanitized-json', mode: 'sanitized', label: 'ملف منقّح للمشاركة (منزوع التكلفة والأسرار)',
+        costsStripped: true, includesCosts: false, includesLicenseCode: false,
+        includesProfitPassword: false, sensitive: false,
+        safeMode: !!(ctx.openCapacity && ctx.openCapacity.state === 'safe'),
+        exportedAt, formatVersion: 2, sectionCounts, sectionDigests
+      };
+      // البصمة الكلية: مقاطع قبل exportMeta غُذّيت حية، ثم exportMeta بلا
+      // digest، ثم مقاطع ما بعده من ملف المقاطع بالترتيب.
+      overall.update(stableStringify(exportMeta), 'utf8');
+      if (segBuffered) {
+        if (segFd === null) segFd = fs.openSync(segPath, 'wx', 0o600);
+        fs.writeSync(segFd, Buffer.from(segBuffered, 'utf8'));
+        segBuffered = '';
+      }
+      if (segFd !== null) {
+        fs.fsyncSync(segFd);
+        fs.closeSync(segFd);
+        segFd = null;
+        const readFd = fs.openSync(segPath, 'r');
+        try {
+          const chunk = Buffer.allocUnsafe(1024 * 1024);
+          let n;
+          while ((n = fs.readSync(readFd, chunk, 0, chunk.length, null)) > 0) {
+            overall.update(chunk.subarray(0, n));
+          }
+        } finally { fs.closeSync(readFd); }
+        try { fs.unlinkSync(segPath); } catch { /* مؤقت */ }
+      }
       const digest = overall.digest('hex');
-      // ترقيع البصمة في مكانها (نفس الطول) ثم fsync قبل التحقق والاستبدال
-      fs.writeSync(fd, Buffer.from(digest, 'utf8'), 0, 64, digestPlaceholderOffset);
+      const metaText = JSON.stringify({ ...exportMeta, digest });
+      if (Buffer.byteLength(metaText, 'utf8') > META_RESERVE) {
+        throw new Error('بيانات وصف التصدير أكبر من المساحة المحجوزة — لم يُكتب ملف ناقص');
+      }
+      fs.writeSync(fd, Buffer.from(metaText + ' '.repeat(META_RESERVE - Buffer.byteLength(metaText, 'utf8')), 'utf8'), 0, META_RESERVE, metaOffset);
       fs.fsyncSync(fd);
       fs.closeSync(fd);
-      const verified = verifyExportedJsonFile(tmpPath, exportMeta, digest);
-      void verified;
       fs.renameSync(tmpPath, target);
       fsyncDirBestEffort(dir);
       const stat = fs.statSync(target);
+      if (onProgress) {
+        try { onProgress({ phase: 'export-done', progress: 100, message: 'اكتمل التصدير.' }); } catch { /* تقدم فقط */ }
+      }
       result = {
         success: true, filePath: target, fileSize: stat.size, mode,
         formatVersion: 2, digest, sectionCounts,
@@ -6563,7 +6814,9 @@ function exportJsonToFile(destPath, options = {}) {
       };
     } catch (e) {
       try { fs.closeSync(fd); } catch { /* أُغلق */ }
+      if (segFd !== null) { try { fs.closeSync(segFd); } catch { /* أُغلق */ } }
       try { fs.unlinkSync(tmpPath); } catch { /* لا مؤقت */ }
+      try { fs.unlinkSync(segPath); } catch { /* لا مؤقت */ }
       throw e;
     }
   });
@@ -6593,9 +6846,9 @@ const IMPORT_REQUIRED_ARRAYS = ['customers', 'products', 'invoices'];
 const IMPORT_KNOWN_VALUE_KEYS = new Set([
   'exportMeta', 'settings', 'license', 'uiPreferences', 'backupConfig',
   'externalModification', 'trialStart', 'trialHighWater', '__loadRevision',
-  'damagedNonInvoiceCount', 'stockMovementsTotal', 'stockMovementsTruncated',
+  'damagedNonInvoiceCount', 'stockMovementsTotal', 'oldestActivityDate', 'stockMovementsTruncated',
   'auditLogsTotal', 'auditLogsTruncated', 'migrationNotice', 'invoiceSeqWarning',
-  'tempCleanupNotice', 'pendingUnsavedNotice', 'openCapacityNotice',
+  'tempCleanupNotice', 'pendingUnsavedNotice', 'openCapacityNotice', 'layerRepairNotice',
   'otherProfileNotice', 'safeMode'
 ]);
 const IMPORT_SECTION_SQL = {
@@ -6649,10 +6902,9 @@ function stageJsonFile(filePath) {
       customer_id TEXT, invoice_id TEXT, rep_id TEXT, product_id TEXT, receipt_id TEXT,
       number_key TEXT, date_value TEXT, total_value REAL, sync_op_id TEXT,
       PRIMARY KEY (section, idx));
-      CREATE INDEX stage_rows_id ON stage_rows(section, id);
-      CREATE INDEX stage_rows_number ON stage_rows(section, number_key);
-      CREATE TABLE stage_items (section TEXT NOT NULL, row_id TEXT, product_id TEXT);
-      CREATE INDEX stage_items_product ON stage_items(product_id);`);
+      CREATE TABLE stage_items (section TEXT NOT NULL, row_id TEXT, product_id TEXT);`);
+    // U04: الفهارس بعد الإدخال لا قبله — صيانتها مع كل صف كانت تكلفة الترحيل الكبرى.
+    sdb.pragma('cache_size = -65536');
     const insRow = sdb.prepare(`INSERT INTO stage_rows
       (section, idx, id, row_json, customer_id, invoice_id, rep_id, product_id, receipt_id, number_key, date_value, total_value, sync_op_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -6667,7 +6919,7 @@ function stageJsonFile(filePath) {
     const begin = () => { if (!inTx) { sdb.exec('BEGIN'); inTx = true; } };
     const maybeCommit = () => {
       sinceCommit += 1;
-      if (sinceCommit >= IMPORT_CHUNK_ROWS && inTx) { sdb.exec('COMMIT'); inTx = false; sinceCommit = 0; }
+      if (sinceCommit >= IMPORT_CHUNK_ROWS * 20 && inTx) { sdb.exec('COMMIT'); inTx = false; sinceCommit = 0; }
     };
     const strOrNull = (v) => (v === undefined || v === null ? null : String(v));
     let parseResult;
@@ -6696,6 +6948,9 @@ function stageJsonFile(filePath) {
             try { const p = JSON.parse(r.items); if (Array.isArray(p)) items = p; } catch { items = null; }
           }
           if (items) {
+            items.forEach((it, ii) => {
+              if (!it || typeof it !== 'object' || Array.isArray(it)) stage.invalidRows.push({ section, index });
+            });
             for (const it of items) {
               if (it && typeof it === 'object' && it.productId !== undefined && it.productId !== null && String(it.productId) !== '') {
                 insItem.run(section, strOrNull(r.id), String(it.productId));
@@ -6720,6 +6975,9 @@ function stageJsonFile(filePath) {
       throw stageError('ملف JSON غير صالح أو تالف — ' + String((e && e.message) || e) + ' لم يُستورد شيء وبياناتك كما هي.');
     }
     if (inTx) { sdb.exec('COMMIT'); inTx = false; }
+    sdb.exec(`CREATE INDEX stage_rows_id ON stage_rows(section, id);
+      CREATE INDEX stage_rows_number ON stage_rows(section, number_key);
+      CREATE INDEX stage_items_product ON stage_items(product_id);`);
     for (const key of parseResult.keys) {
       stage.present.add(key);
       const info = parseResult.sections[key];
@@ -6745,12 +7003,12 @@ function stageJsonFile(filePath) {
     // شكل الأقسام: المطلوب غائب/تالف، والاختياري غير المصفوفة — نفس رفض القديم.
     for (const key of IMPORT_REQUIRED_ARRAYS) {
       if (stage.sectionKinds[key] !== 'array') {
-        throw stageError(`ملف غير صالح — قائمة (${key}) مفقودة أو غير صحيحة`);
+        throw stageError(`ملف غير صالح — قائمة ${importSectionLabel(key)} مفقودة أو غير صحيحة`);
       }
     }
     for (const key of IMPORT_OPTIONAL_ARRAYS) {
       if (stage.present.has(key) && stage.sectionKinds[key] !== 'array') {
-        throw stageError(`ملف غير صالح — قائمة (${key}) تالفة`);
+        throw stageError(`ملف غير صالح — قائمة ${importSectionLabel(key)} تالفة`);
       }
     }
     for (const key of EXPORT_ARRAY_SECTIONS) {
@@ -6922,6 +7180,73 @@ function stageDuplicateIdError(stage) {
   return '';
 }
 
+
+/** 1.7.58: ترميم طبقات ملف متدفق متضررة بعد التحقق من بصمته وقبل بوابات التكرار. */
+function repairStagedLayers(stage) {
+  if (stage.sectionKinds.inventoryLayers !== 'array') return [];
+  const sdb = stage.db;
+  const damaged = sdb.prepare(`SELECT COUNT(*) AS n FROM stage_rows WHERE section='inventoryLayers'
+    AND (product_id IS NULL OR TRIM(product_id) IN ('','undefined','null')
+      OR product_id NOT IN (SELECT id FROM stage_rows WHERE section='products' AND id IS NOT NULL))`).get().n;
+  const dup = sdb.prepare(`SELECT COUNT(*) AS n FROM (SELECT id FROM stage_rows
+    WHERE section='inventoryLayers' AND id IS NOT NULL AND id<>'' GROUP BY id HAVING COUNT(*)>1)`).get().n;
+  // أجزاء بلا صنف وحدها لا تكسر الاستيراد (حذف المرتجع يستخدم صنف السطر)؛
+  // لا نحمّل أقسامًا كاملة في الذاكرة إلا لطبقة متضررة/مكررة فعلًا.
+  if (!damaged && !dup) return [];
+  const load = (section) => stage.sectionKinds[section] === 'array'
+    ? [...stagedRows(stage, section)] : [];
+  const repRows = load('representativeReturns');
+  const returnRows = load('returns');
+  const data = {
+    products: load('products').map((r) => r.row),
+    stockReceipts: load('stockReceipts').map((r) => r.row),
+    openingInventoryDocs: load('openingInventoryDocs').map((r) => r.row),
+    representativeReturns: repRows.map((r) => r.row),
+    returns: returnRows.map((r) => r.row),
+    inventoryLayers: load('inventoryLayers').map((r) => r.row),
+    invoices: []
+  };
+  let result = repairLayerData(data);
+  if (result.report.unresolved > 0 && stage.sectionKinds.invoices === 'array') {
+    // دليل أخير مستهدف: فواتير تحمل layerId الطبقة غير المحسومة فقط، لا مسح الكل في الذاكرة.
+    const unresolvedIds = result.data.inventoryLayers
+      .filter((l) => l && !String(l.productId || '').trim()).map((l) => String(l.id));
+    const evidence = [];
+    for (const id of unresolvedIds.slice(0, 50)) {
+      const rows = sdb.prepare(`SELECT row_json FROM stage_rows WHERE section='invoices'
+        AND row_json LIKE ? LIMIT 5`).all('%"layerId":"' + id.replace(/[%_]/g, '') + '"%');
+      for (const r of rows) { try { evidence.push(JSON.parse(r.row_json)); } catch { /* */ } }
+    }
+    if (evidence.length) result = repairLayerData({ ...data, invoices: evidence });
+  }
+  if (!result.report.warnings.length) return [];
+  const tx = sdb.transaction(() => {
+    sdb.prepare("DELETE FROM stage_rows WHERE section='inventoryLayers'").run();
+    const ins = sdb.prepare(`INSERT INTO stage_rows
+      (section, idx, id, row_json, customer_id, invoice_id, rep_id, product_id, receipt_id, number_key, date_value, total_value, sync_op_id)
+      VALUES ('inventoryLayers', ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?, NULL, NULL)`);
+    result.data.inventoryLayers.forEach((row, idx) => {
+      ins.run(idx, row && row.id != null ? String(row.id) : null, JSON.stringify(row),
+        row && row.productId ? String(row.productId) : null,
+        row && row.receiptId ? String(row.receiptId) : null,
+        row && row.date ? String(row.date) : null);
+    });
+    stage.counts.inventoryLayers = result.data.inventoryLayers.length;
+    result.data.representativeReturns.forEach((row, i) => {
+      if (JSON.stringify(row) !== JSON.stringify(repRows[i] && repRows[i].row)) {
+        updateStagedRow(stage, 'representativeReturns', repRows[i].idx, row);
+      }
+    });
+    result.data.returns.forEach((row, i) => {
+      if (JSON.stringify(row) !== JSON.stringify(returnRows[i] && returnRows[i].row)) {
+        updateStagedRow(stage, 'returns', returnRows[i].idx, row);
+      }
+    });
+  });
+  tx();
+  return result.report.warnings;
+}
+
 function validateStagedImport(stage, options = {}) {
   const warnings = [...stage.warnings];
   const sdb = stage.db;
@@ -6968,6 +7293,7 @@ function validateStagedImport(stage, options = {}) {
     const more = torn.length > 8 ? ` و${torn.length - 8} غيرها` : '';
     return { ok: false, error: `بنود لا تُقرأ في الملف: ${named}${more}. لم يُستبدل شيء ولم تُمس بياناتك — بنود هذه المستندات تالفة في الملف، وكتابتها كقائمة فارغة ادّعاء أنها بلا بنود.` };
   }
+  warnings.push(...repairStagedLayers(stage));
   // روابط عميل مفقود
   {
     const groups = [];
@@ -7331,8 +7657,8 @@ function validateStagedImport(stage, options = {}) {
   }
   // صفوف غير صالحة الشكل في أقسام الأعمال
   if (stage.invalidRows.length) {
-    const shown = stage.invalidRows.slice(0, 8).map((r) => `${r.section} #${r.index + 1}`).join('، ');
-    return { ok: false, error: `الملف فيه صفوف غير صالحة الشكل (${shown}${stage.invalidRows.length > 8 ? ` و${stage.invalidRows.length - 8} غيرها` : ''}) — لم يُستبدل شيء ولم تُمس بياناتك.` };
+    const shown = stage.invalidRows.slice(0, 8).map((r) => `${importSectionLabel(r.section)}: الصف رقم ${r.index + 1}`).join('، ');
+    return { ok: false, error: `الملف فيه ${stage.invalidRows.length} صف فارغ أو غير صالح الشكل (${shown}${stage.invalidRows.length > 8 ? ` و${stage.invalidRows.length - 8} غيرها` : ''}) — لم يُستبدل شيء ولم تُمس بياناتك. صحّح الصفوف دي في الملف أو احذفها ثم استورد من جديد.` };
   }
   // معرّفات مكررة داخل القسم (validateSavePayload يرفضها عند الحفظ؛ هنا قبل الكتابة)
   const dupErr = stageDuplicateIdError(stage);
@@ -7884,11 +8210,12 @@ function stagedFutureDateNote(stage) {
 function applyStagedImport(stage, database, checked, options) {
   const absent = new Set(stage.absentTables);
   const replaceSections = REPLACEABLE_TABLES.filter((t) => !absent.has(t) && stage.sectionKinds[t] === 'array');
-  const appendSections = options.fullRestore
-    ? APPEND_ONLY_TABLES.filter((t) => !absent.has(t) && stage.sectionKinds[t] === 'array')
+  const appendSections = (options.fullRestore || stage.fullMode)
+    ? APPEND_ONLY_TABLES.filter((t) => stage.sectionKinds[t] === 'array')
     : [];
   const warnings = [];
   const invoiceNumberCorrections = [];
+  const fullExtrasNotes = [];
   let stockLedgerMovements = 0;
   const applyTxBody = () => {
     // سجل مخزون للمنتجات المحذوفة (قبل حذفها) + تدقيق حذف الأساسيات
@@ -7928,8 +8255,18 @@ function applyStagedImport(stage, database, checked, options) {
     // استعادة كاملة وحركات حاضرة: الملف هو المرجع، فتُمسح الحركات كلها
     // قبل القطع (كالحفظ الكامل القديم) — كتابة تسقط حركة لا تختبئ وراء
     // صف مخزَّن بنفس المعرّف، والتحقق بالعدد بعدها صادق.
-    if (options.fullRestore && stage.sectionKinds.stockMovements === 'array') {
+    if ((options.fullRestore || stage.fullMode) && stage.sectionKinds.stockMovements === 'array') {
       database.exec('DELETE FROM stock_movements');
+    }
+    if (stage.fullMode) {
+      // قرار المالك: الاستيراد الكامل يستبدل كل البيانات؛ قسم غائب = فارغ،
+      // عدا كود التفعيل الحالي (يُحفظ في إضافات الملف الكامل أدناه).
+      for (const section of [...REPLACEABLE_TABLES, ...APPEND_ONLY_TABLES]) {
+        if (stage.sectionKinds[section] !== 'array' && IMPORT_SECTION_SQL[section]) {
+          database.exec(`DELETE FROM ${IMPORT_SECTION_SQL[section]}`);
+        }
+      }
+      if (stage.sectionKinds.auditLogs === 'array') database.exec('DELETE FROM audit_logs');
     }
     // قطع بترتيب الأقسام؛ طبقات بلا seq تأخذ ترتيبها العام في الملف
     const order = ['customers', 'representatives', 'products', 'invoices', 'collections', 'returns',
@@ -7972,7 +8309,8 @@ function applyStagedImport(stage, database, checked, options) {
           keepTables: stage.absentTables,
           internal: true,
           preserveSecrets: true,
-          applyImportedSecrets: stage.fullMode && options.applyImportedSecrets !== false
+          applyImportedSecrets: stage.fullMode && options.applyImportedSecrets !== false,
+          preserveExistingActivation: stage.fullMode
         });
         if (!res || res.success === false) {
           throw stageError((res && res.error) || 'فشل تطبيق قطعة من الاستيراد — لم يُكتب شيء.', {
@@ -7986,7 +8324,9 @@ function applyStagedImport(stage, database, checked, options) {
         }
         firstChunk = false;
         if (typeof options.onProgress === 'function') {
-          try { options.onProgress({ phase: 'apply', chunk: chunkNo, chunks: totalChunks, section }); } catch { /* */ }
+          try { options.onProgress({ phase: 'apply', chunk: chunkNo, chunks: totalChunks, section,
+            progress: 55 + Math.round((chunkNo / Math.max(1, totalChunks)) * 40),
+            message: `جارٍ تطبيق قسم ${IMPORT_SECTION_LABELS[section] || section} (جزء ${chunkNo} من ${totalChunks})...` }); } catch { /* */ }
         }
       }
     }
@@ -8000,10 +8340,14 @@ function applyStagedImport(stage, database, checked, options) {
       }, {
         streamImportChunk: true, streamReplaceTables: replaceSections,
         keepTables: stage.absentTables, internal: true, preserveSecrets: true,
-        applyImportedSecrets: stage.fullMode && options.applyImportedSecrets !== false
+        applyImportedSecrets: stage.fullMode && options.applyImportedSecrets !== false,
+        preserveExistingActivation: stage.fullMode
       });
       if (!res || res.success === false) throw stageError((res && res.error) || 'فشل تطبيق الاستيراد');
     }
+    // M1: إضافات الملف الكامل داخل نفس المعاملة — ترخيص وجداول خام وmeta
+    // تُطبق أو يتراجع الاستيراد كله؛ لا نجاح جزئي بعد الالتزام.
+    if (stage.fullMode) fullExtrasNotes.push(...applyStagedFullExtrasDb(stage, database, options));
     // روابط مناديب يتيمة + تعمير قيم المستندات داخل نفس المعاملة
     let linkReport = null;
     try { linkReport = clearOrphanRepresentativeLinks(database); } catch { linkReport = null; }
@@ -8013,7 +8357,7 @@ function applyStagedImport(stage, database, checked, options) {
     try { writeMoneyMarks(database, []); } catch { /* */ }
     // استعادة كاملة: عدّ كل قسم حاضر بعد الكتابة وقبل الالتزام — كتابة
     // تسقط صفًا تُرفض وتتراجع كلها، لا تنجح ناقصة (سجل التدقيق append-only).
-    if (options.fullRestore) {
+    if (options.fullRestore || stage.fullMode) {
       for (const [section, table] of Object.entries(IMPORT_SECTION_SQL)) {
         if (section === 'auditLogs') continue;
         if (stage.sectionKinds[section] !== 'array') continue;
@@ -8039,87 +8383,127 @@ function applyStagedImport(stage, database, checked, options) {
   } finally {
     streamImportApplying = false;
   }
-  return { warnings, invoiceNumberCorrections, stockLedgerMovements, ...applied };
+  return { warnings, invoiceNumberCorrections, stockLedgerMovements, fullExtrasNotes, ...applied };
 }
 
-/** جداول خام + ترخيص كامل + تفضيلات (بعد نجاح التطبيق، كما في القديم). */
-function applyStagedFullExtras(stage, database, options = {}) {
+const DEVICE_META_KEYS = new Set(['trial_start', 'first_seen_at', 'write_revision', 'write_revision_writer',
+  'seal_anchor', 'profit_pw_failed_attempts', 'profit_pw_locked_until', 'damaged_json_cells',
+  'damaged_items_index', 'db_seal', 'seal']);
+
+/** علامة دفع قديم من ملف كامل: تُحفظ فقط لو بصمتها لهذا الجهاز — لا اختراع تفعيل. */
+function existingActivationPresent(database) {
+  try {
+    const row = database.prepare('SELECT activated, license_code, legacy_paid_at FROM license WHERE id = 1').get();
+    return !!(row && Number(row.activated) === 1);
+  } catch { return false; }
+}
+function applyImportedLegacyLicense(database, importedLicense, notes) {
+  if (existingActivationPresent(database)) { notes.push('كود التفعيل الحالي موجود — فضل كما هو ولم يُستبدل من الملف.'); return; }
+  const legacyPaidAt = importedLicense && importedLicense.legacyPaidAt;
+  const machineIdHash = importedLicense && importedLicense.machineIdHash;
+  if (!legacyPaidAt || !machineIdHash) return;
+  const currentHash = crypto.createHash('sha256').update(String(licenseMod.getMachineId() || '')).digest('hex');
+  if (String(machineIdHash).toLowerCase() !== currentHash.toLowerCase()) {
+    notes.push('علامة الدفع القديم في الملف الكامل لا تخص هذا الجهاز — لم تُطبَّق.');
+    return;
+  }
+  const cols = getTableColumns(database, 'license');
+  if (cols.includes('legacy_paid_at') && cols.includes('machine_id_hash')) {
+    database.prepare('UPDATE license SET legacy_paid_at = ?, machine_id_hash = ? WHERE id = 1')
+      .run(String(legacyPaidAt), String(machineIdHash));
+    notes.push('علامة الدفع القديم في الملف الكامل تخص هذا الجهاز — اتطبّقت.');
+  }
+}
+
+/**
+ * M1: جزء قاعدة البيانات من إضافات الملف الكامل — يعمل داخل معاملة
+ * الاستيراد نفسها ويرمي عند أي فشل، فيتراجع الكل. meta تُستبدل لا تُدمج:
+ * مفاتيح الهدف (عدا مفاتيح الجهاز) لا تبقى لتقترن بكلمة سر الملف.
+ */
+function applyStagedFullExtrasDb(stage, database, options = {}) {
   const notes = [];
   if (!stage.fullMode) return notes;
   const code = String((stage.importedLicense && stage.importedLicense.licenseCode) || '').trim();
-  if (code) {
-    try {
-      const licMod = require('./license.cjs');
-      const verified = licMod.verifyLicenseCodeForDevice ? licMod.verifyLicenseCodeForDevice(code) : null;
-      if (verified && (verified.valid || verified.ok)) {
-        const wr = writeVerifiedLicenseRow(verified, verified.matchedMachineId || '', code,
-          stage.importedLicense.activatedAt || null, stage.importedLicense.expiresAt || null);
-        notes.push(wr ? 'كود التفعيل في الملف الكامل يخص هذا الجهاز — اتطبّق.' : 'كود التفعيل يخص هذا الجهاز لكن تعذّر كتابته.');
-      } else {
-        notes.push('كود التفعيل في الملف الكامل لا يخص هذا الجهاز — لم يُفعَّل به، وتفعيل الجهاز الحالي كما هو.');
-      }
-    } catch (e) { notes.push('تعذّر فحص كود التفعيل في الملف: ' + String((e && e.message) || e)); }
+  if (code && existingActivationPresent(database)) {
+    notes.push('كود التفعيل الحالي موجود — فضل كما هو ولم يُستبدل من الملف.');
+  } else if (code) {
+    const licMod = require('./license.cjs');
+    const verified = licMod.verifyLicenseCodeForDevice ? licMod.verifyLicenseCodeForDevice(code) : null;
+    if (verified && (verified.valid || verified.ok)) {
+      const wr = writeVerifiedLicenseRow(verified, verified.matchedMachineId || '', code,
+        stage.importedLicense.activatedAt || null, stage.importedLicense.expiresAt || null);
+      if (!wr) throw stageError('كود التفعيل في الملف الكامل يخص هذا الجهاز لكن تعذّر كتابته — الاستيراد كله اتراجع ولم يُكتب شيء.');
+      notes.push('كود التفعيل في الملف الكامل يخص هذا الجهاز — اتطبّق.');
+    } else {
+      notes.push('كود التفعيل في الملف الكامل لا يخص هذا الجهاز — لم يُفعَّل به، وتفعيل الجهاز الحالي كما هو.');
+    }
   }
+  applyImportedLegacyLicense(database, stage.importedLicense, notes);
+  let metaReplaced = false;
   if (stage.sectionKinds.databaseTables === 'nested') {
-    const deviceMetaKeys = new Set(['trial_start', 'first_seen_at', 'write_revision', 'write_revision_writer',
-      'seal_anchor', 'profit_pw_failed_attempts', 'profit_pw_locked_until', 'damaged_json_cells',
-      'damaged_items_index', 'db_seal', 'seal',
-      // 1.7.54: باب لا يطبّق أسرار الملف لا يزرع هاش كود استرداده أيضًا
-      ...(options.applyImportedSecrets === false
-        ? ['profit_recovery_hash', 'profit_recovery_created_at', 'profit_recovery_fail_count', 'profit_recovery_locked_until', 'profit_dev_code_used_dates']
-        : [])]);
     let appliedAny = false;
     for (const table of RAW_EXPORT_TABLES) {
       const section = 'databaseTables.' + table;
       if (!(section in stage.counts)) continue;
-      try {
-        const cols = getTableColumns(database, table);
-        if (!cols.length) continue;
-        const tx = database.transaction(() => {
-          if (table === 'stock_ledger') {
-            try { database.exec('DROP TRIGGER IF EXISTS stock_ledger_no_delete'); } catch { /* */ }
-          }
-          if (table !== 'meta') database.prepare(`DELETE FROM ${table}`).run();
-          const stmtCache = new Map();
-          for (const r of stagedChunkRows(database, 'SELECT row_json FROM stage.stage_rows WHERE section = ? ORDER BY idx', [section])) {
-            const row = JSON.parse(r.row_json);
-            if (!row || typeof row !== 'object') continue;
-            if (table === 'meta' && deviceMetaKeys.has(String(row.key || ''))) continue;
-            const useCols = cols.filter((c) => Object.prototype.hasOwnProperty.call(row, c));
-            if (!useCols.length) continue;
-            const key = useCols.join(',');
-            if (!stmtCache.has(key)) {
-              stmtCache.set(key, database.prepare(`INSERT OR REPLACE INTO ${table} (${useCols.join(',')}) VALUES (${useCols.map(() => '?').join(',')})`));
-            }
-            stmtCache.get(key).run(...useCols.map((c) => (row[c] === undefined ? null : row[c])));
-          }
-          if (table === 'stock_ledger') {
-            database.exec(`CREATE TRIGGER IF NOT EXISTS stock_ledger_no_delete BEFORE DELETE ON stock_ledger
-              BEGIN SELECT RAISE(ABORT, 'stock_ledger للقراءة فقط: الحذف ممنوع'); END`);
-          }
-        });
-        tx();
-        appliedAny = true;
-      } catch (e) { notes.push(`تعذّرت استعادة جدول ${table} الخام: ${String((e && e.message) || e)}`); }
+      const cols = getTableColumns(database, table);
+      if (!cols.length) throw stageError(`جدول ${table} الخام في الملف لا يقابله جدول في القاعدة — الاستيراد كله اتراجع.`);
+      if (table === 'stock_ledger') {
+        try { database.exec('DROP TRIGGER IF EXISTS stock_ledger_no_delete'); } catch { /* */ }
+      }
+      if (table === 'meta') {
+        const keep = [...DEVICE_META_KEYS].map((k) => `'${k}'`).join(',');
+        database.exec(`DELETE FROM meta WHERE key NOT IN (${keep})`);
+        metaReplaced = true;
+      } else {
+        database.prepare(`DELETE FROM ${table}`).run();
+      }
+      const stmtCache = new Map();
+      for (const r of stagedChunkRows(database, 'SELECT row_json FROM stage.stage_rows WHERE section = ? ORDER BY idx', [section])) {
+        const row = JSON.parse(r.row_json);
+        if (!row || typeof row !== 'object') continue;
+        if (table === 'meta' && DEVICE_META_KEYS.has(String(row.key || ''))) continue;
+        const useCols = cols.filter((c) => Object.prototype.hasOwnProperty.call(row, c));
+        if (!useCols.length) continue;
+        const key = useCols.join(',');
+        if (!stmtCache.has(key)) {
+          stmtCache.set(key, database.prepare(`INSERT OR REPLACE INTO ${table} (${useCols.join(',')}) VALUES (${useCols.map(() => '?').join(',')})`));
+        }
+        stmtCache.get(key).run(...useCols.map((c) => (row[c] === undefined ? null : row[c])));
+      }
+      if (table === 'stock_ledger') {
+        database.exec(`CREATE TRIGGER IF NOT EXISTS stock_ledger_no_delete BEFORE DELETE ON stock_ledger
+          BEGIN SELECT RAISE(ABORT, 'stock_ledger للقراءة فقط: الحذف ممنوع'); END`);
+      }
+      appliedAny = true;
     }
     if (appliedAny) notes.push('الجداول الخام (مزامنة/سجل) رجعت من الملف الكامل؛ حالة تجربة/ختم هذا الجهاز لم تُمسّ.');
   }
+  if (!metaReplaced) {
+    // ملف كامل بلا قسم meta: مفاتيح استرداد/مطوّر الهدف لا تقترن بكلمة سر الملف
+    database.exec(`DELETE FROM meta WHERE key LIKE 'profit_recovery_%' OR key LIKE 'profit_dev_%'`);
+    notes.push('الملف الكامل بلا قسم meta — مفاتيح استرداد الهدف القديمة اتشالت حتى لا تقترن بكلمة سر الملف.');
+  }
+  return notes;
+}
+
+/** تفضيلات/إعداد نسخ (ملفات خارج القاعدة): فشلها = لا نجاح، ونسخة الأمان تبقى. */
+function applyStagedFullExtras(stage, database, options = {}) {
+  const notes = [];
+  if (!stage.fullMode) return notes;
   const uiPreferences = stage.values.get('uiPreferences');
   const backupConfig = stage.values.get('backupConfig');
   if ((uiPreferences && typeof uiPreferences === 'object') || (backupConfig && typeof backupConfig === 'object')) {
-    try {
-      const userDataDir = app.getPath('userData');
-      const backupMod = require('./backup.cjs');
-      if (uiPreferences && backupMod.cacheUiPreferences) backupMod.cacheUiPreferences(userDataDir, uiPreferences);
-      if (backupConfig && backupMod.saveConfig) {
-        const cur = backupMod.loadConfig ? backupMod.loadConfig(userDataDir) : {};
-        backupMod.saveConfig({
-          ...cur, ...backupConfig,
-          autoBackupPasswordEnc: backupConfig.autoBackupPasswordEnc || cur.autoBackupPasswordEnc || ''
-        }, userDataDir);
-      }
-      notes.push('تفضيلات الواجهة وإعداد النسخ الاحتياطي رجعوا من الملف الكامل.');
-    } catch (e) { notes.push('تعذّرت استعادة تفضيلات الواجهة/إعداد النسخ: ' + String((e && e.message) || e)); }
+    const userDataDir = app.getPath('userData');
+    const backupMod = require('./backup.cjs');
+    if (uiPreferences && backupMod.cacheUiPreferences) backupMod.cacheUiPreferences(userDataDir, uiPreferences);
+    if (backupConfig && backupMod.saveConfig) {
+      const cur = backupMod.loadConfig ? backupMod.loadConfig(userDataDir) : {};
+      backupMod.saveConfig({
+        ...cur, ...backupConfig,
+        autoBackupPasswordEnc: backupConfig.autoBackupPasswordEnc || cur.autoBackupPasswordEnc || ''
+      }, userDataDir);
+    }
+    notes.push('تفضيلات الواجهة وإعداد النسخ الاحتياطي رجعوا من الملف الكامل.');
   }
   return notes;
 }
@@ -8203,12 +8587,50 @@ function inspectJsonFileStreaming(filePath) {
   }
 }
 
+// U02: نسخة الأمان قبل استيراد منقّح تُحفظ باسم لا يمسحه تنظيف البدء/النجاح.
+function keepPreImportSafetyCopy(safetyCopyPath) {
+  if (!safetyCopyPath || !fs.existsSync(safetyCopyPath)) return safetyCopyPath || '';
+  const kept = path.join(path.dirname(safetyCopyPath),
+    'kept-before-sanitized-import-' + path.basename(safetyCopyPath).replace(/^pre-json-import-/, ''));
+  try { fs.renameSync(safetyCopyPath, kept); return kept; } catch { return safetyCopyPath; }
+}
+function importConfirmationGate({ sanitized, noFingerprint, differences, options }) {
+  const parts = [];
+  const kinds = [];
+  if (sanitized && !(options && options.sanitizedConfirmed)) {
+    kinds.push('sanitized');
+    parts.push('الملف ده «منقّح للمشاركة» — منزوع التكلفة والأسرار وكود التفعيل، مش نسخة كاملة. استيراده فوق بياناتك هيخلي التكلفة والأرباح وتقييم المخزون «غير معروفة» بدل أرقامها الحالية، ومش هيرجعوا من الملف ده. قبل الكتابة هنعمل نسخة أمان من بياناتك الحالية ونحتفظ بيها باسم مسمّى في النتيجة.');
+  }
+  if (noFingerprint && !(options && options.noFingerprintConfirmed)) {
+    kinds.push('noFingerprint');
+    parts.push('الملف ده بلا بصمة محتوى (ملف قديم أو بصمته محذوفة) — البرنامج مش قادر يثبت إنه ما اتعدّلش. الملف المعدّل يدوياً لا يُستورد؛ استورده كما هو ثم صحّح داخل البرنامج.');
+  }
+  if (differences && differences.length && !(options && options.differencesConfirmed)) {
+    kinds.push('differences');
+    parts.push('الاستيراد هيغيّر أرقاماً عن الملف نفسه قبل الكتابة:\n' + differences.map((d) => '• ' + d).join('\n'));
+  }
+  if (!kinds.length) return null;
+  return {
+    success: false, needsImportConfirmation: true, confirmationKinds: kinds,
+    error: parts.join('\n\n') + '\n\nلم يُكتب شيء لسه. أكمل الاستيراد؟',
+    message: parts.join('\n\n') + '\n\nلم يُكتب شيء لسه. أكمل الاستيراد؟',
+    differences: differences || []
+  };
+}
+
 function importJsonFromFile(filePath, options = {}) {
   let stage = null;
   let safetyCopyPath = '';
   const database = initDatabase();
+  const progress = (phase, pct, message) => {
+    if (typeof options.onProgress === 'function') {
+      try { options.onProgress({ phase, progress: pct, message }); } catch { /* تقدم فقط */ }
+    }
+  };
   try {
+    progress('staging', 5, 'جارٍ قراءة الملف وترحيل صفوفه للفحص...');
     stage = stageJsonFile(filePath);
+    progress('validating', 25, 'جارٍ فحص الملف وبصمته وعلاقاته...');
     const licenseValue = stage.values.get('license');
     stage.importedLicense = stage.fullMode && licenseValue && typeof licenseValue === 'object' ? licenseValue : null;
     const licenseRowInFile = !!(licenseValue && typeof licenseValue === 'object'
@@ -8220,6 +8642,7 @@ function importJsonFromFile(filePath, options = {}) {
         ...(checked.review ? { review: checked.review, reviewList: checked.reviewList } : {})
       };
     }
+    progress('cost-rules', 35, 'جارٍ فحص التكلفة والبوابات قبل الكتابة...');
     const cost = applyStagedCostRules(stage, database);
     checked.warnings.push(...cost.warnings);
     const pre = stagedSavePrechecks(stage, database);
@@ -8264,9 +8687,21 @@ function importJsonFromFile(filePath, options = {}) {
     if (gate) {
       return {
         success: false, error: gate.error, message: gate.error, retryable: false,
-        ...(gate.needsDestructiveConfirmation ? { needsDestructiveConfirmation: true, removal: gate.removal } : {}),
+        ...(gate.needsDestructiveConfirmation ? { needsDestructiveConfirmation: true, removal: gate.removal, filePath } : {}),
         ...(gate.referencedRemoval ? { referencedRemoval: gate.referencedRemoval } : {})
       };
+    }
+    const preDifferences = [
+      ...returnFixes.map((f) => `مرتجع ${f.id}: إجماليه في الملف ${f.stored.toFixed(2)} وهيبقى ${f.derived.toFixed(2)} (مشتق من سطوره ناقص الخصم) — فرق ${Math.round((f.derived - f.stored) * 100) / 100} في رصيد العميل والربح`),
+      ...((stage.legacyPaidMigrations || []).map((m) => `«مدفوع عند الاستلام» هيتحوّل لصف دفعة: ${m} — رصيد المندوب هيتغيّر بمبلغ التحويل`))
+    ];
+    if (!options.prepareOnly) {
+      const confirmGate = importConfirmationGate({
+        sanitized: stage.mode === 'sanitized',
+        noFingerprint: !stage.meta,
+        differences: preDifferences, options
+      });
+      if (confirmGate) return { ...confirmGate, filePath };
     }
     if (options.prepareOnly) {
       return {
@@ -8280,6 +8715,7 @@ function importJsonFromFile(filePath, options = {}) {
         }
       };
     }
+    progress('safety-copy', 48, 'جارٍ عمل نسخة أمان قبل الكتابة...');
     // نسخة أمان قبل الكتابة (مشفرة بالتدفق، نفس الصيغة)
     try {
       safetyCopyPath = createPreImportSafetyCopy(database);
@@ -8299,7 +8735,18 @@ function importJsonFromFile(filePath, options = {}) {
       const msg = (applyErr && applyErr.shopMessage) || String((applyErr && applyErr.message) || applyErr);
       return { success: false, error: msg, message: msg, refusals: (applyErr && applyErr.refusals) || [] };
     }
-    const fullApplyNotes = applyStagedFullExtras(stage, database, options);
+    progress('extras', 96, 'جارٍ إنهاء الاستيراد...');
+    let configNotes;
+    try {
+      configNotes = applyStagedFullExtras(stage, database, options);
+    } catch (cfgErr) {
+      const msg = 'بيانات الملف اتطبّقت لكن تفضيلات الواجهة/إعداد النسخ فشلت: '
+        + String((cfgErr && cfgErr.message) || cfgErr)
+        + ' — الاستيراد غير معلن ناجحاً، ونسخة الأمان قبل الاستيراد محفوظة'
+        + (safetyCopyPath ? ` في ${safetyCopyPath}` : '') + '.';
+      return { success: false, extrasFailed: true, safetyCopyPath, error: msg, message: msg };
+    }
+    const fullApplyNotes = [...(applied.fullExtrasNotes || []), ...configNotes];
     let unknownNote = null;
     try { unknownNote = unknownDocumentValuesWarning(inspectDatabaseIntegrityAndStats(database), database); } catch { unknownNote = null; }
     try { writeDbSeal(database); } catch { /* الختم هيتجدد في الحفظ الجاي */ }
@@ -8313,15 +8760,23 @@ function importJsonFromFile(filePath, options = {}) {
     return {
       success: true,
       message: 'تم الاستيراد بنجاح' + (() => {
+        if (stage.mode === 'sanitized') {
+          safetyCopyPath = keepPreImportSafetyCopy(safetyCopyPath);
+          return safetyCopyPath ? ` — ونسخة الأمان قبل الاستيراد محفوظة في ${safetyCopyPath}` : '';
+        }
         try {
           const purged = purgePreImportBackups(path.join(path.dirname(getDbPath()), 'pre-import-backups'));
           return purged.removed > 0 ? ` — واتمسحت ${purged.removed} نسخة قاعدة مؤقتة (مفيش نسخة خام على القرص بعد النجاح)` : '';
         } catch { return ''; }
       })(),
+      ...(stage.mode === 'sanitized' && safetyCopyPath ? { safetyCopyPath } : {}),
       uiPreferences, backupConfig,
       warnings: [...checked.warnings,
         ...(comparisonWarning ? [comparisonWarning] : []),
         ...(licenseRowInFile && !stage.fullMode ? ['الملف كان حامل صف ترخيص/كود تفعيل لكنه مش ملف كامل — اتشال ولم يُطبَّق.'] : []),
+        options.fullRestore
+          ? 'استعادة كاملة: الملف هو المرجع حرفياً — صفوف الهدف غير الموجودة في الملف اتشالت، وعند نفس المعرّف الملف كسب.'
+          : stage.fullMode ? 'استيراد كامل: كل البيانات اتستبدلت من الملف، وكود التفعيل الحالي فضل كما هو إن كان موجودًا.' : 'استيراد: الأقسام الحاضرة تستبدل، وحركات المخزون وسجل التدقيق اتحاد — صفوفك غير الموجودة في الملف تبقى، وعند نفس المعرّف الملف يكسب.',
         ...fullApplyNotes,
         ...(returnFixNote ? [returnFixNote] : []),
         ...(futureDateNote ? [futureDateNote] : []),
@@ -8554,6 +9009,62 @@ function missingCustomerLinkRefusal(payload) {
   }
   if (groups.length === 0) return null;
   return `الملف فيه مستندات لعميل غير موجود داخله (${groups.join(' | ')}) — لم يُستبدل شيء ولم تُمس بياناتك. أضف العميل إلى الملف أو صحّح رابطه ثم أعد المحاولة.`;
+}
+
+
+/** 1.7.58: ترميم طبقات متضررة داخل قاعدة مرحلية (أرشيف) قبل التبديل. */
+function repairDamagedLayersInDb(database) {
+  const empty = { warnings: [], report: null };
+  try {
+    const has = (t) => !!database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?").get(t);
+    if (!has('inventory_layers') || !has('products')) return empty;
+    const damaged = database.prepare(`SELECT COUNT(*) AS n FROM inventory_layers
+      WHERE product_id IS NULL OR TRIM(product_id) IN ('','undefined','null')
+        OR product_id NOT IN (SELECT id FROM products)`).get().n;
+    if (!damaged) return empty;
+    const rows = (sql) => { try { return database.prepare(sql).all(); } catch { return []; } };
+    const parseItems = (r) => { try { const v = JSON.parse(r.items_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
+    const data = {
+      products: rows('SELECT id FROM products'),
+      stockReceipts: rows('SELECT id, items_json FROM stock_receipts').map((r) => ({ id: r.id, items: parseItems(r) })),
+      openingInventoryDocs: rows('SELECT id, items_json FROM opening_inventory_docs').map((r) => ({ id: r.id, items: parseItems(r) })),
+      representativeReturns: rows('SELECT id, items_json FROM representative_returns').map((r) => ({ id: r.id, items: parseItems(r) })),
+      returns: rows('SELECT id, items_json FROM returns').map((r) => ({ id: r.id, items: parseItems(r) })),
+      inventoryLayers: rows('SELECT * FROM inventory_layers').map((r) => ({
+        id: r.id, productId: r.product_id, quantity: r.quantity, unitCost: r.unit_cost,
+        ...(r.cost_unknown === 1 ? { costUnknown: true } : {}),
+        receiptId: r.receipt_id, date: r.date, seq: r.seq,
+        ...(r.available_from ? { availableFrom: r.available_from } : {})
+      })),
+      invoices: []
+    };
+    let result = repairLayerData(data);
+    if (result.report.unresolved > 0 && has('invoices')) {
+      const evidence = [];
+      for (const l of result.data.inventoryLayers.filter((x) => x && !String(x.productId || '').trim()).slice(0, 50)) {
+        for (const r of rows(`SELECT id, items_json FROM invoices WHERE items_json LIKE '%"layerId":"${String(l.id).replace(/[%_'"\\]/g, '')}"%' LIMIT 5`)) {
+          evidence.push({ id: r.id, items: parseItems(r) });
+        }
+      }
+      if (evidence.length) result = repairLayerData({ ...data, invoices: evidence });
+    }
+    if (!result.report.warnings.length) return empty;
+    const tx = database.transaction(() => {
+      const upd = database.prepare('UPDATE inventory_layers SET product_id = ?, cost_unknown = ? WHERE id = ?');
+      for (const l of result.data.inventoryLayers) {
+        upd.run(String(l.productId || ''), l.costUnknown === true ? 1 : null, String(l.id));
+      }
+      for (const [table, section] of [['representative_returns', 'representativeReturns'], ['returns', 'returns']]) {
+        const updItems = database.prepare(`UPDATE ${table} SET items_json = ? WHERE id = ?`);
+        const before = new Map(data[section].map((r) => [String(r.id), JSON.stringify(r.items)]));
+        for (const row of result.data[section]) {
+          if (before.get(String(row.id)) !== JSON.stringify(row.items)) updItems.run(JSON.stringify(row.items), String(row.id));
+        }
+      }
+    });
+    tx();
+    return { warnings: result.report.warnings, report: result.report };
+  } catch { return empty; }
 }
 
 function inspectDatabaseIntegrityAndStats(targetDb) {
@@ -8882,7 +9393,7 @@ function validateAndSanitizeImportPayload(raw) {
   const requiredArrays = ['customers', 'products', 'invoices'];
   for (const key of requiredArrays) {
     if (!Array.isArray(raw[key])) {
-      return { ok: false, error: `ملف غير صالح — قائمة (${key}) مفقودة أو غير صحيحة` };
+      return { ok: false, error: `ملف غير صالح — قائمة ${importSectionLabel(key)} مفقودة أو غير صحيحة` };
     }
   }
   const optionalArrays = [
@@ -8892,12 +9403,32 @@ function validateAndSanitizeImportPayload(raw) {
   ];
   for (const key of optionalArrays) {
     if (raw[key] !== undefined && !Array.isArray(raw[key])) {
-      return { ok: false, error: `ملف غير صالح — قائمة (${key}) تالفة` };
+      return { ok: false, error: `ملف غير صالح — قائمة ${importSectionLabel(key)} تالفة` };
     }
   }
 
   // الجداول التي لا يحملها الملف أصلاً: غيابها ليس أمراً بمسحها (البند 11).
   // 1.7.48 (A3): [] الصريحة أمر استبدال بفارغ وتدور كما هي؛ الغياب وحده يُبقي.
+  // U07: صف null/غير كائني في أي قسم (وبنوده ومجموعاته) يُرفض برسالة عربية
+  // تسمّي القسم ورقم الصف قبل أي كتابة — لا خطأ برمجي إنجليزي خام.
+  {
+    const badRows = [];
+    for (const key of [...requiredArrays, ...optionalArrays]) {
+      const rows = raw[key];
+      if (!Array.isArray(rows)) continue;
+      rows.forEach((row, index) => {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) { badRows.push(`${importSectionLabel(key)}: الصف رقم ${index + 1}`); return; }
+        for (const nest of ['items', 'groups']) {
+          if (Array.isArray(row[nest])) row[nest].forEach((it, ii) => {
+            if (!it || typeof it !== 'object' || Array.isArray(it)) badRows.push(`${importSectionLabel(key)}: الصف رقم ${index + 1}، ${nest === 'items' ? 'البند' : 'المجموعة'} رقم ${ii + 1}`);
+          });
+        }
+      });
+    }
+    if (badRows.length) {
+      return { ok: false, error: `الملف فيه ${badRows.length} صف فارغ أو غير صالح الشكل (${badRows.slice(0, 8).join('، ')}${badRows.length > 8 ? ` و${badRows.length - 8} غيرها` : ''}) — لم يُستبدل شيء ولم تُمس بياناتك. صحّح الصفوف دي في الملف أو احذفها ثم استورد من جديد.` };
+    }
+  }
   const absentTables = optionalArrays.filter((key) => raw[key] === undefined);
   // A4: إعدادات غائبة تُبقي هوية المحل وشعاره الحاليين (لا اسم فارغ بصمت).
   if (!raw.settings || typeof raw.settings !== 'object' || Array.isArray(raw.settings)) absentTables.push('settings');
@@ -8935,6 +9466,9 @@ function validateAndSanitizeImportPayload(raw) {
     };
   }
 
+  // 1.7.58: ملف متضرر من عيب حذف مرتجع المندوب يُرمَّم قبل بوابات الروابط والتكرار.
+  const layerRepair = repairLayerData(raw);
+  if (layerRepair.report.warnings.length) Object.assign(raw, layerRepair.data);
   const customerLinkRefusal = missingCustomerLinkRefusal(raw);
   if (customerLinkRefusal) {
     return { ok: false, error: customerLinkRefusal };
@@ -9009,7 +9543,7 @@ function validateAndSanitizeImportPayload(raw) {
     openingInventoryAdjustments: raw.openingInventoryAdjustments || []
   };
 
-  const warnings = [];
+  const warnings = [...layerRepair.report.warnings];
 
   // HA7A: إعدادات المستورد كانت بتتكتب كما هي — عملة بأي نص، تليفون بطول صفحة، وشعار أي نص
   // (بما فيه ملف ضخم أو رابط خارجي). الإعدادات دي بتظهر على كل فاتورة، فحدودها بتتفرض عند الاستيراد:
@@ -9421,6 +9955,12 @@ function collectAmbiguousMoneyRows(data) {
  * الحارس: ملف استيراد بيفشل في نص الطريق ⇒ القاعدة على القرص زي ما هي قبل الاستيراد.
  */
 function importJson(jsonStr, absentFromFile, opts) {
+  // M3: الباب النصي القديم يقرأ الملف كله في الذاكرة — فوق 64MB يُرفض
+  // ويُسمّى الباب المتدفق (dbImportJsonFile) بدل انفجار ذاكرة صامت.
+  if (typeof jsonStr === 'string' && jsonStr.length > 64 * 1024 * 1024) {
+    const msg = 'الملف أكبر من 64 ميجا — الاستيراد النصي القديم لا يتحمله. استخدم زر «استيراد JSON» الذي يقرأ الملف بالتدفق من القرص؛ لم يُستورد شيء.';
+    return { success: false, error: msg, message: msg, tooLargeForTextImport: true };
+  }
   let parsed;
   try {
     parsed = JSON.parse(jsonStr);
@@ -9564,6 +10104,32 @@ function importJson(jsonStr, absentFromFile, opts) {
   // يترفض والبيانات ما تتلمسش. (تجربة async اتشالت: كانت بتكسر ١٠ ملفات بتستدعي الدالة متزامن.)
   // وضع التحضير: من هنا لتحت كل حاجة **كتابة** (نسخة أمان، حفظ، تنظيف) — فبنرجع قبلها بالحمولة
   // المتحقَّق منها، والواجهة تكمّل: إعادة تخصيص FIFO في الذاكرة ثم حفظة واحدة.
+  if (!(opts && opts.prepareOnly === true)) {
+    const dryDifferences = [];
+    const invByIdDry = new Map((checked.data.invoices || []).map((i) => [String(i.id), i]));
+    for (const r of checked.data.returns || []) {
+      const items = Array.isArray(r.items) ? r.items : [];
+      if (!items.length) continue;
+      const sum = items.reduce((acc, it) => acc + (Number.isFinite(Number(it && it.total)) ? Number(it.total)
+        : (Number(it && it.quantity) || 0) * (Number(it && it.unitPrice) || 0)), 0);
+      const invDry = invByIdDry.get(String(r.invoiceId || ''));
+      if (invDry && Number(invDry.discount) > 0 && !(Number(r.discount) > 0)) continue;
+      const derived = Math.round(Math.max(0, sum - Math.max(0, Number(r.discount) || 0)) * 100) / 100;
+      const stored = Number(r.total);
+      if (Number.isFinite(stored) && Math.abs(derived - stored) > 0.05) {
+        dryDifferences.push(`مرتجع ${r.id}: إجماليه في الملف ${stored.toFixed(2)} وهيبقى ${derived.toFixed(2)} (مشتق من سطوره ناقص الخصم) — فرق ${Math.round((derived - stored) * 100) / 100} في رصيد العميل والربح`);
+      }
+    }
+    for (const m of checked.data.legacyPaidMigrations || []) {
+      dryDifferences.push(`«مدفوع عند الاستلام» هيتحوّل لصف دفعة: ${m} — رصيد المندوب هيتغيّر بمبلغ التحويل`);
+    }
+    const confirmGate = importConfirmationGate({
+      sanitized: !!(parsed.exportMeta && parsed.exportMeta.mode === 'sanitized'),
+      noFingerprint: !parsed.exportMeta,
+      differences: dryDifferences, options: opts || {}
+    });
+    if (confirmGate) return confirmGate;
+  }
   if (opts && opts.prepareOnly === true) {
     return {
       success: true,
@@ -9585,36 +10151,14 @@ function importJson(jsonStr, absentFromFile, opts) {
   }
 
   let safetyCopyPath = '';
-  if (fs.existsSync(dbPath) && fs.statSync(dbPath).size > 0) {
-    try {
-      database.pragma('wal_checkpoint(TRUNCATE)');
-      const backupDir = path.join(path.dirname(dbPath), 'pre-import-backups');
-      if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      // R-027: نسخة ما قبل الاستيراد مشفّرة بمفتاح الأمان (AES-256-GCM) — لا ملف SQLite خام.
-      let integrity = '';
-      try { integrity = String(database.pragma('integrity_check', { simple: true }) || ''); } catch { integrity = ''; }
-      if (integrity.toLowerCase() !== 'ok') throw new Error('integrity_check: ' + (integrity || 'بلا نتيجة'));
-      const tables = Number(database.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table'").get().n) || 0;
-      if (tables < 3) throw new Error('النسخة فيها ' + tables + ' جدول بس');
-      const plain = fs.readFileSync(dbPath);
-      if (plain.length <= 0 || plain.subarray(0, 15).toString('latin1') !== 'SQLite format 3') throw new Error('ملف القاعدة غير صالح للنسخ');
-      const userDataDir = app.getPath('userData');
-      const keyInfo = require('./safetyKey.cjs').ensureSafetyKey(userDataDir);
-      if (!keyInfo || !keyInfo.key) throw new Error('تعذّر تجهيز مفتاح تشفير نسخة ما قبل الاستيراد');
-      const iv = crypto.randomBytes(12);
-      const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(keyInfo.key, 'hex'), iv);
-      const cipherText = Buffer.concat([cipher.update(plain), cipher.final()]);
-      const header = Buffer.from(JSON.stringify({ v: 1, kind: 'pre-import-encrypted', alg: 'aes-256-gcm', iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64') }) + '\n', 'utf8');
-      safetyCopyPath = path.join(backupDir, `pre-json-import-${stamp}.db.enc`);
-      fs.writeFileSync(safetyCopyPath, Buffer.concat([header, cipherText]), { mode: 0o600, flag: 'wx' });
-      if (fs.statSync(safetyCopyPath).size <= header.length) throw new Error('حجم النسخة المشفّرة صفر');
-    } catch (copyErr) {
-      try { if (safetyCopyPath && fs.existsSync(safetyCopyPath)) fs.unlinkSync(safetyCopyPath); } catch { /* ignore */ }
-      const msg = 'تعذّر إنشاء نسخة أمان سليمة قبل الاستيراد، فما تمّش استيراد أي حاجة. بياناتك كما هي.';
-      console.error('[import] تعذّر نسخة الأمان:', copyErr && copyErr.message ? copyErr.message : copyErr);
-      return { success: false, error: msg, message: msg };
-    }
+  try {
+    // M3: نسخة الأمان بالتدفق من القرص (نفس صيغة الباب المتدفق) — لا قراءة قاعدة كاملة في الذاكرة
+    safetyCopyPath = createPreImportSafetyCopy(database);
+  } catch (copyErr) {
+    try { if (safetyCopyPath && fs.existsSync(safetyCopyPath)) fs.unlinkSync(safetyCopyPath); } catch { /* ignore */ }
+    const msg = 'تعذّر إنشاء نسخة أمان سليمة قبل الاستيراد، فما تمّش استيراد أي حاجة. بياناتك كما هي.';
+    console.error('[import] تعذّر نسخة الأمان:', copyErr && copyErr.message ? copyErr.message : copyErr);
+    return { success: false, error: msg, message: msg };
   }
 
   // ١١ ديسمبر (تدقيق عدائي): الاستيراد كان بيصلّح الفاتورة من سطورها (AG-P1-15) ويسيب المرتجع
@@ -9669,7 +10213,7 @@ function importJson(jsonStr, absentFromFile, opts) {
       + (returnFixes.length > 3 ? ` · و${returnFixes.length - 3} غيرهم` : '')
     : null;
 
-  const saveRes = saveAllData(checked.data, { replaceAll: true, keepTables: checked.absentTables, internal: true, preserveSecrets: true, applyImportedSecrets: fullModeFile });
+  const saveRes = saveAllData(checked.data, { replaceAll: true, keepTables: fullModeFile ? [] : checked.absentTables, internal: true, preserveSecrets: true, applyImportedSecrets: fullModeFile, importFileWins: true, fullImportReplace: fullModeFile, preserveExistingActivation: fullModeFile });
   if (saveRes && saveRes.success === false) {
     // AG-P1-12: الحفظ رفض الحمولة — الاستيراد يفشل ويقول السبب بدل أن يعلن نجاحاً لم يقع.
     // PC-031: البيانات ما اتلمستش (الحفظ رفض) ⇒ النسخة المؤقتة تتمسح، مفيش نسخة خام تفضل على القرص.
@@ -9710,22 +10254,27 @@ function importJson(jsonStr, absentFromFile, opts) {
     } catch { return null; }
   })();
   const fullApplyNotes = [];
+  const extrasFailures = [];
   if (fullModeFile) {
     try {
       const code = String((importedLicense && importedLicense.licenseCode) || '').trim();
-      if (code) {
+      if (code && existingActivationPresent(database)) {
+        fullApplyNotes.push('كود التفعيل الحالي موجود — فضل كما هو ولم يُستبدل من الملف.');
+      } else if (code) {
         const licMod = require('./license.cjs');
         const verified = licMod.verifyLicenseCodeForDevice ? licMod.verifyLicenseCodeForDevice(code) : null;
         if (verified && (verified.valid || verified.ok)) {
           const wr = writeVerifiedLicenseRow(verified, verified.matchedMachineId || '', code, importedLicense.activatedAt || null, importedLicense.expiresAt || null);
-          fullApplyNotes.push(wr ? 'كود التفعيل في الملف الكامل يخص هذا الجهاز — اتطبّق.' : 'كود التفعيل يخص هذا الجهاز لكن تعذّر كتابته.');
+          if (wr) fullApplyNotes.push('كود التفعيل في الملف الكامل يخص هذا الجهاز — اتطبّق.');
+          else extrasFailures.push('كود التفعيل يخص هذا الجهاز لكن تعذّر كتابته.');
         } else {
           fullApplyNotes.push('كود التفعيل في الملف الكامل لا يخص هذا الجهاز — لم يُفعَّل به، وتفعيل الجهاز الحالي كما هو.');
         }
       }
-    } catch (e) { fullApplyNotes.push('تعذّر فحص كود التفعيل في الملف: ' + String((e && e.message) || e)); }
+    } catch (e) { extrasFailures.push('تعذّر فحص كود التفعيل في الملف: ' + String((e && e.message) || e)); }
+    try { applyImportedLegacyLicense(database, importedLicense, fullApplyNotes); } catch (e) { extrasFailures.push('تعذّرت علامة الدفع القديم: ' + String((e && e.message) || e)); }
     if (importedRawTables) {
-      const deviceMetaKeys = new Set(['trial_start','first_seen_at','write_revision','write_revision_writer','seal_anchor','profit_pw_failed_attempts','profit_pw_locked_until','damaged_json_cells','damaged_items_index','db_seal','seal']);
+      const deviceMetaKeys = DEVICE_META_KEYS;
       for (const [table, rows] of Object.entries(importedRawTables)) {
         if (!RAW_EXPORT_TABLES.includes(table) || !Array.isArray(rows)) continue;
         try {
@@ -9735,7 +10284,10 @@ function importJson(jsonStr, absentFromFile, opts) {
             if (table === 'stock_ledger') {
               try { database.exec('DROP TRIGGER IF EXISTS stock_ledger_no_delete'); } catch { /* */ }
             }
-            if (table !== 'meta') database.prepare(`DELETE FROM ${table}`).run();
+            if (table === 'meta') {
+              const keep = [...deviceMetaKeys].map((k) => `'${k}'`).join(',');
+              database.exec(`DELETE FROM meta WHERE key NOT IN (${keep})`);
+            } else database.prepare(`DELETE FROM ${table}`).run();
             for (const row of rows) {
               if (!row || typeof row !== 'object') continue;
               if (table === 'meta' && deviceMetaKeys.has(String(row.key || ''))) continue;
@@ -9750,9 +10302,12 @@ function importJson(jsonStr, absentFromFile, opts) {
             }
           });
           tx();
-        } catch (e) { fullApplyNotes.push(`تعذّرت استعادة جدول ${table} الخام: ${String((e && e.message) || e)}`); }
+        } catch (e) { extrasFailures.push(`تعذّرت استعادة جدول ${table} الخام: ${String((e && e.message) || e)}`); }
       }
       fullApplyNotes.push('الجداول الخام (مزامنة/سجل) رجعت من الملف الكامل؛ حالة تجربة/ختم هذا الجهاز لم تُمسّ.');
+    } else {
+      try { database.exec(`DELETE FROM meta WHERE key LIKE 'profit_recovery_%' OR key LIKE 'profit_dev_%'`); } catch { /* */ }
+      fullApplyNotes.push('الملف الكامل بلا جداول خام — مفاتيح استرداد الهدف القديمة اتشالت حتى لا تقترن بكلمة سر الملف.');
     }
   }
   if (fullModeFile && (importedUiPreferences || importedBackupConfig)) {
@@ -9767,7 +10322,7 @@ function importJson(jsonStr, absentFromFile, opts) {
           autoBackupPasswordEnc: importedBackupConfig.autoBackupPasswordEnc || cur.autoBackupPasswordEnc || '' }, userDataDir);
       }
       fullApplyNotes.push('تفضيلات الواجهة وإعداد النسخ الاحتياطي رجعوا من الملف الكامل.');
-    } catch (e) { fullApplyNotes.push('تعذّرت استعادة تفضيلات الواجهة/إعداد النسخ: ' + String((e && e.message) || e)); }
+    } catch (e) { extrasFailures.push('تعذّرت استعادة تفضيلات الواجهة/إعداد النسخ: ' + String((e && e.message) || e)); }
   }
   let unknownNote = null;
   try { unknownNote = unknownDocumentValuesWarning(inspectDatabaseIntegrityAndStats(database), database); } catch { unknownNote = null; }
@@ -9775,16 +10330,27 @@ function importJson(jsonStr, absentFromFile, opts) {
   // مستندات · صف ترخيص)، فكان بيسيب الختم على نسخة أقدم ⇒ أول حفظ بعد الاستيراد يترفض
   // «البيانات اتغيّرت من برّه البرنامج». الختم بيتجدد مرة واحدة في آخر المسار.
   try { writeDbSeal(database); } catch { /* الختم هيتجدد في الحفظ الجاي */ }
+  if (extrasFailures.length) {
+    const msg = 'بيانات الملف اتطبّقت لكن إضافات الملف الكامل فشلت جزئياً: ' + extrasFailures.join(' · ')
+      + ' — الاستيراد غير معلن ناجحاً، ونسخة الأمان قبل الاستيراد محفوظة'
+      + (safetyCopyPath ? ` في ${safetyCopyPath}` : '') + '.';
+    return { success: false, extrasFailed: true, safetyCopyPath, error: msg, message: msg, warnings: fullApplyNotes };
+  }
   return {
     success: true,
     message: 'تم الاستيراد بنجاح' + (() => {
+      if (parsed.exportMeta && parsed.exportMeta.mode === 'sanitized') {
+        safetyCopyPath = keepPreImportSafetyCopy(safetyCopyPath);
+        return safetyCopyPath ? ` — ونسخة الأمان قبل الاستيراد محفوظة في ${safetyCopyPath}` : '';
+      }
       try {
         const purged = purgePreImportBackups(path.join(path.dirname(getDbPath()), 'pre-import-backups'));
         return purged.removed > 0 ? ` — واتمسحت ${purged.removed} نسخة قاعدة مؤقتة (مفيش نسخة خام على القرص بعد النجاح)` : '';
       } catch { return ''; }
     })(),
+    ...(parsed.exportMeta && parsed.exportMeta.mode === 'sanitized' && safetyCopyPath ? { safetyCopyPath } : {}),
     uiPreferences: importedUiPreferences, backupConfig: importedBackupConfig,
-    warnings: [...(legacyNoDigestWarning ? [legacyNoDigestWarning] : []), ...checked.warnings, ...(comparisonWarning ? [comparisonWarning] : []), ...(licenseRowInFile && !fullModeFile ? ['الملف كان حامل صف ترخيص/كود تفعيل لكنه مش ملف كامل — اتشال ولم يُطبَّق.'] : []), ...fullApplyNotes, ...(returnFixNote ? [returnFixNote] : []), ...(futureDateNote ? [futureDateNote] : []), ...restoreLinkWarnings(linkReport), ...(backfillNote ? [backfillNote] : []), ...(unknownNote ? [unknownNote] : []), ...(saveRes && Array.isArray(saveRes.warnings) ? saveRes.warnings : [])],
+    warnings: [...(legacyNoDigestWarning ? [legacyNoDigestWarning] : []), ...checked.warnings, ...(comparisonWarning ? [comparisonWarning] : []), fullModeFile ? 'استيراد كامل: كل البيانات اتستبدلت من الملف، وكود التفعيل الحالي فضل كما هو إن كان موجودًا.' : 'استيراد: الأقسام الحاضرة تستبدل، وحركات المخزون وسجل التدقيق اتحاد — صفوفك غير الموجودة في الملف تبقى، وعند نفس المعرّف الملف يكسب.', ...(licenseRowInFile && !fullModeFile ? ['الملف كان حامل صف ترخيص/كود تفعيل لكنه مش ملف كامل — اتشال ولم يُطبَّق.'] : []), ...fullApplyNotes, ...(returnFixNote ? [returnFixNote] : []), ...(futureDateNote ? [futureDateNote] : []), ...restoreLinkWarnings(linkReport), ...(backfillNote ? [backfillNote] : []), ...(unknownNote ? [unknownNote] : []), ...(saveRes && Array.isArray(saveRes.warnings) ? saveRes.warnings : [])],
     keptTables: saveRes && Array.isArray(saveRes.keptTables) ? saveRes.keptTables : [],
     // AG-P2-M01: الأعداد قبل/بعد والأقسام الغايبة عن الملف ترجع مع النتيجة، مش تتقال بعد الكتابة.
     rowComparison,
@@ -10881,6 +11447,91 @@ function writeTrialStart(value) {
   } catch { return false; }
 }
 
+/**
+ * أرشفة السنوات القديمة — طريق بدل جدار الوضع الآمن (500 ألف فاتورة):
+ * تصدير كامل أولًا (ملف أرشيف للقراءة/الرجوع)، ثم حذف فواتير/تحصيلات/
+ * مرتجعات/حركات/تدقيق ما قبل سنة القطع من القاعدة الحية، مع طيّ صافي
+ * كل عميل (فواتير − تحصيلات − مرتجعات + مسترد) في رصيده الافتتاحي
+ * فتفضل أرصدة العملاء كما هي بالقرش. المخزون والطبقات والمناديب لا تُمس.
+ * بلا تأكيد صريح وبلا ملف أرشيف ناجح لا يُحذف صف واحد.
+ */
+function archivePreview(cutoffYear) {
+  const year = Number(cutoffYear);
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+    return { success: false, error: 'سنة القطع غير صالحة — اكتب سنة مثل 2024، والأرشفة تشمل ما قبلها.' };
+  }
+  const database = initDatabase();
+  const before = `${year}-01-01`;
+  const count = (sql) => Number(database.prepare(sql).get(before)?.n || 0);
+  return {
+    success: true, cutoffYear: year, before,
+    invoices: count('SELECT COUNT(*) AS n FROM invoices WHERE substr(date,1,10) < ?'),
+    collections: count('SELECT COUNT(*) AS n FROM collections WHERE substr(date,1,10) < ?'),
+    returns: count('SELECT COUNT(*) AS n FROM returns WHERE substr(date,1,10) < ?'),
+    stockMovements: count('SELECT COUNT(*) AS n FROM stock_movements WHERE substr(date,1,10) < ?'),
+    totalInvoices: Number(database.prepare('SELECT COUNT(*) AS n FROM invoices').get()?.n || 0)
+  };
+}
+function archiveOldYears(cutoffYear, options = {}) {
+  const preview = archivePreview(cutoffYear);
+  if (!preview.success) return preview;
+  if (options.confirmed !== true) {
+    return { ...preview, needsArchiveConfirmation: true,
+      message: `أرشفة ما قبل ${preview.cutoffYear}: ${preview.invoices} فاتورة و${preview.collections} تحصيل و${preview.returns} مرتجع هتتصدّر ملف أرشيف كامل الأول، وبعدها تتشال من القاعدة الحية وصافي كل عميل يتطوى في رصيده الافتتاحي — رصيد كل عميل يفضل كما هو بالقرش، والمخزون لا يُمس. أكمل؟` };
+  }
+  if (preview.invoices === 0 && preview.collections === 0 && preview.returns === 0) {
+    return { success: false, error: `مفيش مستندات قبل ${preview.cutoffYear} للأرشفة — لم يُحذف شيء.` };
+  }
+  const database = initDatabase();
+  const dir = path.join(path.dirname(getDbPath()), 'archives');
+  fs.mkdirSync(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const archivePath = path.join(dir, `agri-archive-before-${preview.cutoffYear}-${stamp}.json`);
+  const exported = exportJsonToFile(archivePath, { mode: 'full' });
+  if (!exported || !exported.success) {
+    return { success: false, error: 'تعذّر تصدير ملف الأرشيف، فلم يُحذف شيء: ' + String((exported && exported.error) || '') };
+  }
+  const before = preview.before;
+  let foldedCustomers = 0;
+  const run = database.transaction(() => {
+    const nets = new Map();
+    const add = (rows, sign) => {
+      for (const r of rows) nets.set(String(r.customer_id), (nets.get(String(r.customer_id)) || 0) + sign * (Number(r.v) || 0));
+    };
+    add(database.prepare('SELECT customer_id, SUM(total) AS v FROM invoices WHERE substr(date,1,10) < ? GROUP BY customer_id').all(before), 1);
+    add(database.prepare('SELECT customer_id, SUM(amount) AS v FROM collections WHERE substr(date,1,10) < ? GROUP BY customer_id').all(before), -1);
+    // المرتجع الملغي لا يدخل الرصيد إلا كاشه المحتفظ به — المحفوظ هنا صافي الساري فقط:
+    // total للساري، وrefund للساري يرجع مديونية.
+    add(database.prepare("SELECT customer_id, SUM(total) AS v FROM returns WHERE substr(date,1,10) < ? AND (cancelled_at IS NULL OR cancelled_at = '') GROUP BY customer_id").all(before), -1);
+    add(database.prepare("SELECT customer_id, SUM(refund_amount) AS v FROM returns WHERE substr(date,1,10) < ? AND (cancelled_at IS NULL OR cancelled_at = '') GROUP BY customer_id").all(before), 1);
+    const upd = database.prepare('UPDATE customers SET opening_balance = COALESCE(opening_balance,0) + ?, opening_balance_date = ? WHERE id = ?');
+    for (const [cid, net] of nets) {
+      if (Math.abs(net) < 0.0000001) continue;
+      const res = upd.run(Math.round(net * 100) / 100, before, cid);
+      if (res.changes > 0) foldedCustomers += 1;
+    }
+    database.prepare('DELETE FROM returns WHERE substr(date,1,10) < ?').run(before);
+    database.prepare('DELETE FROM collections WHERE substr(date,1,10) < ?').run(before);
+    database.prepare('DELETE FROM invoices WHERE substr(date,1,10) < ?').run(before);
+    try { database.prepare('DELETE FROM stock_movements WHERE substr(date,1,10) < ?').run(before); } catch { /* جدول اختياري */ }
+    try { database.prepare('DELETE FROM audit_logs WHERE substr(timestamp,1,10) < ?').run(before); } catch { /* جدول اختياري */ }
+  });
+  try {
+    withSeal(database, () => run());
+  } catch (e) {
+    return { success: false, archivePath, error: 'الأرشفة فشلت وتراجعت كلها — ملف الأرشيف محفوظ في ' + archivePath + ': ' + String((e && e.message) || e) };
+  }
+  try { writeDbSeal(database); } catch { /* الختم يتجدد */ }
+  const remaining = Number(database.prepare('SELECT COUNT(*) AS n FROM invoices').get()?.n || 0);
+  return {
+    success: true, archivePath, cutoffYear: preview.cutoffYear,
+    archivedInvoices: preview.invoices, archivedCollections: preview.collections,
+    archivedReturns: preview.returns, foldedCustomers, remainingInvoices: remaining,
+    message: `تمت أرشفة ما قبل ${preview.cutoffYear}: ${preview.invoices} فاتورة في ملف ${archivePath}، والباقي في البرنامج ${remaining} فاتورة. أرصدة العملاء كما هي، وتقدر تكمل بيع.`
+  };
+}
+
+
 module.exports = {
   markLegacyPaidRow,
   diskSpaceRefusal,
@@ -10898,6 +11549,8 @@ module.exports = {
   touchLicenseLastSeen,
   readStoredLicense,
   assessOpenCapacity,
+  archivePreview,
+  archiveOldYears,
   pendingUnsavedMarkerPath,
   cleanOrphanProductRows,
   collectAmbiguousMoneyRows,
@@ -10938,6 +11591,8 @@ module.exports = {
   importJsonFromFile,
   inspectJsonFileStreaming,
   redactSanitizedAuditDetails,
+  sanitizeSnapshotDatabase,
+  profitPasswordMatches,
   importJson,
   purgeStalePreImportBackups,
   purgePreImportBackups,
@@ -10961,6 +11616,7 @@ module.exports = {
   createConsistentSnapshot,
   inspectDatabaseIntegrityAndStats,
   clearOrphanRepresentativeLinks,
+  repairDamagedLayersInDb,
   queryStockMovementsReadOnly,
   queryAuditLogsReadOnly,
   closeDb,

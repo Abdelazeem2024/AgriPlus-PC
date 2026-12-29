@@ -649,7 +649,7 @@ function buildSanitizedPreferences(uiPreferences, backupConfig, opts = {}) {
     lastError: backupConfig.lastError || ''
   } : undefined;
 
-  const inviteCode = typeof uiPreferences?.inviteCode === 'string'
+  const inviteCode = opts.sanitizedShare === true ? undefined : typeof uiPreferences?.inviteCode === 'string'
     && /^AGP-[A-Z0-9]{5}-[A-Z0-9]{5}$/.test(uiPreferences.inviteCode)
     ? uiPreferences.inviteCode : undefined;
 
@@ -978,6 +978,7 @@ function mergeLicenseRows(stagedRow, currentRow, opts) {
   if (!currentRow && !stagedRow) return { apply: false, winner: 'none', row: null, reason: 'مفيش صف ترخيص في النسخة ولا على الجهاز' };
   if (!currentRow) return { apply: false, winner: 'backup', row: stagedRow, reason: 'مفيش صف حالي — صف النسخة بيفضل' };
   if (!stagedRow) return { apply: true, winner: 'current', row: currentRow, reason: 'النسخة بلا صف ترخيص' };
+  if (currentRow.activated) return { apply:true, winner:'current', row:currentRow, reason:'قرار المالك: التفعيل الحالي يبقى' };
   const s = licenseRowStrength(stagedRow, o.now);
   const c = licenseRowStrength(currentRow, o.now);
   if (c.rank > s.rank) return { apply: true, winner: 'current', row: currentRow, reason: 'الصف الحالي أقوى (' + c.rank + ' > ' + s.rank + ')' };
@@ -1263,41 +1264,8 @@ async function createBackupArchive(ctx, options = {}) {
     try {
       repLinkReport = dbMod.clearOrphanRepresentativeLinks(snapDb);
       if (sanitizedArchive) {
-        const strip = (sql) => { try { snapDb.exec(sql); } catch { /* جدول/عمود قديم غائب */ } };
-        strip("UPDATE settings SET profit_password = '' WHERE id = 1");
-        strip("UPDATE license SET license_code = '', hw_fingerprint = NULL WHERE id = 1");
-        strip("UPDATE sync_devices SET token_hash = 'stripped-' || id, revoked_at = COALESCE(revoked_at, datetime('now'))");
-        strip('DELETE FROM sync_pair_codes');
-        strip('UPDATE products SET purchase_price = NULL');
-        // D2: تفاصيل التدقيق في اللقطة المنقّحة تحمل سعر الشراء نصيًا — تُحجب هنا،
-        // والقاعدة الحية لا تُمسّ (الكامل يحتفظ بها).
-        try {
-          const redact = typeof dbMod.redactSanitizedAuditDetails === 'function'
-            ? dbMod.redactSanitizedAuditDetails
-            : (s) => String(s || '').replace(/سعر الشراء\s*[:：]\s*(\{[^{}]*\}|[^\s|]+)/g, 'سعر الشراء: [محذوف]');
-          const auditRows = snapDb.prepare('SELECT id, details FROM audit_logs').all();
-          const updAudit = snapDb.prepare('UPDATE audit_logs SET details = ? WHERE id = ?');
-          for (const r of auditRows) updAudit.run(redact(r.details || ''), r.id);
-        } catch { /* جدول تدقيق غائب في مخطط قديم */ }
-        strip('UPDATE inventory_layers SET unit_cost = NULL');
-        strip('UPDATE stock_receipts SET total_value = NULL');
-        strip('UPDATE representative_returns SET total_value = NULL');
-        // سطور JSON: نزع حقول التكلفة من كل مستند
-        for (const t of ['invoices','returns','stock_receipts','representative_returns','opening_inventory_docs','opening_inventory_adjustments']) {
-          try {
-            const rows = snapDb.prepare(`SELECT id, items_json FROM ${t}`).all();
-            const upd = snapDb.prepare(`UPDATE ${t} SET items_json = ? WHERE id = ?`);
-            for (const r of rows) {
-              let items; try { items = JSON.parse(r.items_json || '[]'); } catch { continue; }
-              if (!Array.isArray(items)) continue;
-              const clean = items.map((it) => { if (!it || typeof it !== 'object') return it; const { costAtSale, unitCost, purchasePrice, ...rest } = it; return rest; });
-              upd.run(JSON.stringify(clean), r.id);
-            }
-          } catch { /* جدول غائب */ }
-        }
-        // VACUUM: الأسرار المنزوعة ما تفضلش في صفحات حرة جوه ملف اللقطة.
-        try { snapDb.exec('VACUUM'); } catch { /* اللقطة صالحة حتى لو تعذّر */ }
-        try { snapDb.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+        // H1: تنقية صنفية واحدة من db.cjs (كل جدول/عمود/JSON/sync/meta/license)
+        dbMod.sanitizeSnapshotDatabase(snapDb);
       }
       sourceStats = dbMod.inspectDatabaseIntegrityAndStats(snapDb);
       logoDataUrl = snapDb.prepare('SELECT logo FROM settings WHERE id = 1').get()?.logo || '';
@@ -1318,7 +1286,7 @@ async function createBackupArchive(ctx, options = {}) {
     const dbSize = fs.statSync(dbSnapshotPath).size;
     const dbSha = sha256FileStream(dbSnapshotPath);
     const prefsBuffer = Buffer.from(JSON.stringify(buildSanitizedPreferences(uiPreferences, backupConfig, {
-      includeSecrets: !sanitizedArchive,
+      includeSecrets: !sanitizedArchive, sanitizedShare: sanitizedArchive,
       autoUpdate: readAutoUpdatePreference(userDataDir)
     }), null, 2), 'utf8');
 
@@ -1358,8 +1326,9 @@ async function createBackupArchive(ctx, options = {}) {
     const backupId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
     const createdAt = new Date().toISOString();
     const machineId = licenseMod?.getMachineId ? licenseMod.getMachineId() : '';
-    const sourceMachineIdHash = machineId ? sha256String(machineId) : '';
-    const sourceMachineIdHashes = machineCandidateIds(licenseMod).map((id) => sha256String(id));
+    // H1: المنقّح للمشاركة — بصمة الجهاز سر جهاز، لا تخرج في بيانه.
+    const sourceMachineIdHash = sanitizedArchive ? '' : (machineId ? sha256String(machineId) : '');
+    const sourceMachineIdHashes = sanitizedArchive ? [] : machineCandidateIds(licenseMod).map((id) => sha256String(id));
 
     const fullManifest = {
       format: ARCHIVE_FORMAT,
@@ -1383,7 +1352,9 @@ async function createBackupArchive(ctx, options = {}) {
       integrityVerified: true,
       foreignKeysVerified: true,
       tableCounts: sourceStats.tableCounts,
-      financialSummary: sourceStats.financialSummary,
+      financialSummary: sanitizedArchive
+        ? { ...sourceStats.financialSummary, totalStockReceiptsValue: null, stockReceiptsValueNote: 'منزوع في النسخة المنقّحة' }
+        : sourceStats.financialSummary,
       hasLogo: sourceStats.hasLogo,
       attachments: attachmentsList,
       files: filesManifest,
@@ -2124,6 +2095,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
     // القاعدة للقراءة فقط بلا ترحيل، وذاك صحيح في مكانه.
     let inspectMigration = null;
     let inspectRepLinks = null;
+    let inspectLayerRepair = null;
     // ١١ ديسمبر (القارئ D): المستند المجهول لازم يتقال في **المعاينة قبل الاستعادة**، مش في حوار
     // بعد ما البيانات اتغيّرت. بنحسبه والقاعدة المفحوصة لسه مفتوحة (بعد كده بتتقفل).
     let stagedDocWarning = null;
@@ -2140,6 +2112,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
       inspectMigration = migrateStagedWithAccounting(stagedDb, manifest, dbMod);
       // tip25-د8: الفحص المسبق يقول للمحل قبل الضغط إن في مستندات بلا مندوب — لا بعد الاستعادة
       inspectRepLinks = dbMod.clearOrphanRepresentativeLinks(stagedDb);
+      inspectLayerRepair = dbMod.repairDamagedLayersInDb ? dbMod.repairDamagedLayersInDb(stagedDb) : null;
       stagedStats = dbMod.inspectDatabaseIntegrityAndStats(stagedDb);
       try {
         const afterWarning = dbMod.unknownDocumentValuesWarning ? dbMod.unknownDocumentValuesWarning(stagedStats, stagedDb) : null;
@@ -2202,6 +2175,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
     const inspectOrphans = orphanRowsWarning(stagedStats);
     if (inspectOrphans) warnings.push(inspectOrphans);
     warnings.push(...dbMod.restoreLinkWarnings(inspectRepLinks));
+    if (inspectLayerRepair) warnings.push(...inspectLayerRepair.warnings);
     const importedHistory = loadImportedHistory(userDataDir);
     if (importedHistory.some(item => item.backupId === manifest.backupId)) {
       warnings.push('تنبيه: سبق استعادة هذه النسخة الاحتياطية بالفعل من قبل على هذا الجهاز.');
@@ -2234,7 +2208,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
           ? 'والصف الحالي على الجهاز ده بيفضل زي ما هو (هو دليل الدفع).'
           : 'ومفيش صف ترخيص حالي على الجهاز ده، فهيتكتب صف تجربة وهتحتاج تدخل الكود تاني.');
     } else if (!sameMachine) {
-      licenseNotice = 'هذه النسخة من جهاز آخر — البيانات والإعدادات هتُستعاد، لكن تفعيل الترخيص هيتمسح ويلزم كود تفعيل لهذا الجهاز. وكود الترخيص المحفوظ في النسخة هيفضل زي ما هو (مش مفعَّل هنا). ولو التفعيل مطلوب، البرنامج بيفتح على شاشة التفعيل اللي بتوجّهك للإعدادات بدل شاشات العمل.';
+      licenseNotice = (previewLiveRow && previewLiveRow.activated) ? 'هذه النسخة من جهاز آخر — البيانات ستُستعاد والتفعيل الحالي على هذا الجهاز سيبقى كما هو.' : 'هذه النسخة من جهاز آخر ولا يوجد تفعيل حالي — لن ينتقل تفعيلها ويلزم كود لهذا الجهاز.';
     } else if (!anchorCorroboratesAnyCandidate(licenseMod)) {
       licenseNotice = 'النسخة بتقول إنها من نفس الجهاز، لكن مفيش مرساة جهاز على الجهاز ده تطابق بصمته الحالية — صف الترخيص اللي في النسخة مش هيتاخد (البيان مش موقّع، فأي هاش فيه مش دليل). '
         + (previewLiveRow
@@ -2303,6 +2277,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
       // استعادة — إعادة الترقيم هي الشيء غير القابل للرجوع الذي وُجد الفحص لأجله. القائمة فارغة
       // لما مافيش تغيير، ومصدرها نفس حساب الاستعادة (meta.invoice_migration_renames).
       invoiceRenames: inspectMigration ? (inspectMigration.renames || []) : [],
+      exportMode: manifest.exportMode || 'full',
       restoreImpact: {
         backupDate: manifest.createdAt,
         liveLatestActivityAt: currentStats.latestActivityAt || null,
@@ -2437,6 +2412,7 @@ async function restoreBackupArchive(ctx, options = {}) {
     let restoredRepLinks = null;
     // تقرير التفريغ اللي اتعمل على القاعدة المستعادة قبل الفحص (د8) — بيتقال في التحذيرات كمان
     let stagedRepLinkReport = null;
+    let stagedLayerRepair = null;
     let stagedBackfillSummary = null;
     let restoredUiPreferences = null;
     let backupId = '';
@@ -2586,6 +2562,7 @@ async function restoreBackupArchive(ctx, options = {}) {
         // لو كان الأول ما لقيش حاجة، والأعداد تتجمع مرة واحدة بلا تكرار (اللي اتفضّى فوق مش هيتعدّ تاني)
         const postMigrationLinks = dbMod.clearOrphanRepresentativeLinks(stagedDb);
         stagedRepLinkReport = mergeLinkReports(stagedRepLinkReport, postMigrationLinks);
+        stagedLayerRepair = dbMod.repairDamagedLayersInDb ? dbMod.repairDamagedLayersInDb(stagedDb) : null;
 
         // إعادة فحص الترخيص وفق بصمة الجهاز الحالي
         const currentMachineId = licenseMod?.getMachineId ? licenseMod.getMachineId() : '';
@@ -2633,11 +2610,12 @@ async function restoreBackupArchive(ctx, options = {}) {
               ? 'صف الترخيص الحالي على الجهاز ده بيفضل زي ما هو.'
               : 'مفيش صف ترخيص حالي، فاتكتب صف تجربة — ادخل كود التفعيل اللي في النسخة لو عندك.');
         } else if (!sameMachine && currentMachineId) {
-          stagedDb.prepare("UPDATE license SET activated = 0, type = ?, machine_id = ?, expires_at = NULL, activated_at = NULL WHERE id = 1")
-            .run('trial', currentMachineId);
+          const liveRow = liveRowForUnknown();
+          if (liveRow && liveRow.activated) writeLicenseRow(stagedDb, liveRow);
+          else stagedDb.prepare("UPDATE license SET activated = 0, type = ?, machine_id = ?, expires_at = NULL, activated_at = NULL, license_code='' WHERE id = 1").run('trial', currentMachineId);
           // التفعيل على الجهاز ده اتمسح، وكود الترخيص المحفوظ في النسخة فضل زي ما هو (عشان النسخة لو
           // رجعت للجهاز الأصلي تشتغل). النص بيقول الاتنين، مش «الكود اتمسح».
-          licenseNotice = 'تمت استعادة البيانات. الترخيص لم ينتقل مع النسخة (من جهاز آخر): التفعيل على الجهاز ده اتمسح، وكود الترخيص المحفوظ في النسخة فضل زي ما هو (مش مفعَّل هنا)، ويلزم كود تفعيل لهذا الجهاز. ولو التفعيل مطلوب، البرنامج بيفتح على شاشة التفعيل اللي بتوجّهك للإعدادات بدل شاشات العمل.';
+          licenseNotice = (liveRow && liveRow.activated) ? 'تمت استعادة البيانات. النسخة من جهاز آخر، والتفعيل الحالي على هذا الجهاز بقى كما هو ولم يُستبدل.' : 'تمت استعادة البيانات. النسخة من جهاز آخر ولا يوجد تفعيل حالي، فلم ينتقل تفعيلها ويلزم كود لهذا الجهاز.';
         } else {
           // نفس الجهاز: دمج بالأقوى مش بالأحدث (حكم 19:50). الصف الرابح بيتكتب كوحدة كاملة،
           // والتعادل بيسيب الصف الحالي. النص بيقول أي صف كسب، مش «هيرجع كما كان» على العميان.
@@ -2806,9 +2784,12 @@ async function restoreBackupArchive(ctx, options = {}) {
         try {
           jsonSaveRes = dbMod.importJsonFromFile(safeFilePath, {
             fullRestore: true,
-            // باب الاستعادة لا يزرع سر أرباح من ملف JSON (حارس قائم)؛
-            // الاستيراد الكامل الصريح وحده يطبّق هاش الملف الكامل.
-            applyImportedSecrets: false,
+            // M2: «كل شيء» حرفياً — استعادة ملف JSON الكامل تطبّق كلمة سر
+            // الأرباح والاسترداد والترخيص مثل باب الاستيراد (db.cjs يقيدها
+            // بالملف الكامل وحده، والتحذيرات قائمة). كان false يناقض الاستيراد.
+            applyImportedSecrets: true,
+            // المعاينة والتأكيد تمّا في الواجهة قبل الاستعادة (U02/U11/U12)
+            sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,
             dateDecisions: dateDecisions || {},
             onProgress: (p) => onProgress({
               step: 'swap', progress: 70 + Math.round(20 * (p.chunk / Math.max(1, p.chunks))),
@@ -2920,6 +2901,7 @@ async function restoreBackupArchive(ctx, options = {}) {
           ...(relationsUnmeasuredWarning(liveStats) ? [relationsUnmeasuredWarning(liveStats)] : []),
           ...(orphanRowsWarning(liveStats) ? [orphanRowsWarning(liveStats)] : []),
           ...dbMod.restoreLinkWarnings(mergeLinkReports(stagedRepLinkReport, restoredRepLinks)),
+          ...(stagedLayerRepair ? stagedLayerRepair.warnings : []),
           ...(trialStartNotice ? [trialStartNotice] : [])
         ],
         licenseNotice: licenseNotice || 'تمت الاستعادة. حالة الترخيص تُراجع عند فتح البرنامج.'

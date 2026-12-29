@@ -540,6 +540,15 @@ async function runAutoBackupNow(ctx, options = {}) {
 
   try {
     const autoPassword = decryptAutoBackupPassword(cfg);
+    // M4: كلمة النسخ التلقائي لازم تكون كلمة سر البرنامج الحالية — تغييرها
+    // أو استيراد/استعادة غيّرتها كان يشفّر بالقديمة بصمت. فحص هادئ بلا
+    // عدّاد محاولات؛ عدم التزامن يرفض النسخ ويسمّي الإجراء.
+    if (autoPassword && ctx.dbMod && typeof ctx.dbMod.profitPasswordMatches === 'function'
+      && !ctx.dbMod.profitPasswordMatches(autoPassword)) {
+      const errMsg = 'النسخ التلقائي مرفوض: كلمة سر النسخ التلقائي المحفوظة لم تعد كلمة سر البرنامج الحالية (اتغيّرت أو جاءت من استيراد/استعادة). أعد تفعيل تشفير النسخ التلقائي بكلمة سر البرنامج الحالية من الإعدادات — لن نشفّر بالقديمة بصمت.';
+      cfg.lastBackupOk = false; cfg.lastError = errMsg; cfg.lastBackupStatus = 'فشل: ' + errMsg;
+      return { ran: false, success: false, passwordDesync: true, error: errMsg, config: saveConfig(cfg, userDataDir) };
+    }
     if (!autoPassword) {
       const errMsg = 'النسخ التلقائي مرفوض: مفيش كلمة سر برنامج محفوظة لتشفيره. عيّن كلمة سر البرنامج من الإعدادات أولاً — النسخة التلقائية كاملة ومشفرة بها، ومش هتطلع منزوعة ولا مكشوفة.';
       cfg.lastBackupOk = false; cfg.lastError = errMsg; cfg.lastBackupStatus = 'فشل: ' + errMsg;
