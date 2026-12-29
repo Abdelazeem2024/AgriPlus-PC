@@ -164,10 +164,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          # 1.7.56: المثبّت فقط — لا أرشيف win-unpacked (حجم بلا فائدة للمحل).
           Copy-Item release/*.exe artifacts/ -ErrorAction SilentlyContinue
-          if (Test-Path release/win-unpacked) {
-            Compress-Archive -Path release/win-unpacked -DestinationPath artifacts/AgriPlus-win-unpacked.zip -Force
-          }
           Get-ChildItem artifacts | Format-Table Name, Length
 
       # بصمة المثبّت في ملخص التشغيل: الدليل اللي بيوصل للمالك فيه تحقق من البصمة.
@@ -187,9 +185,3 @@ jobs:
           path: artifacts/*.exe
           if-no-files-found: error
 
-      - name: Upload unpacked build
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: AgriPlus-Windows-unpacked
-          path: artifacts/*.zip
-          if-no-files-found: warn
