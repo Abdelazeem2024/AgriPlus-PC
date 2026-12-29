@@ -60,7 +60,7 @@ await test('سطر بلا قيمة لا يُضاف ويطلب القيمة ال�
   assert.ok(qty, 'خانة الكمية مش موجودة');
   qty.props.onRawText('1'); qty.props.onChange(1);
   tree = render();
-  const price = collect(tree).find((n) => n.props && n.props.placeholder === 'السعر');
+  const price = collect(tree).find((n) => n.props && n.props.placeholder === 'التكلفة');
   assert.ok(price, 'خانة السعر مش موجودة');
   price.props.onRawText('0'); price.props.onChange(0);
   tree = render();
@@ -73,7 +73,7 @@ await test('سطر بلا قيمة لا يُضاف ويطلب القيمة ال�
   let after = render();
   assert.ok(!collect(after).find((n) => n.type === 'li' && textOf(n).includes('سماد ب')), 'سطر بلا قيمة اتضاف');
   // بقيمة يدوية ٩٠ يُضاف السطر ويظهر سعرها قبل الحفظ
-  const price2 = collect(after).find((n) => n.props && n.props.placeholder === 'السعر');
+  const price2 = collect(after).find((n) => n.props && n.props.placeholder === 'التكلفة');
   price2.props.onRawText('90'); price2.props.onChange(90);
   after = render();
   const addBtn2 = collect(after).find((n) => n.type === 'button' && textOf(n).trim() === 'إضافة');

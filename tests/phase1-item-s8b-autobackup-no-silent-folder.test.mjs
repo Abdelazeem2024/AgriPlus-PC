@@ -37,7 +37,8 @@ console.log('\n=== البند ص8: لا إنشاء صامت لمجلد النس�
 
 function setup(tag, backupPath) {
   const { db, userData, work } = loadDbModule({ tag });
-  db.saveAllData(basePayload(), { replaceAll: true });
+  const payload = basePayload(); payload.settings = { ...payload.settings, profitPassword: 'shop-pass-1' };
+  db.saveAllData(payload, { replaceAll: true });
   const cfg = backup.loadConfig(userData);
   cfg.enabled = true;
   cfg.frequency = 'daily';
@@ -86,6 +87,17 @@ await test('ص8ب.3 المسار ملف لا مجلد: رسالة عربية ب�
   assert.equal(/ENOTDIR|not a directory|EACCES|ENOENT/.test(String(after.lastBackupStatus || '')), false,
     'رسالة النظام الإنجليزية وصلت إلى كلام المحل: ' + after.lastBackupStatus);
   assert.match(String(after.lastBackupStatus || ''), /[\u0600-\u06FF]/, 'لا جملة عربية في الحالة: ' + after.lastBackupStatus);
+});
+
+await test('ص8ب.4 كلمة سر غير متزامنة: رفض قبل إنشاء أي مجلد', async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'agri-s8b-'));
+  const leaf = path.join(work, 'backups');
+  const { ctx, userData } = setup('s8b4', leaf);
+  backup.setAutoBackupPassword('other-pass-9', true, userData);
+  const res = await backup.runAutoBackupNow(ctx, { manualTrigger: false });
+  assert.equal(res.success, false, 'نسخة بكلمة سر قديمة نجحت');
+  assert.equal(res.passwordDesync, true, 'الرفض لم يُسمَّ عدم تزامن كلمة السر: ' + JSON.stringify(res));
+  assert.equal(fs.existsSync(leaf), false, 'أُنشئ مجلد النسخ رغم رفض كلمة السر');
 });
 
 console.log('\n' + (failed === 0 ? 'النتيجة: ' + passed + '/' + (passed + failed) + ' ناجحة' : 'النتيجة: ' + failed + ' فاشلة من ' + (passed + failed)));

@@ -500,32 +500,53 @@ async function runAutoBackupNow(ctx, options = {}) {
     return { ran: false, success: false, error: errMsg, config: cfg };
   }
 
-  // AG-P1-ص8 (حكم الأب): لا يُنشأ مسار النسخ بصمت. `mkdir -p` على مجلد مشترك مفصول يُنشئ مجلداً على
-  // القرص نفسه، فتُكتب «نسخة» على الجهاز الذي يفترض أن تنجو منه، ويُقال للمحل «نجحت» بعد أن قيل له
-  // إن القرص مفصول. الآن: إن غاب المجلد وأبوه → رفض بالنص نفسه، ولا شيء يُسجَّل نجاحاً. وإن غاب المجلد
-  // وأبوه موجود ومتاح → يُنشأ هو وحده (بلا -p) ويُسمّى ذلك في النتيجة والنص.
-  let folderCreated = false;
-  if (!fs.existsSync(cfg.backupPath)) {
+  // 1.7.60: كل الرفض القابل للمعرفة قبل أي أثر جانبي. كان إنشاء المجلد
+  // يسبق فحص كلمة السر، فنسخة مرفوضة لعدم تزامن الكلمة تترك مجلدًا جديدًا
+  // وتخفي سبب الرفض الحقيقي خلف حالة المجلد. الترتيب الآن: حالة المسار
+  // بلا إنشاء، ثم كلمة السر، ثم إنشاء المجلد وحده إن غاب وأبوه موجود.
+  const failBeforeFolder = (errMsg, extra = {}) => {
+    cfg.lastBackupOk = false; cfg.lastError = errMsg; cfg.lastBackupStatus = 'فشل: ' + errMsg;
+    return { ran: false, success: false, error: errMsg, config: saveConfig(cfg, userDataDir), ...extra };
+  };
+  let backupPathStat = null;
+  try { backupPathStat = fs.statSync(cfg.backupPath); } catch { backupPathStat = null; }
+  if (backupPathStat && !backupPathStat.isDirectory()) {
+    return failBeforeFolder('المسار المحدد ليس مجلداً — اختر مجلداً صالحاً للنسخ الاحتياطي', { state: 'unreachable' });
+  }
+  if (!backupPathStat) {
     const parentDir = path.dirname(cfg.backupPath);
     const parentOk = (() => { try { return fs.statSync(parentDir).isDirectory(); } catch { return false; } })();
     if (!parentOk) {
-      const errMsg = 'مجلد النسخ الاحتياطي غير متاح الآن: ' + cfg.backupPath + ' — قد يكون القرص أو المجلد المشترك مفصولاً أو محذوفاً. النسخ التلقائي لن يعمل حتى يعود المجلد.';
-      cfg.lastBackupOk = false;
-      cfg.lastError = errMsg;
-      cfg.lastBackupStatus = 'فشل: ' + errMsg;
-      saveConfig(cfg, userDataDir);
-      return { ran: false, success: false, state: 'unreachable', error: errMsg, config: cfg };
+      return failBeforeFolder('مجلد النسخ الاحتياطي غير متاح الآن: ' + cfg.backupPath + ' — قد يكون القرص أو المجلد المشترك مفصولاً أو محذوفاً. النسخ التلقائي لن يعمل حتى يعود المجلد.', { state: 'unreachable' });
     }
+  }
+  let autoPassword = '';
+  try {
+    autoPassword = decryptAutoBackupPassword(cfg);
+  } catch (e) {
+    return failBeforeFolder(shopFacingError(e));
+  }
+  // M4: كلمة النسخ التلقائي لازم تكون كلمة سر البرنامج الحالية — تغييرها
+  // أو استيراد/استعادة غيّرتها كان يشفّر بالقديمة بصمت. فحص هادئ بلا
+  // عدّاد محاولات؛ عدم التزامن يرفض النسخ ويسمّي الإجراء.
+  if (autoPassword && ctx.dbMod && typeof ctx.dbMod.profitPasswordMatches === 'function'
+    && !ctx.dbMod.profitPasswordMatches(autoPassword)) {
+    return failBeforeFolder('النسخ التلقائي مرفوض: كلمة سر النسخ التلقائي المحفوظة لم تعد كلمة سر البرنامج الحالية (اتغيّرت أو جاءت من استيراد/استعادة). أعد تفعيل تشفير النسخ التلقائي بكلمة سر البرنامج الحالية من الإعدادات — لن نشفّر بالقديمة بصمت.', { passwordDesync: true });
+  }
+  if (!autoPassword) {
+    return failBeforeFolder('النسخ التلقائي مرفوض: مفيش كلمة سر برنامج محفوظة لتشفيره. عيّن كلمة سر البرنامج من الإعدادات أولاً — النسخة التلقائية كاملة ومشفرة بها، ومش هتطلع منزوعة ولا مكشوفة.');
+  }
+
+  // AG-P1-ص8 (حكم الأب): لا يُنشأ مسار النسخ بصمت. `mkdir -p` على مجلد مشترك مفصول يُنشئ مجلداً على
+  // القرص نفسه، فتُكتب «نسخة» على الجهاز الذي يفترض أن تنجو منه، ويُقال للمحل «نجحت» بعد أن قيل له
+  // إن القرص مفصول. إن غاب المجلد وأبوه موجود ومتاح → يُنشأ هو وحده (بلا -p) ويُسمّى ذلك.
+  let folderCreated = false;
+  if (!backupPathStat) {
     try {
       fs.mkdirSync(cfg.backupPath);
       folderCreated = true;
     } catch (e) {
-      const errMsg = shopFacingError(e);
-      cfg.lastBackupOk = false;
-      cfg.lastError = errMsg;
-      cfg.lastBackupStatus = 'فشل: ' + errMsg;
-      saveConfig(cfg, userDataDir);
-      return { ran: false, success: false, state: 'unreachable', error: errMsg, config: cfg };
+      return failBeforeFolder(shopFacingError(e), { state: 'unreachable' });
     }
   }
 
@@ -539,21 +560,6 @@ async function runAutoBackupNow(ctx, options = {}) {
   }
 
   try {
-    const autoPassword = decryptAutoBackupPassword(cfg);
-    // M4: كلمة النسخ التلقائي لازم تكون كلمة سر البرنامج الحالية — تغييرها
-    // أو استيراد/استعادة غيّرتها كان يشفّر بالقديمة بصمت. فحص هادئ بلا
-    // عدّاد محاولات؛ عدم التزامن يرفض النسخ ويسمّي الإجراء.
-    if (autoPassword && ctx.dbMod && typeof ctx.dbMod.profitPasswordMatches === 'function'
-      && !ctx.dbMod.profitPasswordMatches(autoPassword)) {
-      const errMsg = 'النسخ التلقائي مرفوض: كلمة سر النسخ التلقائي المحفوظة لم تعد كلمة سر البرنامج الحالية (اتغيّرت أو جاءت من استيراد/استعادة). أعد تفعيل تشفير النسخ التلقائي بكلمة سر البرنامج الحالية من الإعدادات — لن نشفّر بالقديمة بصمت.';
-      cfg.lastBackupOk = false; cfg.lastError = errMsg; cfg.lastBackupStatus = 'فشل: ' + errMsg;
-      return { ran: false, success: false, passwordDesync: true, error: errMsg, config: saveConfig(cfg, userDataDir) };
-    }
-    if (!autoPassword) {
-      const errMsg = 'النسخ التلقائي مرفوض: مفيش كلمة سر برنامج محفوظة لتشفيره. عيّن كلمة سر البرنامج من الإعدادات أولاً — النسخة التلقائية كاملة ومشفرة بها، ومش هتطلع منزوعة ولا مكشوفة.';
-      cfg.lastBackupOk = false; cfg.lastError = errMsg; cfg.lastBackupStatus = 'فشل: ' + errMsg;
-      return { ran: false, success: false, error: errMsg, config: saveConfig(cfg, userDataDir) };
-    }
     const res = await backupArchive.createBackupArchive(
       { ...ctx, userDataDir },
       {

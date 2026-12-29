@@ -25,7 +25,7 @@ process.on('exit', () => { try { fs.rmSync(mirror, { recursive: true, force: tru
 for (const dir of ['electron', 'scripts', 'src', 'tests']) {
   fs.cpSync(path.join(ROOT, dir), path.join(mirror, dir), { recursive: true });
 }
-for (const f of ['package.json', 'package-lock.json']) {
+for (const f of ['package.json', 'package-lock.json', 'release-versions.json']) {
   try { fs.copyFileSync(path.join(ROOT, f), path.join(mirror, f)); } catch { /* اختياري */ }
 }
 const GEN = path.join(mirror, 'scripts', 'build-integrity-manifest.cjs');

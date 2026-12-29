@@ -143,7 +143,7 @@ alerts.length = 0;
 await act(async () => { accepted = await api.addRepresentativeReturn({ representativeId: 'rep1', representativeName: 'مندوب', items: [{ productId: 'p2', productName: 'صنف بلا طبقة', quantity: 2, unitPrice: 0 }], totalValue: 0, date: today, notes: '' }); });
 await settle();
 eq(accepted, false, 'مرتجع مندوب بلا قيمة اتقبل');
-await act(async () => { accepted = await api.addRepresentativeReturn({ representativeId: 'rep1', representativeName: 'مندوب', items: [{ productId: 'p2', productName: 'صنف بلا طبقة', quantity: 2, unitPrice: 90 }], totalValue: 180, date: today, notes: '' }); });
+await act(async () => { accepted = await api.addRepresentativeReturn({ representativeId: 'rep1', representativeName: 'مندوب', items: [{ productId: 'p2', productName: 'صنف بلا طبقة', quantity: 2, unitPrice: 0, manualUnitCost: 90 }], totalValue: 180, date: today, notes: '' }); });
 await settle();
 eq(accepted, true, 'مرتجع مندوب بقيمة يدوية اترفض');
 const repRet = (db.loadAllData().representativeReturns || [])[0];

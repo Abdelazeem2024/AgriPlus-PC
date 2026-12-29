@@ -1,12 +1,12 @@
 {
-  "license.cjs": "96fd186898c76afaa26c048e3c296ffe096216e939a435614e9ea125264682e7",
+  "license.cjs": "26c5016b93e51c8efacb2100baf838088c31132c2a5517513c4479b9246b3e83",
   "licenseState.cjs": "720b7626acabb696d897dd4e93df89b55698b7d9657d8e3dd0505ab85ad8a70a",
   "licenseTypes.json": "987c097689ce5bda69cc7e795344077a98da233fac6656f9c50ae1d06aa31034",
   "integrity.cjs": "462db658603dc074aee19ac3e104382a8a94ac1005633d50237b3336788606b6",
   "main.cjs": "a328e717ea423cd56f0cc73e63e9c8712c7782b258692bc250874a7e8c07e361",
-  "db.cjs": "b13e162b32ed800b5ef6114725a0101cdb685edbcced3fea7366cde3c2e883f4",
+  "db.cjs": "8b2c625e3f7afe2f38901fcd9e12547363048511b72f738719cc4027f1725af5",
   "preload.cjs": "adede4cff470f7d314b9bcfce242b50a1dc2879f9411a5558bf0d6f03a3d0e51",
-  "backupArchive.cjs": "50a43645320dedb2aa41ff05c6506fa0c729531f728163a0f48426cc5c188e7b",
+  "backupArchive.cjs": "a7fb146d89388e7458933079532df3a802567906837f76c821f9aef5295b212c",
   "deviceIdentity.cjs": "e60d2a1e8dbdcb8eb515beba24f49405750224e47cdc9abbe049662035ff4c86",
   "hardwareId.cjs": "6fbd60aaf0c1fb1f1f3086c5021df13c138a693258b9a1ff4db3b482a4af4cbc",
   "trialClock.cjs": "c402e21515d2f209554d320e28babe40c0b94c907e5ea5934b924c09162b8c5c",
@@ -18,7 +18,7 @@
   "licenseReuse.cjs": "230fc3784d88e1cb52a0ad67c4ec991ff8191c51b9481619362ee7a0ca96b2db",
   "licenseRecord.cjs": "79e83688c0b3ab76142c894c92593ae33440ce26c0c710962b70ab9c5b8fd231",
   "zipUtil.cjs": "994015c6a8d9a690c343ad7e1f9b60e5cb820c78674d736ab0b8b9f6f24a20b8",
-  "backup.cjs": "70d774f6217e423319e38793c68a15c353774c6ae8f9b18a5d36d881cc05533e",
+  "backup.cjs": "1a669d35703fd8b9a7b35ffe603e4dec2b571002e378818ad724ebcb5b124d40",
   "closeGuard.cjs": "b826224f307f7acf63b6c689c55debee82c0057c706221b6ead8a3a01d1bfa46",
   "sharedStateDir.cjs": "cd032ecd3e84be5c2d5ea35faeaf8b2b1ffa6c67c094e7c4634ad0895b18e6ad",
   "firstSeen.cjs": "15dc4240527ee67c26561f5cc8d39dfe59b0834e6895e37bd65301dafff98a27",
@@ -53,5 +53,5 @@
   "res:whisper-bin/whisper.dll": "0a29e5824c7495185b833ad07df7ab9cadf130a9be848f967c6b88aeca971566",
   "res:whisper-bin/ggml.dll": "4e77ead4ecc32324f9432acb06ee71444708880ca6780c918baa6903389ba257",
   "res:whisper-bin/ggml-base.dll": "cb1dfa532b8bf14c3cd54d8bd7ef12b8d07d3f7d85dbef01c135c1475e08ed38",
-  "_buildId": "1.7.59-6a0ddc669ad2"
+  "_buildId": "1.7.60-8cdb947625a9"
 }

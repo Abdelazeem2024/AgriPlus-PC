@@ -6,6 +6,8 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 import path from 'node:path';
 
 const ROOT = process.cwd();
@@ -146,6 +148,27 @@ test('٨) M33: كل تسليم من 1.7.52 كامل حقيقي، والحالي 
       assert.notEqual(r.status, 'pending-packaging', 'تسليم فات لسه pending: ' + r.version);
     }
   }
+});
+
+test('٩) ختم البناء يمنع pending سابق قبل CI (فئة 1.7.58/1.7.59)', () => {
+  const { validateReleaseRecord } = require('../scripts/build-stamp.cjs');
+  const base = { delivered: [
+    { version: '1.7.58', zip: 'agri-plus-src-1.7.58-modified-only.zip', sha256: 'a'.repeat(64), bytes: 10, buildId: '1.7.58-aaaaaaaaaaaa', status: 'delivered' },
+    { version: pkg.version, zip: `agri-plus-src-${pkg.version}-modified-only.zip`, sha256: 'unknown-pending-packaging-see-file-list', bytes: 'unknown-pending-packaging-see-file-list', buildId: `${pkg.version}-bbbbbbbbbbbb`, status: 'pending-packaging' }
+  ] };
+  assert.deepEqual(validateReleaseRecord(base, pkg.version, `${pkg.version}-bbbbbbbbbbbb`), []);
+  assert.deepEqual(validateReleaseRecord(base, pkg.version, `${pkg.version}-dddddddddddd-g1234567890ab`), [], 'حقن مفتاح CI يغيّر الختم ولا يوقف البناء');
+  const stale = JSON.parse(JSON.stringify(base));
+  stale.delivered[0].status = 'pending-packaging';
+  stale.delivered[0].sha256 = 'unknown-pending-packaging-see-file-list';
+  stale.delivered[0].bytes = 'unknown-pending-packaging-see-file-list';
+  assert.ok(validateReleaseRecord(stale, pkg.version, `${pkg.version}-bbbbbbbbbbbb`).some((e) => e.includes('1.7.58') && e.includes('pending')));
+  assert.ok(validateReleaseRecord(base, pkg.version, '1.7.59-cccccccccccc').some((e) => e.includes('ختم الشجرة')));
+  const dup = structuredClone(base); dup.delivered.push({ ...dup.delivered.at(-1) });
+  assert.ok(validateReleaseRecord(dup, pkg.version, `${pkg.version}-aaaaaaaaaaaa`).some((e) => e.includes('سطر واحد فقط')), 'سطر حالي مكرر يمر');
+  const future = structuredClone(base); future.delivered.push({ version: '9.9.9', zip: 'agri-plus-src-9.9.9-modified-only.zip', sha256: 'b'.repeat(64), bytes: 1, buildId: '9.9.9-bbbbbbbbbbbb', status: 'delivered' });
+  assert.ok(validateReleaseRecord(future, pkg.version, `${pkg.version}-aaaaaaaaaaaa`).some((e) => e.includes('مستقبلي')), 'إصدار مستقبلي يمر');
+  assert.ok(validateReleaseRecord(base, pkg.version, `${pkg.version}-x`).some((e) => e.includes('صيغة ختم')), 'ختم مشوّه يمر');
 });
 
 console.log(`\nالنتيجة: ${passed} ناجح · ${failed} فاشل\n`);

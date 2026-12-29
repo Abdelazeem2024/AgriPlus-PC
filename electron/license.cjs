@@ -358,6 +358,41 @@ function isStoredLicenseValidForDevice(storedCode) {
   return verifyLicenseCodeForDevice(storedCode);
 }
 
+/**
+ * تعريف واحد لـ«تفعيل حالي حاضر» (قرار المالك 2026-12-29): الاستيراد/الاستعادة
+ * الكاملة تستبدل كل شيء عدا التفعيل الحالي إن وُجد، وإلا كود الملف المتحقق.
+ * صف activated=1 منتهٍ أو بلا كود أو بكود جهاز آخر ليس تفعيلًا حاضرًا — كان
+ * يعدّ حاضرًا فيحجب كودًا متحققًا في الملف ويظل البرنامج مقفلًا. الحاضر:
+ * مفعّل + كود يتحقق لهذا الجهاز + (دائم أو انتهاء فعلي مستقبلي)، أو علامة
+ * دفع قديم مربوطة ببصمة هذا الجهاز. الكود يصل مفكوكًا من المستدعي.
+ */
+function isCurrentActivationPresent(row, opts) {
+  const o = opts || {};
+  if (!row || !(row.activated === true || Number(row.activated) === 1)) return false;
+  const now = Number.isFinite(o.now) ? o.now : Date.now();
+  const type = String(row.type || '').toLowerCase();
+  if (row.legacyPaidAt && row.machineIdHash && type && type !== 'trial') {
+    const currentHash = o.machineIdHash || crypto.createHash('sha256').update(String(getMachineId() || '')).digest('hex');
+    if (String(row.machineIdHash).toLowerCase() === String(currentHash).toLowerCase()) return true;
+  }
+  const code = String(row.licenseCode || '').trim();
+  if (!code) return false;
+  let verified;
+  try { verified = typeof o.verify === 'function' ? o.verify(code) : verifyLicenseCodeForDevice(code); } catch { return false; }
+  if (!verified || verified.valid !== true) return false;
+  if (verified.type === 'permanent') return true;
+  const candidates = [];
+  const rowExp = row.expiresAt ? Date.parse(String(row.expiresAt)) : NaN;
+  if (Number.isFinite(rowExp)) candidates.push(rowExp);
+  const actMs = row.activatedAt ? Date.parse(String(row.activatedAt)) : NaN;
+  const days = Number(verified.durationDays);
+  if (Number.isFinite(actMs) && Number.isFinite(days) && days > 0) {
+    const d = new Date(actMs);
+    candidates.push(new Date(d.getFullYear(), d.getMonth(), d.getDate() + days, 23, 59, 59, 999).getTime());
+  }
+  return candidates.length > 0 && Math.max(...candidates) > now;
+}
+
 function isStoredLicenseValid(storedCode, currentMachineId) {
   if (!storedCode) return { valid: false, reason: 'code_missing', message: 'لا يوجد ترخيص مخزَّن' };
   return verifyLicenseCode(storedCode, currentMachineId);
@@ -383,5 +418,6 @@ module.exports = {
   cleanLicenseCode,
   evaluatePayload,
   verifyLicenseCode,
-  isStoredLicenseValid
+  isStoredLicenseValid,
+  isCurrentActivationPresent
 };

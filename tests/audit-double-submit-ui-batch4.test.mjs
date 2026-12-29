@@ -115,7 +115,7 @@ async function pickFirst(placeholder, query) {
   await pickFirst('ابحث عن مندوب أو اختر من القائمة...', 'مندوب');
   await pickFirst('ابحث عن صنف...', 'مانكوزيب');
   const qty = document.querySelector('input[placeholder="الكمية"]');
-  const price = document.querySelector('input[placeholder="السعر"]');
+  const price = document.querySelector('input[placeholder="التكلفة"]');
   assert.ok(qty && price, 'خانات الكمية/السعر مش موجودة');
   await act(async () => { type(qty, '1'); type(price, '100'); });
   const addBtn = [...document.querySelectorAll('button')].find((x) => x.textContent.includes('إضافة'));

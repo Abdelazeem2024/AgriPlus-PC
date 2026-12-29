@@ -35,8 +35,8 @@ const stateOf = (r, extra = {}) => evaluateLicenseState({
 console.log('\nأ) الانتهاء من الصف');
 test('أ1) صف الاستعادة عبر جهاز تاني (SQL بتاع backupArchive) = غير valid، unknown بسبب مسمّى', () => {
   const src = fs.readFileSync('electron/backupArchive.cjs', 'utf8');
-  assert.ok(src.includes("UPDATE license SET activated = 0, type = ?, machine_id = ?, expires_at = NULL, activated_at = NULL WHERE id = 1"), 'سطر الاستعادة اتغيّر: أعد قياس أ1');
-  const restoredRow = { activated: false, type: 'trial', machineId: 'new-machine', expiresAt: null, activatedAt: null, licenseCode: 'CODE-FROM-OLD-DEVICE' };
+  assert.ok(src.includes("UPDATE license SET activated = 0, type = ?, machine_id = ?, expires_at = NULL, activated_at = NULL, license_code='' WHERE id = 1"), 'سطر الاستعادة اتغيّر: أعد قياس أ1');
+  const restoredRow = { activated: false, type: 'trial', machineId: 'new-machine', expiresAt: null, activatedAt: null, licenseCode: '' };
   const e = expiryStatusFrom(restoredRow, NOW);
   assert.equal(e.status, 'unknown'); assert.equal(e.reason, 'not_activated');
   const st = evaluateLicenseState({ now: NOW, integrity: { status: 'ok' }, fingerprint: { status: 'same' }, expiry: e, record: {} });

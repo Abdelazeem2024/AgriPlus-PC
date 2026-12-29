@@ -888,7 +888,8 @@ function integrityRefusalMessage(stats) {
 /** tip25-د8: تحذير المستندات اللي مفيش مندوب مربوط بيها — تُعدّ وتُسمّى قبل وبعد الاستعادة */
 // ── دمج صف الترخيص عند استعادة نفس الجهاز (حكم المالك، 10 ديسمبر 19:50) ──────────────
 // الاستعادة كانت بتحط صف النسخة مكان الصف الحالي بلا مقارنة: نسخة مأخوذة قبل التفعيل بتمسح التفعيل،
-// ونسخة أقدم بترجّع التجديد بالصمت. الحكم: الدمج بالأقوى، مش بالأحدث ولا بالأقدم.
+// ونسخة أقدم بترجّع التجديد بالصمت. قرار المالك 2026-12-29: التفعيل الحالي
+// إن وُجد يبقى كما هو؛ الدمج بالأقوى يحكم فقط بلا تفعيل حالي.
 // ترتيب القوة (حكم 19:48 + 20:51 + 21:00): 4 دائم مفعَّل **بكود مخزَّن** (أي نوع) > 3 مفعَّل بتاريخ
 // مستقبلي (الأبعد أولاً) > 2 مفعَّل بلا تاريخ مقروء > 1 مفعَّل بتاريخ ماضي > 0 غير مفعَّل.
 // التعادل الكامل بيسيب الصف الحالي. الرابح بيتأخد كوحدة كاملة — ممنوع خلط حقول.
@@ -970,6 +971,21 @@ function licenseRowStrength(row, nowMs) {
 }
 
 /**
+ * شكل صف يبدو تفعيلًا حاضرًا بلا تحقق توقيع (للمعاينة النقية والاختبارات):
+ * مفعّل + كود مخزّن + (نوع دائم أو انتهاء مستقبلي). المنتهي/بلا كود/تجربة
+ * مفعّلة ليس حاضرًا. مسارات الإنتاج تمرّر currentActivationPresent من
+ * license.isCurrentActivationPresent (توقيع + جهاز + انتهاء فعلي).
+ */
+function rowLooksCurrentlyActivated(row, nowMs) {
+  if (!row || !row.activated) return false;
+  if (!String(row.licenseCode || '').trim()) return false;
+  if (PERMANENT_LICENSE_TYPES.has(String(row.type || '').toLowerCase())) return true;
+  const exp = row.expiresAt ? Date.parse(String(row.expiresAt)) : NaN;
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  return Number.isFinite(exp) && exp > now;
+}
+
+/**
  * @returns {{apply:boolean, winner:'backup'|'current'|'none', row:object|null, reason:string}}
  *   apply=true معناه اكتب الصف الرابح في القاعدة المستعادة (الصف الحالي كسب، أو تعادل تام).
  */
@@ -978,7 +994,9 @@ function mergeLicenseRows(stagedRow, currentRow, opts) {
   if (!currentRow && !stagedRow) return { apply: false, winner: 'none', row: null, reason: 'مفيش صف ترخيص في النسخة ولا على الجهاز' };
   if (!currentRow) return { apply: false, winner: 'backup', row: stagedRow, reason: 'مفيش صف حالي — صف النسخة بيفضل' };
   if (!stagedRow) return { apply: true, winner: 'current', row: currentRow, reason: 'النسخة بلا صف ترخيص' };
-  if (currentRow.activated) return { apply:true, winner:'current', row:currentRow, reason:'قرار المالك: التفعيل الحالي يبقى' };
+  const currentPresent = typeof o.currentActivationPresent === 'boolean'
+    ? o.currentActivationPresent : rowLooksCurrentlyActivated(currentRow, o.now);
+  if (currentPresent) return { apply:true, winner:'current', row:currentRow, reason:'قرار المالك: التفعيل الحالي يبقى' };
   const s = licenseRowStrength(stagedRow, o.now);
   const c = licenseRowStrength(currentRow, o.now);
   if (c.rank > s.rank) return { apply: true, winner: 'current', row: currentRow, reason: 'الصف الحالي أقوى (' + c.rank + ' > ' + s.rank + ')' };
@@ -1917,6 +1935,14 @@ function sourceHashMatchesAnyCandidate(licenseMod, sourceHash, manifest) {
 function anchorCorroboratesAnyCandidate(licenseMod) {
   return machineCandidateIds(licenseMod).some((id) => anchorCorroboratesCurrentMachine(id));
 }
+/** التفعيل الحالي الحاضر بالتعريف الواحد في license.cjs؛ غيابه = شكل الصف فقط. */
+function currentActivationPresentOf(licenseMod, row) {
+  if (!row) return false;
+  try {
+    if (licenseMod && typeof licenseMod.isCurrentActivationPresent === 'function') return licenseMod.isCurrentActivationPresent(row);
+  } catch { return false; }
+  return rowLooksCurrentlyActivated(row);
+}
 function verifyCodeForAnyCandidate(licenseMod, code) {
   if (!code || !licenseMod) return false;
   try {
@@ -2208,7 +2234,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
           ? 'والصف الحالي على الجهاز ده بيفضل زي ما هو (هو دليل الدفع).'
           : 'ومفيش صف ترخيص حالي على الجهاز ده، فهيتكتب صف تجربة وهتحتاج تدخل الكود تاني.');
     } else if (!sameMachine) {
-      licenseNotice = (previewLiveRow && previewLiveRow.activated) ? 'هذه النسخة من جهاز آخر — البيانات ستُستعاد والتفعيل الحالي على هذا الجهاز سيبقى كما هو.' : 'هذه النسخة من جهاز آخر ولا يوجد تفعيل حالي — لن ينتقل تفعيلها ويلزم كود لهذا الجهاز.';
+      licenseNotice = currentActivationPresentOf(licenseMod, previewLiveRow) ? 'هذه النسخة من جهاز آخر — البيانات ستُستعاد والتفعيل الحالي على هذا الجهاز سيبقى كما هو.' : 'هذه النسخة من جهاز آخر ولا يوجد تفعيل حالي — لن ينتقل تفعيلها ويلزم كود لهذا الجهاز.';
     } else if (!anchorCorroboratesAnyCandidate(licenseMod)) {
       licenseNotice = 'النسخة بتقول إنها من نفس الجهاز، لكن مفيش مرساة جهاز على الجهاز ده تطابق بصمته الحالية — صف الترخيص اللي في النسخة مش هيتاخد (البيان مش موقّع، فأي هاش فيه مش دليل). '
         + (previewLiveRow
@@ -2227,7 +2253,7 @@ async function inspectBackupArchive(ctx, filePath, password = '', ownArchiveConf
         licenseNotice = 'صف الترخيص اللي في النسخة مفعّل بكود لا يتحقق لهذا الجهاز، فمش هيتاخد — '
           + (previewLiveRow ? 'صف الترخيص الحالي هيفضل زي ما هو.' : 'هيتكتب صف تجربة وهتحتاج تدخل كود تفعيل صالح.');
       } else {
-        const previewMerge = mergeLicenseRows(stagedLicenseRow, previewLiveRow);
+        const previewMerge = mergeLicenseRows(stagedLicenseRow, previewLiveRow, { currentActivationPresent: currentActivationPresentOf(licenseMod, previewLiveRow) });
         licenseNotice = 'صف الترخيص: ' + licenseMergeNotice(previewMerge);
       }
     }
@@ -2611,17 +2637,17 @@ async function restoreBackupArchive(ctx, options = {}) {
               : 'مفيش صف ترخيص حالي، فاتكتب صف تجربة — ادخل كود التفعيل اللي في النسخة لو عندك.');
         } else if (!sameMachine && currentMachineId) {
           const liveRow = liveRowForUnknown();
-          if (liveRow && liveRow.activated) writeLicenseRow(stagedDb, liveRow);
+          if (currentActivationPresentOf(licenseMod, liveRow)) writeLicenseRow(stagedDb, liveRow);
           else stagedDb.prepare("UPDATE license SET activated = 0, type = ?, machine_id = ?, expires_at = NULL, activated_at = NULL, license_code='' WHERE id = 1").run('trial', currentMachineId);
-          // التفعيل على الجهاز ده اتمسح، وكود الترخيص المحفوظ في النسخة فضل زي ما هو (عشان النسخة لو
-          // رجعت للجهاز الأصلي تشتغل). النص بيقول الاتنين، مش «الكود اتمسح».
-          licenseNotice = (liveRow && liveRow.activated) ? 'تمت استعادة البيانات. النسخة من جهاز آخر، والتفعيل الحالي على هذا الجهاز بقى كما هو ولم يُستبدل.' : 'تمت استعادة البيانات. النسخة من جهاز آخر ولا يوجد تفعيل حالي، فلم ينتقل تفعيلها ويلزم كود لهذا الجهاز.';
+          // قرار المالك 2026-12-29: تفعيل حالي موجود يبقى كما هو؛ بلا تفعيل
+          // حالي لا ينتقل تفعيل جهاز آخر ولا كوده، ويُكتب صف تجربة لهذا الجهاز.
+          licenseNotice = currentActivationPresentOf(licenseMod, liveRow) ? 'تمت استعادة البيانات. النسخة من جهاز آخر، والتفعيل الحالي على هذا الجهاز بقى كما هو ولم يُستبدل.' : 'تمت استعادة البيانات. النسخة من جهاز آخر ولا يوجد تفعيل حالي، فلم ينتقل تفعيلها ويلزم كود لهذا الجهاز.';
         } else {
           // نفس الجهاز: دمج بالأقوى مش بالأحدث (حكم 19:50). الصف الرابح بيتكتب كوحدة كاملة،
           // والتعادل بيسيب الصف الحالي. النص بيقول أي صف كسب، مش «هيرجع كما كان» على العميان.
           let liveRow = liveRowForUnknown();
           const stagedLicenseRow = readLicenseRow(stagedDb);
-          const licenseMerge = mergeLicenseRows(stagedLicenseRow, liveRow);
+          const licenseMerge = mergeLicenseRows(stagedLicenseRow, liveRow, { currentActivationPresent: currentActivationPresentOf(licenseMod, liveRow) });
           // R-005: صف النسخة لا يُدمج بلا إعادة تحقق Ed25519 من كوده لهذا الجهاز.
           const stagedCode = String((stagedLicenseRow && stagedLicenseRow.licenseCode) || '').trim();
           // R-005: صف مفعّل بلا كود، أو بكود لا يتحقق لهذا الجهاز، لا يُزرع من نسخة مصنوعة.
@@ -3024,7 +3050,7 @@ function cleanupStaleStageDirs(tmpRoot = os.tmpdir(), minAgeMs = 2 * 60 * 60 * 1
 
 // `compareSummaryStats` مُصدَّرة للحارس (`guard-restore-json-after-activity`): القاعدة اللي
 // بتفرّق بين جدول بيزيد لوحده وجدول فيه شغل المستخدم لازم تتقاس على الدالة نفسها.
-module.exports = { compareSummaryStats, mergeLicenseRows, licenseRowStrength, licenseMergeNotice, licenseRowLabel, readLicenseRow, manifestDigestOf, verifyManifestDigest,
+module.exports = { compareSummaryStats, mergeLicenseRows, rowLooksCurrentlyActivated, licenseRowStrength, licenseMergeNotice, licenseRowLabel, readLicenseRow, manifestDigestOf, verifyManifestDigest,
   integrityRefusalMessage,
   orphanRowsWarning,
   validateBackupInputFilePath,

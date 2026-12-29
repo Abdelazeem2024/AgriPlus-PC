@@ -80,7 +80,7 @@ eq('٤) والمخزون ما اتحركش (٢٠)', stock, 20);
 // بقيمة يدوية ٩٠×٢ يُحفظ معروفًا
 const okManual = await m.ctx().addRepresentativeReturn({
   representativeId: 'rep1', representativeName: 'مندوب أ',
-  items: [{ productId: 'p1', productName: 'مبيد بلا سعر', quantity: 2, unitPrice: 90, total: 180 }],
+  items: [{ productId: 'p1', productName: 'مبيد بلا سعر', quantity: 2, unitPrice: 0, manualUnitCost: 90, total: 180 }],
   totalValue: 180, date: D, notes: ''
 });
 await m.settle(150);

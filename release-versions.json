@@ -440,21 +440,31 @@
       "version": "1.7.58",
       "commit": "unknown-not-yet-uploaded",
       "zip": "agri-plus-src-1.7.58-modified-only.zip",
-      "sha256": "unknown-pending-packaging-see-file-list",
-      "bytes": "unknown-pending-packaging-see-file-list",
+      "sha256": "5a8e4aab52a01ec3a1f4fc4f808781e8112778b501c7103fcb5f2d942276c8e1",
+      "bytes": 997418,
       "buildId": "1.7.58-1f6f4262e8fb",
-      "status": "pending-packaging",
-      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.55 في المستودع؛ إصلاح حذف مرتجع المندوب وترميم الطبقات المتضررة."
+      "status": "delivered-not-uploaded-superseded",
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.55 في المستودع؛ إصلاح حذف مرتجع المندوب وترميم الطبقات المتضررة. لم تُرفع، تجاوزتها 1.7.59 ثم 1.7.60، لا تعيد رفعها."
     },
     {
       "version": "1.7.59",
       "commit": "unknown-not-yet-uploaded",
       "zip": "agri-plus-src-1.7.59-modified-only.zip",
+      "sha256": "d1fed16cb908c3085271b3efd78093ae09acf18e565958e333d3f2bf00075271",
+      "bytes": 1007105,
+      "buildId": "1.7.59-6a0ddc669ad2",
+      "status": "uploaded-ci-gate-failed",
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.55 في المستودع؛ تحقق دليل repdel وحارس معرّف مكرر. رُفعت وبوابة CI حمراء بسبعة ملفات؛ تجاوزتها 1.7.60 التراكمية مقابل 1.7.59، لا تعيد رفع 1.7.59."
+    },
+    {
+      "version": "1.7.60",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.60-modified-only.zip",
       "sha256": "unknown-pending-packaging-see-file-list",
       "bytes": "unknown-pending-packaging-see-file-list",
-      "buildId": "1.7.59-6a0ddc669ad2",
+      "buildId": "1.7.60-8cdb947625a9",
       "status": "pending-packaging",
-      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.55 في المستودع؛ تحقق دليل repdel الخارجي على سيناريوهات حذف مرتجع المندوب، وحارس معرّف مكرر في الحفظ التفاضلي وبنائه."
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.59 في المستودع؛ إصلاح سبعة ملفات حمراء في CI من جذورها ومنع فئتها."
     }
   ]
 }

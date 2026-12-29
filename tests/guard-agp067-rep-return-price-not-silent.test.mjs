@@ -65,8 +65,9 @@ eq('١) قائمة الأصناف ظاهرة', !!productPicker, true);
 if (productPicker) { productPicker.props.onPick('p1', 'مبيد'); nodes = render(); }
 
 const qtyInput = () => nodes.find(n => n.props && n.props.fieldLabel === 'كمية الصنف المرتجع من المندوب');
-const priceInput = () => nodes.find(n => n.props && n.props.fieldLabel === 'سعر الوحدة في مرتجع المندوب');
+const priceInput = () => nodes.find(n => n.props && n.props.fieldLabel === 'التكلفة اليدوية في مرتجع المندوب');
 const addBtn = () => nodes.find(n => n.props && typeof n.props.onClick === 'function' && /^\s*إضافة\s*$/.test(textOf(n)));
+eq('١ب) خانة التكلفة اليدوية ظاهرة باسمها الحالي', !!priceInput(), true);
 
 // ٢) سعر مكتوب مخالف (٢٠٠ بينما الطبقة الأولى ١٠٠) ⇒ تنبيه + مفيش سطر
 (m.alerts || []).length = 0;
@@ -78,7 +79,7 @@ if (addBtn()) click(addBtn());
 nodes = render();
 const alert1 = alertsText();
 console.log('  تنبيه السعر المخالف:', alert1.slice(0, 150));
-eq('٢) السعر المخالف اتقال بالنصين (مش استبدال صامت)', /سعر الوحدة المكتوب/.test(alert1) && /100\.00|100/.test(alert1), true);
+eq('٢) السعر المخالف اتقال بالنصين (مش استبدال صامت)', /التكلفة اليدوية المكتوبة/.test(alert1) && /200/.test(alert1) && /100\.00|100/.test(alert1), true);
 const lineCount1 = nodes.filter(n => n.props && n.props.onClick && String(n.props.title || '') === 'حذف السطر').length;
 eq('٣) والسطر ما اتضافش', lineCount1, 0);
 

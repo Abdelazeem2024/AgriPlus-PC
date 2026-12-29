@@ -75,12 +75,12 @@ export default function RepresentativeReturns() {
     const priceRead = readFieldMoney(unitPriceRaw ?? String(unitPrice));
     if (priceRead.value === null) {
       appAlert(priceRead.ambiguous
-        ? `سعر الوحدة «${unitPriceRaw}» يحتمل قراءتين (${priceRead.ambiguous[0]} أو ${priceRead.ambiguous[1]}) — اكتبه بوضوح قبل الإضافة.`
-        : `سعر الوحدة «${unitPriceRaw ?? ''}» مش رقم واضح — اكتبه بوضوح قبل الإضافة.${fieldTextHint(unitPriceRaw ?? '')}`);
+        ? `التكلفة اليدوية «${unitPriceRaw}» تحتمل قراءتين (${priceRead.ambiguous[0]} أو ${priceRead.ambiguous[1]}) — اكتبه بوضوح قبل الإضافة.`
+        : `التكلفة اليدوية «${unitPriceRaw ?? ''}» مش رقم واضح — اكتبه بوضوح قبل الإضافة.${fieldTextHint(unitPriceRaw ?? '')}`);
       return;
     }
     if (qty <= 0 || unitPrice < 0) {
-      appAlert(qty <= 0 ? quantityProblemMessage('الكمية', qty) : priceProblemMessage('السعر', unitPrice));
+      appAlert(qty <= 0 ? quantityProblemMessage('الكمية', qty) : priceProblemMessage('التكلفة اليدوية', unitPrice));
       return;
     }
     // AGP-067 (مقاس المشرف ١١:٣١): النموذج كان بيعرض سعر وحدة يكتبه المحل، والستور بيسعّر السطر
@@ -259,7 +259,7 @@ export default function RepresentativeReturns() {
                   className="w-20 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center" />
                 <div>
                   <label className="text-[11px] text-slate-400 block mb-0.5">تكلفة يدوية (عند الحاجة)</label>
-                  <NumberInput value={unitPrice} onChange={setUnitPrice} onRawText={setUnitPriceRaw} fieldLabel="التكلفة اليدوية في مرتجع المندوب" min={0} placeholder="السعر"
+                  <NumberInput value={unitPrice} onChange={setUnitPrice} onRawText={setUnitPriceRaw} fieldLabel="التكلفة اليدوية في مرتجع المندوب" min={0} placeholder="التكلفة"
                     className="w-28 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center" />
                 </div>
                 <button type="button" onClick={addItem} className="bg-accent-bg text-white px-3 py-2 rounded-xl text-sm">

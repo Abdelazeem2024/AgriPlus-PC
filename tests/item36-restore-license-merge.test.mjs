@@ -70,19 +70,21 @@ await test('القوة (حكم 20:51): 4 دائم > 3 بتاريخ مستقبل�
   assert.equal(m.row.licenseCode, 'NODATE');
 });
 await test('التعادل بيسيب الصف الحالي، والرابح بيتأخد كوحدة كاملة بلا خلط', () => {
-  const cur = row({ activated: true, type: 'yearly', expiresAt: '2026-01-01T00:00:00.000Z', licenseCode: 'CUR', activatedAt: '2025-01-01T00:00:00.000Z' });
-  const bk = row({ activated: true, type: 'yearly', expiresAt: '2025-06-01T00:00:00.000Z', licenseCode: 'BK', activatedAt: '2024-01-01T00:00:00.000Z' });
+  const cur = row({ activated: true, type: 'yearly', expiresAt: '2099-01-01T00:00:00.000Z', licenseCode: 'CUR', activatedAt: '2025-01-01T00:00:00.000Z' });
+  const bk = row({ activated: true, type: 'yearly', expiresAt: '2098-06-01T00:00:00.000Z', licenseCode: 'BK', activatedAt: '2024-01-01T00:00:00.000Z' });
   const m1 = mergeLicenseRows(bk, cur);
   assert.equal(m1.winner, 'current'); assert.equal(m1.apply, true);
   assert.deepEqual(m1.row, cur, 'الحقول اتخلطت');
+  // قرار المالك 2026-12-29: الاستيراد الكامل يستبدل كل البيانات عدا التفعيل
+  // الحالي إن وُجد — حتى لو صف النسخة أقوى. القوة تحكم فقط بلا تفعيل حالي.
   const m2 = mergeLicenseRows(cur, bk);
-  assert.equal(m2.winner, 'backup'); assert.equal(m2.apply, false);
-  assert.deepEqual(m2.row, cur);
+  assert.equal(m2.winner, 'current'); assert.equal(m2.apply, true);
+  assert.deepEqual(m2.row, bk);
   // التساوي الكامل (نفس المرتبة، نفس التاريخ، نفس ختم التفعيل): الصف الحالي بيفضل (حكم 21:00).
   const tie = mergeLicenseRows(bk, { ...bk, licenseCode: 'CUR' });
   assert.equal(tie.winner, 'current', 'التعادل الكامل ما سابش الصف الحالي');
   assert.equal(tie.row.licenseCode, 'CUR');
-  const newer = mergeLicenseRows(bk, { ...bk, licenseCode: 'CUR', activatedAt: '2026-01-01T00:00:00.000Z' });
+  const newer = mergeLicenseRows(bk, { ...bk, licenseCode: 'CUR', activatedAt: '2026-01-01T00:00:00.000Z' }, { currentActivationPresent: false });
   assert.equal(newer.winner, 'current', 'ختم التفعيل الأحدث ما كسبش');
   // صفتين غير مفعّلين: النص ما يقولش إن «التفعيل فضل»
   const bothOff = mergeLicenseRows(row({ activated: false }), row({ activated: false, licenseCode: 'X' }));
@@ -136,20 +138,35 @@ await test('د-2) نفس الجهاز: تجديد 2027 ثم نسخة أقدم 20
   assert.ok(/الصف اللي هيكسب: الصف الحالي على الجهاز ده/.test(res.licenseNotice || ''), res.licenseNotice);
 });
 
-await test('د-4) جهاز تاني: الأربعة NULL، وكود الترخيص بيفضل، والنص دقيق', async () => {
+await test('د-4) جهاز تاني بلا تفعيل حالي: لا ينتقل التفعيل ولا الكود، والنص دقيق', async () => {
   setRow(row({ activated: true, type: 'yearly', expiresAt: '2027-06-01T00:00:00.000Z', activatedAt: '2026-06-01T00:00:00.000Z', licenseCode: 'AP-RENEWED' }));
   const archive = path.join(work, 'other-machine.agpbackup');
   await backupArchive.createBackupArchive(ctxFor(M1), { destFilePath: archive });
+  // الجهاز الحالي (M2) بلا تفعيل: قرار المالك أن كود الاستيراد لا يُستخدم
+  // إلا إن تحقق لهذا الجهاز، وكود جهاز آخر لا يتحقق هنا.
+  setRow(row({ activated: false, type: 'trial', machineId: M2, licenseCode: '' }));
   const res = await backupArchive.restoreBackupArchive(ctxFor(M2), { filePath: archive, password: '', backupBeforeRestore: false });
   assert.equal(res.success, true, res.error);
   const after = db.readStoredLicense();
   assert.equal(after.activated, false); assert.equal(after.type, 'trial');
   assert.equal(after.expiresAt, null); assert.equal(after.activatedAt, null);
-  assert.equal(after.licenseCode, 'AP-RENEWED', 'كود الترخيص اتمسح');
+  assert.equal(after.licenseCode, '', 'كود جهاز آخر انتقل للجهاز الحالي');
   const notice = res.licenseNotice || '';
-  assert.ok(/التفعيل على الجهاز ده اتمسح/.test(notice), notice);
-  assert.ok(/المحفوظ في النسخة فضل/.test(notice), notice);
-  assert.equal(/الكود اتمسح/.test(notice), false, notice);
+  assert.ok(/نسخة من جهاز آخر ولا يوجد تفعيل حالي/.test(notice), notice);
+  assert.ok(/يلزم كود لهذا الجهاز/.test(notice), notice);
+});
+
+await test('د-4ب) جهاز تاني مع تفعيل حالي: التفعيل الحالي يبقى كما هو', async () => {
+  setRow(row({ activated: true, type: 'yearly', expiresAt: '2027-06-01T00:00:00.000Z', activatedAt: '2026-06-01T00:00:00.000Z', licenseCode: 'AP-RENEWED' }));
+  const archive = path.join(work, 'other-machine-keep-current.agpbackup');
+  await backupArchive.createBackupArchive(ctxFor(M1), { destFilePath: archive });
+  setRow(row({ activated: true, type: 'permanent', machineId: M2, activatedAt: '2026-07-01T00:00:00.000Z', licenseCode: 'AP-CURRENT-M2' }));
+  const res = await backupArchive.restoreBackupArchive(ctxFor(M2), { filePath: archive, password: '', backupBeforeRestore: false });
+  assert.equal(res.success, true, res.error);
+  const after = db.readStoredLicense();
+  assert.equal(after.activated, true); assert.equal(after.type, 'permanent');
+  assert.equal(after.licenseCode, 'AP-CURRENT-M2', 'التفعيل الحالي اتستبدل من نسخة جهاز آخر');
+  assert.ok(/التفعيل الحالي على هذا الجهاز بقى كما هو/.test(res.licenseNotice || ''), res.licenseNotice);
 });
 
 await test('د-6) نسخة بلا بصمة جهاز (جهاز مجهول): صف الترخيص اللي فيها مش بيتاخد، والحالي بيفضل', async () => {
@@ -255,7 +272,7 @@ await test('د-5) التعليق والنص ما بيتعارضوش مع الك�
   assert.equal(/فالترخيص الحالي على الجهاز\s*\n?\s*\/\/ هو اللي بيفضل/.test(src), false, 'التعليق القديم لسه بيقول العكس');
   assert.equal(/الترخيص الحالي على الجهاز[\s\S]{0,80}هو اللي بيفضل — مش ترخيص مستعاد/.test(src), false);
   assert.ok(/دمج بالأقوى/.test(src), 'التعليق الجديد مش موجود');
-  assert.ok(/mergeLicenseRows\(stagedLicenseRow, liveRow\)/.test(src), 'الدمج مش موصول');
+  assert.ok(/mergeLicenseRows\(stagedLicenseRow, liveRow, \{ currentActivationPresent: currentActivationPresentOf\(licenseMod, liveRow\) \}\)/.test(src), 'الدمج مش موصول بتعريف التفعيل الحاضر');
 });
 
 console.log(`\nالنتيجة: ${passed}/${passed + failed} ناجحة`);

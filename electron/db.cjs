@@ -4488,10 +4488,7 @@ function saveAllDataInner(data, options = {}) {
         ? licenseMod.verifyLicenseCodeForDevice(lic.licenseCode)
         : licenseMod.isStoredLicenseValid(lic.licenseCode, currentMachineId))
       : { valid: false };
-    const preserveExistingActivation = options.preserveExistingActivation === true && (() => {
-      try { const r = database.prepare('SELECT activated, license_code, legacy_paid_at FROM license WHERE id = 1').get();
-        return !!(r && Number(r.activated) === 1); } catch { return false; }
-    })();
+    const preserveExistingActivation = options.preserveExistingActivation === true && existingActivationPresent(database);
     if (verified.valid && !preserveExistingActivation) {
       // activated_at: الختم بيتكتب عند **أول** تفعيل ناجح (لحظة الحفظ) وما بيتغيّرش بعد كده —
       // `COALESCE(activated_at, @activatedAt)` بتحفظ المخزَّن. ١٢ ديسمبر (مراجعة عدائية): كان
@@ -8393,8 +8390,13 @@ const DEVICE_META_KEYS = new Set(['trial_start', 'first_seen_at', 'write_revisio
 /** علامة دفع قديم من ملف كامل: تُحفظ فقط لو بصمتها لهذا الجهاز — لا اختراع تفعيل. */
 function existingActivationPresent(database) {
   try {
-    const row = database.prepare('SELECT activated, license_code, legacy_paid_at FROM license WHERE id = 1').get();
-    return !!(row && Number(row.activated) === 1);
+    const row = database.prepare('SELECT activated, type, expires_at, activated_at, license_code, legacy_paid_at, machine_id_hash FROM license WHERE id = 1').get();
+    if (!row) return false;
+    return licenseMod.isCurrentActivationPresent({
+      activated: !!row.activated, type: row.type || 'trial', expiresAt: row.expires_at || null,
+      activatedAt: row.activated_at || null, licenseCode: decLicenseCode(row.license_code),
+      legacyPaidAt: row.legacy_paid_at || null, machineIdHash: row.machine_id_hash || null
+    });
   } catch { return false; }
 }
 function applyImportedLegacyLicense(database, importedLicense, notes) {

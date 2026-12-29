@@ -23,7 +23,12 @@ const fullPath=path.join(work,'full1757.json'); fs.writeFileSync(fullPath,db.exp
 const live=db.liveDatabase();
 live.exec(`INSERT INTO stock_movements (id,product_id,product_name,type,quantity,reference,date,notes) VALUES ('target-only','p1','x','out',1,'x','2026-01-01','TARGET')`);
 live.exec(`INSERT INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES ('target-only','x','x','x','TARGET','2026-01-01')`);
-live.exec(`UPDATE license SET activated=1,type='permanent',license_code='EXISTING_CODE' WHERE id=1`);
+// تفعيل حالي حاضر بالتعريف الواحد: علامة دفع قديم مربوطة ببصمة هذا الجهاز
+// (كود وهمي وحده لم يعد يعدّ تفعيلًا حاضرًا — 1.7.60).
+const crypto1757=(await import('node:crypto')).default;
+const lic1757=(await import('node:module')).createRequire(import.meta.url)('../electron/license.cjs');
+const hash1757=crypto1757.createHash('sha256').update(String(lic1757.getMachineId()||'')).digest('hex');
+live.prepare(`UPDATE license SET activated=1,type='permanent',license_code='EXISTING_CODE',legacy_paid_at='2026-01-01T00:00:00.000Z',machine_id_hash=? WHERE id=1`).run(hash1757);
 db.resignDbSeal(live,{force:true});
 res=db.importJsonFromFile(fullPath,{destructiveConfirmed:true}); ok(res.success,'استيراد كامل '+JSON.stringify(res));
 eq(db.liveDatabase().prepare("SELECT id FROM stock_movements WHERE id='target-only'").get(),undefined,'حركة الهدف فقط اتشالت');
@@ -32,8 +37,12 @@ eq(db.liveDatabase().prepare('SELECT license_code FROM license WHERE id=1').get(
 ok((res.warnings||[]).some(w=>w.includes('كل البيانات اتستبدلت')),'دلالة الاستبدال معلنة');
 // fresh-team regressions
 const archive = (await import('node:module')).createRequire(import.meta.url)('../electron/backupArchive.cjs');
-const merge = archive.mergeLicenseRows({activated:true,type:'permanent',licenseCode:'IMPORTED'}, {activated:true,type:'annual',licenseCode:'CURRENT'});
-ok(merge.winner==='current' && merge.row.licenseCode==='CURRENT','archive existing activation wins'); // existing activation wins', merge.winner==='current' && merge.row.licenseCode==='CURRENT');
+const merge = archive.mergeLicenseRows({activated:true,type:'permanent',licenseCode:'IMPORTED'}, {activated:true,type:'annual',licenseCode:'CURRENT',expiresAt:'2099-01-01T00:00:00.000Z'});
+ok(merge.winner==='current' && merge.row.licenseCode==='CURRENT','archive existing activation wins');
+for (const bad of [{activated:true,type:'yearly',licenseCode:'OLD',expiresAt:'2020-01-01T00:00:00.000Z'},{activated:true,type:'trial',licenseCode:''},{activated:true,type:'yearly',licenseCode:'',expiresAt:'2099-01-01T00:00:00.000Z'}]) {
+  const mBad=archive.mergeLicenseRows({activated:true,type:'permanent',licenseCode:'IMPORTED'},bad);
+  ok(mBad.winner==='backup','منتهي/بلا كود لا يحجب كود الملف: '+JSON.stringify(bad));
+} // existing activation wins', merge.winner==='current' && merge.row.licenseCode==='CURRENT');
 const sanitizedText = JSON.stringify(db.exportJson({mode:'sanitized'}));
 ok(!sanitizedText.includes('manualUnitCost'),'sanitized no manual cost');
 console.log(`guard-1757: ${checks} checks passed`);
