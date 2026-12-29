@@ -1,3 +1,4 @@
+import { toAmount } from '../lib/amounts';
 import { MIN_QUANTITY } from '../lib/quantity';
 import { useWriteForm } from '../lib/useWriteForm';
 import { useUnsavedWork } from '../lib/useUnsavedWork';
@@ -73,13 +74,13 @@ export default function EditInvoice() {
   const total = Math.max(0, subtotal - discount);
   const paidOnInvoice = (data.collections || [])
     .filter(c => c.invoiceId === invoice.id)
-    .reduce((sum, c) => sum + Number(c.amount || 0), 0);
+    .reduce((sum, c) => sum + toAmount(c.amount), 0);
   const remInfo = invoiceRemaining({ ...invoice, total } as any, data.collections || [], data.returns || []);
   const remainingAfterSave = Math.max(0, Math.round((remInfo.remaining - (paidNow > 0 ? paidNow : 0)) * 100) / 100);
   const creditAfterSave = Math.max(0, Math.round((remInfo.credit + (paidNow > 0 ? Math.max(0, paidNow - remInfo.remaining) : 0)) * 100) / 100);
   const freeCollections = (data.collections || [])
     .filter(c => c.customerId === invoice.customerId && !c.invoiceId)
-    .reduce((sum, c) => sum + Number(c.amount || 0), 0);
+    .reduce((sum, c) => sum + toAmount(c.amount), 0);
 
   const getAvailableForProduct = (productId: string) => {
     const product = data.products.find(p => p.id === productId);

@@ -18,7 +18,7 @@ const payload = {
   returns: [{ id: 'ret-x', invoiceId: 'i9', customerId: 'c1', customerName: 'عميل', items: [], total: 10, totalCost: 0, date: D, notes: '', createdAt: D }],
   collections: [{ id: 'col-x', customerId: 'c1', customerName: 'عميل', amount: 5, invoiceId: 'i8', date: D, notes: '', createdAt: D }]
 };
-const res = db.importJson(JSON.stringify(payload), []);
+const res = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 console.log(`  نتيجة الاستيراد: success=${res.success} · رسالة=${JSON.stringify(String(res.message || res.error || '')).slice(0, 220)}`);
 eq('١) الاستيراد مرفوض', res.success, false);
 const problems = res.danglingRefs || [];
@@ -40,7 +40,7 @@ db.saveAllData({ ...base, customers: payload.customers, invoices: [{ id: 'i1', n
 const storedPayload = { ...payload };
 delete storedPayload.returns;
 delete storedPayload.collections; // الملف مش حامل الجدولين خالص (مش فاضيين) — فالصفوف المخزَّنة هي اللي بتتفحص
-const res2 = db.importJson(JSON.stringify(storedPayload), []);
+const res2 = db.importJson(JSON.stringify(storedPayload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 const problems2 = res2.danglingRefs || [];
 const storedMsg = String(res2.message || res2.error || '');
 console.log(`  حالة المخزَّن: success=${res2.success} · رسالة=${JSON.stringify(storedMsg).slice(0, 200)}`);

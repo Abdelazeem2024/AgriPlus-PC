@@ -38,7 +38,7 @@ function payloadWithoutUsedProduct() {
 console.log('\n=== كل كاتب من برّه الشاشة على نفس الحارس ===\n');
 
 await test('١) الاستيراد (db-import-json) بيرفض حذف صنف مستخدم: رسالة مسمّاة عربي', () => {
-  const res = db.importJson(JSON.stringify(payloadWithoutUsedProduct()));
+  const res = db.importJson(JSON.stringify(payloadWithoutUsedProduct()), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(res.success, false, 'الاستيراد نجح وحذف صنفاً مستخدماً: ' + JSON.stringify(res).slice(0, 200));
   const msg = String(res.error || res.message || '');
   assert.match(msg, /الحذف لم يُنفَّذ/, 'الرسالة مش مسمّاة: ' + msg.slice(0, 120));
@@ -46,7 +46,7 @@ await test('١) الاستيراد (db-import-json) بيرفض حذف صنف م�
 });
 
 await test('٢) وبيتقال للمحل يعمل إيه، مش نص خام بالإنجليزي', () => {
-  const res = db.importJson(JSON.stringify(payloadWithoutUsedProduct()));
+  const res = db.importJson(JSON.stringify(payloadWithoutUsedProduct()), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   const msg = String(res.error || res.message || '');
   assert.ok(!/Error|undefined|null|SQLITE|constraint/i.test(msg), 'الرسالة فيها نص خام: ' + msg.slice(0, 120));
   assert.match(msg, /سيبه في القايمة|غيّر اسمه/, 'الرسالة ما بتقولش التصرف: ' + msg.slice(0, 160));
@@ -61,7 +61,7 @@ await test('٣) وصفر صفوف اتكتبت: القاعدة زي ما هي ب
 
 await test('٤) ومفيش استثناء طالع للـUI (رد منظّم، مش throw)', () => {
   let threw = null;
-  try { db.importJson(JSON.stringify(payloadWithoutUsedProduct())); } catch (e) { threw = e; }
+  try { db.importJson(JSON.stringify(payloadWithoutUsedProduct()), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true }); } catch (e) { threw = e; }
   assert.equal(threw, null, 'الكاتب رمى استثناء بدل ما يرجّع رسالة: ' + (threw && threw.message));
 });
 

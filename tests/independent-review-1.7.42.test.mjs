@@ -233,7 +233,7 @@ db.initDatabase();
   const text = typeof exp === 'string' ? exp : JSON.stringify(exp);
   check('تصدير منقّح بلا تكاليف/كود تفعيل والكامل بيحملها', !text.includes('purchasePrice') && !text.includes('costAtSale') && !/"licenseCode"\s*:\s*"[^"]+"/.test(text) && db.exportJson().includes('purchasePrice'));
   const before = db.loadAllData();
-  const imp = db.importJson(text);
+  const imp = db.importJson(text, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   check('استيراد ملف التصدير نفسه ينجح', !imp || imp.success !== false, JSON.stringify(imp).slice(0, 200));
   const after = db.loadAllData();
   check('رحلة: مصروف باقٍ بعد الاستيراد', (after.expenses || []).some(e => Number(e.amount) === 321.5), JSON.stringify(after.expenses));
@@ -249,7 +249,7 @@ db.initDatabase();
     'x'.repeat(200000)];
   let refused = 0;
   for (const c of corrupt) {
-    let r; try { r = db.importJson(c); } catch { r = { success: false }; }
+    let r; try { r = db.importJson(c, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true }); } catch { r = { success: false }; }
     if (!r || r.success === false) refused++;
     if (JSON.stringify(db.loadAllData().invoices) !== snap) check('استيراد تالف غيّر الفواتير', false, c.slice(0, 60));
   }

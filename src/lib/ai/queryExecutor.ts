@@ -610,6 +610,7 @@ export function executeParsedClause(
       // البند يخرج من الربح المعروف، ويتعدّد ويُسمّى — نفس تعريف getProfitSummary.
       const prodStats = new Map<string, { name: string; qty: number; revenue: number; cost: number; unknownQty: number; unknownRevenue: number }>();
       const prodLookup = new Map(data.products.map(p => [p.id, p]));
+      const invoiceById = new Map(data.invoices.map(inv => [inv.id, inv]));
 
       for (const inv of data.invoices) {
         if (!inRange(inv.date, dateRange) || excludedIds.has(inv.customerId)) continue;
@@ -636,7 +637,7 @@ export function executeParsedClause(
         // TX-03: إجمالي المرتجع المخزَّن صافي (بعد خصم فاتورته)، وسطوره بالسعر الكامل.
         // خصم سطر المرتجع بلا نسبة الخصم كان بيربّح الصنف ٢٠٫٠٠ أقل من صفحة الأرباح
         // (٢٢٠٫٠٠ في المساعد مقابل ٢٤٠٫٠٠ في الصفحة) لنفس الفاتورة والمرتجع.
-        const retInvoice = ret.invoiceId ? data.invoices.find(inv => inv.id === ret.invoiceId) : null;
+        const retInvoice = ret.invoiceId ? invoiceById.get(ret.invoiceId) : null;
         const retDiscountFactor = retInvoice && Number(retInvoice.subtotal) > 0
           ? Number(retInvoice.total) / Number(retInvoice.subtotal)
           : 1;
@@ -1227,7 +1228,8 @@ export function executeParsedClause(
         i => isUnreadableAmount(i.total) || (i.subtotal !== undefined && isUnreadableAmount(i.subtotal)) ||
           (i.discount !== undefined && isUnreadableAmount(i.discount))
       );
-      invoices = invoices.filter(i => !unreadableInvoices.includes(i));
+      const unreadableSet = new Set(unreadableInvoices);
+      invoices = invoices.filter(i => !unreadableSet.has(i));
       const unreadableNote = unreadableInvoices.length
         ? `ملحوظة: ${cnt(unreadableInvoices.length, CNT.invoiceGen)} قيمتها غير مقروءة (${unreadableInvoices.slice(0, 5).map(i => i.number).join(' · ')}${unreadableInvoices.length > 5 ? ' وغيرها' : ''}) — مش داخلة في الإجمالي.`
         : '';

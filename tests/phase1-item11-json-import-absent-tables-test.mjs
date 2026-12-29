@@ -44,7 +44,7 @@ test('11.1 ملف قديم بلا stockMovements ولا auditLogs يُبقي ا�
   delete payload.stockMovements;
   delete payload.auditLogs;
   delete payload.inventoryLayers;
-  const res = db.importJson(JSON.stringify(payload));
+  const res = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(res.success, true, 'الاستيراد فشل: ' + (res.message || ''));
   const after = counts();
   assert.equal(after.stockMovements, before.stockMovements, 'حركة المخزون اختفت بعد استيراد ملف لا يحملها');
@@ -56,7 +56,7 @@ test('11.1 ملف قديم بلا stockMovements ولا auditLogs يُبقي ا�
 test('11.2 الاستيراد يسمّي الجداول التي أبقى بياناتها', () => {
   const payload = basePayload();
   delete payload.stockMovements;
-  const res = db.importJson(JSON.stringify(payload));
+  const res = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   const said = JSON.stringify(res.warnings || []);
   assert.match(said, /stockMovements/, 'تقرير الاستيراد لا يذكر الجدول الذي أُبقيت بياناته');
 });
@@ -65,7 +65,7 @@ test('11.3 الحركات والتدقيق: الحفظ العادي والاست
   const payload = basePayload();
   payload.stockMovements = [];
   const before = db.loadAllData().stockMovements.length;
-  const res = db.importJson(JSON.stringify(payload));
+  const res = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(res.success, true, 'الاستيراد فشل: ' + (res.error || ''));
   assert.equal(db.loadAllData().stockMovements.length, before, 'استيراد جزئي مسح حركات المخزون');
   const beforeIds = db.loadAllData().auditLogs.map((a) => a.id);

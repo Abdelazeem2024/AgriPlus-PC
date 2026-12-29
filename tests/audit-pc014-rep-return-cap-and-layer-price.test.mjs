@@ -16,7 +16,7 @@ const now = new Date().toISOString(); const today = now.slice(0, 10);
 db.saveAllData({
   customers: [], representatives: [{ id: 'r1', name: 'مندوب أول', phone: '', company: '', region: '', notes: '', balance: 0, createdAt: now, updatedAt: now }],
   products: [{ id: 'p1', name: 'مانكوزيب', unit: 'عبوة', purchasePrice: 60, salePrice: 100, minStock: 0, currentStock: 10, createdAt: now, updatedAt: now }],
-  invoices: [], collections: [], returns: [], stockReceipts: [], inventoryLayers: [{ id: 'L1', productId: 'p1', quantity: 10, unitCost: 60, receiptId: 'rc1', date: '2026-01-01' }],
+  invoices: [], collections: [], returns: [], stockReceipts: [], inventoryLayers: [{ id: 'L1', productId: 'p1', quantity: 10, unitCost: 60, receiptId: 'rec1', date: '2026-01-01' }],
   representativeReturns: [], payments: [], stockMovements: [], openingInventoryDocs: [], openingInventoryAdjustments: [],
   settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
   license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true }, auditLogs: [], trialStart: now

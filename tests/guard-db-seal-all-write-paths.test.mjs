@@ -78,7 +78,7 @@ await test('٧) مسح كل البيانات ⇒ الحفظ بعده شغال (�
 
 await test('٨) استيراد ملف ⇒ الحفظ بعده شغال', async () => {
   const exported = db.exportJson();
-  await measure('importJson', () => db.importJson(exported, []));
+  await measure('importJson', () => db.importJson(exported, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true }));
 });
 
 await test('٩) والختم على القرص بيطابق القاعدة بعد كل ده', () => {

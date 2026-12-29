@@ -16,7 +16,7 @@ data.settings = {
   currency: 'ع'.repeat(40),
   logo: 'javascript:alert(1)'
 };
-const res = db.importJson(JSON.stringify(data), { replaceAll: true, fullRestore: true });
+const res = db.importJson(JSON.stringify(data), { replaceAll: true, fullRestore: true }, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 assert.equal(res.success, true, 'الاستيراد اترفض: ' + (res.error || ''));
 
 const saved = db.loadAllData().settings;
@@ -30,7 +30,7 @@ assert.ok(!saved.logo, 'شعار مش صورة اتقبل: ' + saved.logo);
 const okData = sampleData(2);
 const png = 'data:image/png;base64,' + 'A'.repeat(200);
 okData.settings = { ...okData.settings, logo: png, currency: 'ر.س' };
-const res2 = db.importJson(JSON.stringify(okData), { replaceAll: true, fullRestore: true });
+const res2 = db.importJson(JSON.stringify(okData), { replaceAll: true, fullRestore: true }, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 assert.equal(res2.success, true, 'استيراد عادي اترفض');
 const saved2 = db.loadAllData().settings;
 assert.equal(saved2.logo, png, 'شعار صورة مقروءة اتشال');

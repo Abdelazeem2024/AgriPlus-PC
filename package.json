@@ -1,7 +1,7 @@
 {
   "name": "agri-plus",
   "private": true,
-  "version": "1.7.55",
+  "version": "1.7.59",
   "description": "Agri Plus - Professional Accounting for Agricultural Pesticide Stores (SQLite)",
   "author": "Agri Plus",
   "main": "electron/main.cjs",

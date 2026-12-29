@@ -34,6 +34,7 @@ import { productAuditDetails, zeroPurchaseWarning, purchasePriceBecameZero } fro
 import { cancellationNotes, isCancelledReturn, liveReturns, cashKeptMarker } from '../lib/returnCancel';
 import { renameCustomerInDocs, renameRepresentativeInDocs, renameProductInDocs } from '../lib/renameInDocs';
 import { invoiceLimitViolation, paymentLimitViolation } from '../lib/limits';
+import { priceRepReturnByFifo, repKnownLayers } from '../lib/repReturnPricing';
 
 /**
  * AG-P1-3: هل هذا «تعديل» لا يغيّر شيئاً؟ (فتح فاتورة والضغط على حفظ)
@@ -86,7 +87,7 @@ function invoiceUpdatesAreNoOp(oldInv: Invoice, updates: Partial<Invoice>): bool
 import { collectionOverpayGate } from '../lib/collectionGate';
 import { priorReturnsForInvoice } from '../lib/discount';
 import { readPaymentDate } from '../lib/paymentDate';
-import { consumeFifoLayers, pushInventoryLayer, pushRestoredLayer, restoreCostOf, restorableQuantityOf, restoreConsumedLayers, reallocateProductFifo, getCustomerBalance, isLineCostUnknown, getRepresentativeReturnValue, getStockReceiptValue, getReceiptAffectedInvoices, getRepresentativeBalance, collectedOnInvoice, invoiceRemaining, allocateReturnCostParts, allocateCustomerReturnCostParts, customerReturnLedgers, invoiceLineTotalMismatch, repricedInvoiceMoves, returnSegmentsForLine, type ReturnCostPart } from '../lib/accounting';
+import { consumeFifoLayers, pushInventoryLayer, pushRestoredLayer, restoreCostOf, restorableQuantityOf, restoreConsumedLayers, reallocateProductFifo, getCustomerBalance, isLineCostUnknown, getRepresentativeReturnValue, getStockReceiptValue, getReceiptAffectedInvoices, getRepresentativeBalance, collectedOnInvoice, invoiceRemaining, allocateReturnCostParts, allocateCustomerReturnCostParts, customerReturnLedgers, invoiceLineTotalMismatch, repricedInvoiceMoves, returnSegmentsForLine, settleShortfallParts, type ReturnCostPart } from '../lib/accounting';
 import { customerIsStopped } from '../lib/customerRisk';
 import {
   applyOpeningInventoryToData,
@@ -503,6 +504,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         // AG-P2-N2: العلامة تُقرأ من ملف البرنامج (تكتبه القاعدة عند الإغلاق) أو من وسيط الجهاز،
         // وتُعرض مرة واحدة ثم تُمحى، فلا تبقى شارة دائمة.
+        const layerNotice = (d as any).layerRepairNotice;
+        if (layerNotice) setSaveError(String(layerNotice));
         const pendingUnsaved = (d as any).pendingUnsavedNotice;
         if (pendingUnsaved) {
           setSaveError(String(pendingUnsaved));
@@ -1100,6 +1103,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       appAlert(`لا يمكن حذف هذا المندوب: باسمه بضاعة أول المدة ${units} وحدة بقيمة ${value.toFixed(2)}${unknownNote} — دَين على المحل له، وحذفه يشيله من كشفه ويترك مستند أول المدة بلا صاحب.\nانقل بضاعة أول المدة إلى مندوب آخر من مستند الجرد، أو أوقف المندوب بدل حذفه.`);
       return false;
     }
+    // 1.7.56: رصيد افتتاحي وحده (٥٠٠٠ بلا أي مستند) فلوس — حذفه كان يعدّي
+    // بينما العميل بنفس الرصيد يُمنع. غير المقروء يُمنع أيضاً ويُسمّى.
+    {
+      const repRow: any = cur.representatives.find(r => r.id === id);
+      const rawOb = repRow ? repRow.openingBalance : 0;
+      const ob = toAmount(rawOb);
+      if ((rawOb !== undefined && rawOb !== null && String(rawOb).trim() !== '' && !(Math.abs(ob) >= 0.005) && Number(rawOb) !== 0 && !Number.isFinite(Number(rawOb)))
+        || Math.abs(ob) >= 0.005) {
+        appAlert(`لا يمكن حذف هذا المندوب: عليه رصيد افتتاحي ${Math.abs(ob) >= 0.005 ? ob.toFixed(2) : '«' + String(rawOb) + '» غير مقروء'} — حذفه يشيل الرصيد من كل الصفحات.\nصفّر الرصيد الافتتاحي أولاً، أو أوقف المندوب بدل حذفه.`);
+        return false;
+      }
+    }
     if (!appConfirm('هل أنت متأكد من حذف هذا المندوب؟')) return false;
     const repAtDelete = cur.representatives.find(r => r.id === id);
     // AG-P2-ص9ب: السطر يحمل كل ما كان للسجل في لحظة الحذف — الاسم والمعرّف والهاتف والمنطقة،
@@ -1155,7 +1170,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const now = new Date().toISOString();
     const rep = {
-      id, name: parsed.name, phone: parsed.phone, company: '', region: parsed.region, notes: '',
+      id, name: parsed.name, phone: parsed.phone, company: parsed.company || '', region: parsed.region, notes: '',
+      // 1.7.56: الرصيد الافتتاحي وتاريخه من سطر الحذف إن حمله (حذف قديم قبل
+      // المنع) — الإعادة لا تصفّر فلوساً كانت على السطر.
+      openingBalance: parsed.openingBalance || 0,
+      ...(parsed.openingBalanceDate ? { openingBalanceDate: parsed.openingBalanceDate } : {}),
       createdAt: now, updatedAt: now
     };
     const saved = await persist({ ...cur, representatives: [...cur.representatives, rep] }, {
@@ -1375,6 +1394,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     const product = cur.products.find(p => p.id === id);
+    // N9: رصيد سالب = عجز بيع فوق المخزون — حذفه يمحو العجز وأثره. ممنوع حتى التسوية.
+    if (product && product.currentStock < 0) {
+      appAlert(`لا يمكن حذف «${product.name}»: رصيده سالب (${product.currentStock}) — ده عجز بيع فوق المخزون، وحذفه يمحو العجز وأثره على التكلفة والربح. سوِّ العجز الأول (استلام أو تسوية أول مدة) لحد ما الرصيد يبقى صفر أو موجب، وبعدها احذف.`);
+      return;
+    }
     if (product && product.currentStock > 0) {
       if (!appConfirm(`هذا الصنف لديه رصيد مخزون حالي (${product.currentStock}). حذفه سيفقد سجل هذه الكمية نهائياً. هل أنت متأكد؟`)) return;
     } else {
@@ -2261,7 +2285,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (restorable > 0 && Array.isArray(parts) && parts.length > 0) {
         // الهوية أولاً: الأجزاء بترجع لطبقاتها بنفس التكلفة والترتيب (زي مرتجع المندوب)،
         // والكمية القابلة للاسترجاع سقف أمان. الباقي (فاتورة قديمة بلا أجزاء) بيسقط للتقدير.
-        const res = restoreConsumedLayers(layers, parts, oldInv.number, restorable);
+        const res = restoreConsumedLayers(layers, parts, oldInv.number, restorable, item.productId);
         layers = res.layers;
         const left = restorable - res.restored;
         if (left > 0.000001) layers = restoreRemainderToOldestLayer(layers, item.productId, left, item, oldInv.date, oldestReceiptIdFor(cur.stockReceipts, item.productId));
@@ -2455,8 +2479,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     // البند 8: المال الذي قبضه المحل لا يُمسح بحذف الفاتورة — التحصيل يبقى ويظهر كفجوة في التقارير
     // (تحصيل بلا فاتورة، غير قابل للاسترجاع تلقائياً)، ولا يُختلق صف بديل ليسدّ الفجوة.
+    const linkedDetail = linkedCollections.map((c: any) => `تحصيل ${c.amount} بتاريخ ${c.date}`).join('، ');
     const confirmMsg = linkedCollections.length > 0
-      ? `⚠️ حذف الفاتورة ${invoice.number}\n\nيوجد تحصيل مرتبط بهذه الفاتورة بقيمة ${linkedPaid} — سيبقى التحصيل كما هو ويظهر في التقارير كتحصيل بلا فاتورة (غير قابل للاسترجاع تلقائياً)، مع إعادة الأصناف إلى المخزون.\nهل أنت متأكد؟`
+      ? `⚠️ حذف الفاتورة ${invoice.number}\n\nيوجد تحصيل مرتبط بهذه الفاتورة: ${linkedDetail} (المجموع ${linkedPaid}) — سيبقى التحصيل كما هو ويظهر في التقارير كتحصيل بلا فاتورة (فجوة مقصودة، غير قابل للاسترجاع تلقائياً)، مع إعادة الأصناف إلى المخزون.\nالخطوة التالية لو عايز تسدّ الفجوة: احذف التحصيل نفسه أولاً من شاشة التحصيلات، أو أكمل الحذف وسيب التحصيل على الحساب.\nهل أنت متأكد؟`
       : '⚠️ حذف الفاتورة\n\nسيتم إعادة كميات الأصناف إلى المخزون وتسجيل حركة الإلغاء.\nهل أنت متأكد؟';
     if (!appConfirm(confirmMsg)) return;
 
@@ -2478,7 +2503,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const restorableDelete = restorableQuantityOf(item);
       const deleteParts = (item as any).consumedLayers;
       if (restorableDelete > 0 && Array.isArray(deleteParts) && deleteParts.length > 0) {
-        const res = restoreConsumedLayers(layers, deleteParts, invoice.number, restorableDelete);
+        const res = restoreConsumedLayers(layers, deleteParts, invoice.number, restorableDelete, item.productId);
         layers = res.layers;
         const left = restorableDelete - res.restored;
         if (left > 0.000001) layers = restoreRemainderToOldestLayer(layers, item.productId, left, item, invoice.date, oldestReceiptIdFor(cur.stockReceipts, item.productId));
@@ -2570,7 +2595,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // المزامنة — كان بيعدّي بلا سؤال. مقاس: عميل مديون ٦٠٠، تحصيل ١٠٠٠ اتحفظ بصفر تأكيدات
     // والرصيد بقى −٤٠٠. البوابة بقت هنا: النداء المباشر بيترفض، والشاشة اللي سألت فعلاً
     // بتبعت `overpayConfirmed` بعد تأكيد المستخدم — فالسلوك اللي شافه المستخدم ما اتغيّرش.
-    if (!opts?.overpayConfirmed) {
+    if (!opts?.overpayConfirmed && !((c as any).__splitExcess > 0)) {
       const due = getCustomerBalance(customer, cur);
       // الرفض هنا **بس** لما فيه مستحق فعلي والمبلغ أكبر منه — ده اللي بيعمل رصيداً سالباً في صمت
       // من مسار ما بيسألش. عميل مالوش مستحق أصلاً ⇒ دفعة مقدمة، والورق بيسمّيها «رصيد دائن»،
@@ -2624,6 +2649,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const deleteCollection = async (id: string) => {
     const cur = dataRef.current;
     const target = cur.collections.find(c => c.id === id);
+    // N2: حذف تحصيل يغطي ردًّا نقديًا قائمًا يترك صافي التحصيلات سالبًا — ممنوع مسمّى.
+    if (target) {
+      const custCollections = (cur.collections || []).filter(c => c.customerId === target.customerId)
+        .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+      const custRefunds = liveReturns(cur.returns || []).filter((r: any) => r.customerId === target.customerId)
+        .reduce((sum: number, r: any) => sum + (Number(r.refundAmount) || 0), 0);
+      if (custRefunds > 0 && custCollections - (Number(target.amount) || 0) < custRefunds - 0.005) {
+        appAlert(`ما ينفعش حذف التحصيل ده (${target.amount}): العميل «${target.customerName}» اتردّ له نقدًا ${custRefunds} من تحصيلاته (${custCollections})، وحذف التحصيل يسيب الردّ بلا غطاء وصافي التحصيلات سالب. احذف/عدّل المرتجع صاحب الردّ الأول.`);
+        return;
+      }
+    }
     if (!appConfirm('⚠️ حذف التحصيل\n\nسيُعاد احتساب رصيد العميل.\nهل أنت متأكد؟')) return;
     await persist({ ...cur, collections: cur.collections.filter(c => c.id !== id) }, { action: 'delete', entity: 'collection', entityId: id, details: target ? `العميل: ${target.customerName} | معرّف العميل: ${target.customerId} | المبلغ: ${target.amount}` : '' });
 
@@ -3134,6 +3170,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
     }
+    // 1.7.56: غير المرتبط بنفس سقف المرتبط — كاش لا يخرج لفلوس لم تدخل.
+    // فاتورة ٢٤٠٠ وتحصيلات العميل ٠ ومرتجع غير مرتبط ٣٠٠ بمسترد ٣٠٠ كان
+    // يعدّي، بينما المرتبط بنفس الأرقام يُرفض. السقف: كل تحصيلات العميل
+    // المقروءة الموجبة ناقص كاش مرتجعاته السابقة (الملغي: المحتجز فقط).
+    if (!invoice && refundVal > 0) {
+      let unreadableCols = 0;
+      const collectedAll = roundMoney((cur.collections || [])
+        .filter((c: any) => c && String(c.customerId) === String(r.customerId))
+        .reduce((sum: number, c: any) => {
+          const amt = toAmount(c.amount);
+          if (!(amt > 0)) { unreadableCols += 1; return sum; }
+          return sum + amt;
+        }, 0));
+      const priorCash = roundMoney((cur.returns || [])
+        .filter((ret: any) => ret && String(ret.customerId) === String(r.customerId) && ret.id !== replacing?.id)
+        .reduce((sum: number, ret: any) => sum
+          + (isCancelledReturn(ret) ? cashKeptOf(ret) : Math.max(0, Number(ret.refundAmount) || 0)), 0));
+      const remainingCash = roundMoney(collectedAll - priorCash);
+      if (refundVal > remainingCash + 0.005) {
+        appAlert(
+          `المبلغ المسترد نقداً (${refundVal}) أكبر من المحصَّل المتبقي من العميل (${remainingCash}).\n`
+          + `المحصَّل من العميل ${collectedAll}${priorCash > 0 ? `، واترجّع منه كاش ${priorCash} قبل كده` : ''}.\n`
+          + 'الفرق يتحوّل رصيداً دائناً للعميل — ما ينفعش يطلع كاش من الدرج.'
+          + (unreadableCols > 0 ? `\nفيه ${unreadableCols} تحصيل مبلغه غير مقروء أو غير موجب ومش داخل الحساب — راجعه من شاشة التحصيلات.` : '')
+        );
+        return false;
+      }
+    }
     if (refundVal > netTotal) {
       appAlert(`المبلغ المسترد نقداً (${refundVal}) لا يمكن أن يتجاوز صافي قيمة المرتجع (${netTotal})`);
       return false;
@@ -3208,7 +3272,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const layerUnknown = part.layerCostUnknown === true;
       const receiptId = String(part.receiptId || '') || `ret-${ret.id}`;
       const date = String(part.date || '') || String((invoice && invoice.date) || r.date || '');
+      const returnAvail = String(r.date || date).slice(0, 10);
       const idx = layers.findIndex((l) => l.productId === productId
+        // U01 وجه الدمج: لا دمج في طبقة متاحة قبل تاريخ الرجوع — الكمية الراجعة
+        // تُفصل بطبقة متاحة من تاريخ المرتجع، والباقي القديم يبقى متاحاً كما كان.
+        && String((l as any).availableFrom || l.date || '').slice(0, 10) === returnAvail
         && ((part.layerId && String(l.id) === String(part.layerId))
           || (String(l.receiptId || '') === receiptId
             && String(l.date || '').slice(0, 10) === date.slice(0, 10)
@@ -3606,7 +3674,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // الفرق إن الوحدة كانت «عجز» فبقت استهلاكاً عادياً من الطبقة الجديدة، والوسم بيتقفل.
       // الاستثناء الوحيد: فاتورة مستقبلية (تاريخها بعد النهارده) — مش بند من الواقع الحالي.
       const todayForSettle = todayLocalDate();
-      const outstanding = (cur.invoices || [])
+      const outstanding = (settledInvoices || [])
         .filter(inv => (inv.items || []).some(it => it.productId === item.productId && Number((it as any).stockShortfall || 0) > 0))
         .filter(inv => !String(inv.date || '') || String(inv.date) <= todayForSettle)
         .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
@@ -3620,40 +3688,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!(settleQty > 0.000001)) continue;
       const settleRes = consumeFifoLayers(layers, item.productId, settleQty, 0);
       layers = settleRes.layers;
-      const settleUnitCost = Number(settleRes.averageCost) || 0;
-      // قفل الوسم على الفواتير الأقدم أولاً — العجز اللي اتغطّى مبقاش عجز
-      let left = settleQty;
-      settledInvoices = (settledInvoices || []).map(inv => {
-        if (!(left > 0.000001)) return inv;
-        if (!outstanding.some(o => o.id === inv.id)) return inv;
-        const items = (inv.items || []).map(it => {
-          if (!(left > 0.000001) || it.productId !== item.productId) return it;
-          const sh = Number((it as any).stockShortfall || 0);
-          if (!(sh > 0)) return it;
-          const take = Math.min(sh, left);
-          left = Math.round((left - take) * 10000) / 10000;
-          const rest = Math.round((sh - take) * 10000) / 10000;
-          const { stockShortfall, ...others } = it as any;
-          // س٤٨ (مقاس ١٤ ديسمبر): الوحدة اللي كانت «عجز» بقى لها تكلفة معروفة (الاستلام اللي
-          // غطّاها). بتتكتب على السطر وقت التغطية، فأي حذف/تعديل بعد كده بيرجّعها بتكلفتها
-          // الحقيقية — مش صفر (مقاس: استلام ٢×٣٧ كله راح للتغطية ⇒ حذف ⇒ طبقة ٢×٠ وتقييم ٠).
-          const lineQty = Math.max(0, Number(it.quantity) || 0);
-          const priorKnownQty = Math.max(0, lineQty - sh);
-          const priorCost = Number(it.costAtSale) || 0;
-          const composite = settleUnitCost > 0 && lineQty > 0
-            ? Math.round(((priorKnownQty * priorCost + take * settleUnitCost + rest * settleUnitCost) / lineQty) * 10000) / 10000
-            : settleUnitCost;
-          const known = settleUnitCost > 0 ? { costAtSale: composite } : {};
-          const cleared = settleUnitCost > 0 ? { costUnknown: undefined, costEstimated: undefined } : {};
-          // PC-018/PC-021 (قرار ١٤ ديسمبر): لو جزء من السطر فضل بلا تكلفة (عجز)، السطر **مش معروف**
-          // كامل — ما ينفعش تكلفة الجزء المسدد تتكتب على كل الوحدات ويطلع «ربح مؤكد» على وحدات
-          // ملهاش تكلفة. الوسم + كمية المجهول بيتكتبوا على السطر نفسه.
-          return rest > 0.000001
-            ? { ...others, ...known, stockShortfall: rest, costEstimated: true, costUnknown: true, unknownQty: rest }
-            : { ...others, ...known, ...cleared };
-        });
-        return { ...inv, items };
-      });
+      // 1.7.56: الجزء المسدد يدخل consumedLayers بهويته (٥×١٠٠+٣×١٢٠=٨٦٠)،
+      // لا قفل وسم فقط يترك ٣ مجهولة في splitLineCostParts.
+      const eligible = new Set(outstanding.map(o => String(o.id)));
+      const settled = settleShortfallParts(
+        (settledInvoices || []).filter(inv => eligible.has(String(inv.id))),
+        item.productId, settleRes.consumed);
+      const settledById = new Map(settled.invoices.map(inv => [String(inv.id), inv]));
+      settledInvoices = (settledInvoices || []).map(inv => settledById.get(String(inv.id)) || inv);
     }
 
     // س٥٠ (مقاس ١٤ ديسمبر): استلام **بتاريخ أقدم** من حركة موجودة كان بيضيف طبقته الجديدة،
@@ -4706,6 +4748,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     for (const doc of (cur.openingInventoryDocs || [])) {
       if ((doc as any).status !== 'approved') continue;
+      if (String((doc as any).date || (doc as any).openingDate || '').slice(0, 10) > String(r.date || '').slice(0, 10)) continue;
       for (const it of ((doc as any).items || [])) {
         if (String(it.representativeId || '') !== String(r.representativeId)) continue;
         receivedByProduct[it.productId] = (receivedByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
@@ -4714,6 +4757,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const returnedByProduct: Record<string, number> = {};
     for (const rr of (cur.representativeReturns || [])) {
       if (String((rr as any).representativeId || '') !== String(r.representativeId)) continue;
+      if (String((rr as any).date || '').slice(0, 10) > String(r.date || '').slice(0, 10)) continue;
       for (const it of ((rr as any).items || [])) {
         returnedByProduct[it.productId] = (returnedByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
       }
@@ -4722,7 +4766,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const received = receivedByProduct[pid] || 0;
       const already = returnedByProduct[pid] || 0;
       const available = Math.max(0, received - already);
-      if (received > 0 && needed > available + 0.000001) {
+      // 1.7.56: استلام صفر سقفُه صفر — مرتجع لمندوب لم يستلم الصنف كان
+      // يعدّي بلا سقف (شرط received>0) فينقص دينه ببضاعة لم تأتِ منه.
+      if (needed > available + 0.000001) {
         const pName = r.items.find(i => i.productId === pid)?.productName || pid;
         appAlert(`المندوب ${repName} استلم ${received} من «${pName}»${already > 0 ? ` وارتجع ${already}` : ''} — المطلوب ${needed}. المتاح للارتجاع ${available}.`);
         return false;
@@ -4736,54 +4782,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         && (r.items || []).every((it: any) => (x.items || []).some((xi: any) => xi.productId === it.productId && Number(xi.quantity) === Number(it.quantity))));
       if (twin && !appConfirm(`⚠️ فيه مرتجع مندوب مطابق بنفس اليوم وبنفس الأصناف (قيمته ${twin.totalValue}). لو ده نفس المرتجع إلغِ، ولو مرتجع حقيقي تاني كمّل.`)) return false;
     }
+    const pricedReturn = priceRepReturnByFifo(
+      r.items.map((i:any) => ({ ...i, manualUnitCost: Number(readUnitRate((i as any).manualUnitCost ?? 0).value) || 0 })),
+      repKnownLayers(cur, r.representativeId, r.date), { notAfterDate: r.date });
     const repReturnItems: any[] = [];
     let unknownLines = 0;
     let unknownQuantity = 0;
-    // AGP-165 (مقاس المشرف ١١:٣١): كل سطر كان بيتسعّر من **الطبقات الأصلية** مش من اللي فضل بعد
-    // السطر اللي قبله. طبقات ٥×١٠٠ + ٥×٢٠٠ ومرتجع سطرين (٥ ثم ٢) كانوا بيتسعّروا ١٠٠ و١٠٠
-    // والإجمالي ٧٠٠ بدل ٩٠٠ — ودين المندوب يطلع ناقص. السعر بقى من نسخة حيّة بتتقدم مع كل سطر،
-    // بنفس ترتيب FIFO اللي التنفيذ الفعلي بيمشيه.
-    let probeLayers: any[] = [...(cur.inventoryLayers || [])];
-    for (const i of r.items) {
-      const repProduct = cur.products.find(p => p.id === i.productId);
-      const quantity = Number(i.quantity) || 0;
-      const received = receivedByProduct[i.productId] || 0;
-      const already = returnedByProduct[i.productId] || 0;
-      const available = Math.max(0, received - already);
-      // السقف بيتطبق لما فيه استلام مسجّل للمندوب على الصنف ده. مندوب بلا استلامات (أو صنف
-      // مش من استلاماته) مالوش سقف هنا — وده سلوك البيانات القديمة والاختبارات القائمة.
-      if (received > 0 && quantity > available + 0.000001) {
-        appAlert(
-          `المندوب ${repName} استلم ${received} من «${i.productName || repProduct?.name || ''}»`
-          + (already > 0 ? ` وارتجع ${already}` : '')
-          + ` — المطلوب ${quantity}. المتاح للارتجاع ${available}.`
-        );
+    for (let idx = 0; idx < r.items.length; idx++) {
+      const i = r.items[idx]; const line = pricedReturn.lines[idx];
+      if (line.unknown) {
+        appAlert(`تكلفة ${line.unknownQty} وحدة من «${i.productName || ''}» غير معروفة — اكتب تكلفتها يدويًا قبل الحفظ، ولن يُحفظ المرتجع بفراغ أو صفر.`);
         return false;
       }
-      // السعر من طبقة الاستلام: نفس استهلاك FIFO اللي هيحصل، على نسخة من الطبقات.
-      const probe = consumeFifoLayers(probeLayers, i.productId, quantity, 0, { notAfterDate: r.date });
-      probeLayers = (probe.layers || probeLayers) as any[];
-      const layerCost = Number(probe.averageCost) || 0;
-      // حكم المالك 2026-12-20 (بنفس روح مرتجع العميل): لا حفظ بلا قيمة. سعر
-      // الطبقة هو الأصل والمعروض قبل الحفظ؛ بلا تكلفة طبقة معروفة، القيمة
-      // اليدوية المكتوبة في البند هي السعر، وبلا قيمة لا يُحفظ المرتجع.
-      const manualPrice = Number(readUnitRate((i as any).unitPrice ?? 0).value) || 0;
-      if (!(layerCost > 0) && !(manualPrice > 0)) {
-        appAlert(`مفيش سعر طبقة معروف لـ«${i.productName || repProduct?.name || ''}» — اكتب سعر الوحدة يدويًا قبل الحفظ، ولن يُحفظ المرتجع بلا قيمة.`);
-        return false;
-      }
-      const unitPrice = roundRateValue(layerCost > 0 ? layerCost : manualPrice);
-      // ١٥ ديسمبر (مقاس المشرف): مرتجع مندوب بتكلفة مجهولة كان بيتقبل **بصفر بصمت** — الوحدة
-      // تخرج من المخزون، وقيمة السطر صفر، وحساب المندوب ما بيتحركش، ومفيش أي وسم. القرار:
-      // يتقبل **بوسم ظاهر** (زي PC-070 وC-14)، مش يترفض — البضاعة رجعت فعلاً.
-      if (!(unitPrice > 0)) { unknownLines += 1; unknownQuantity += quantity; }
-      repReturnItems.push({
-        ...i, quantity, unitPrice, total: roundMoney(quantity * unitPrice),
-        ...(unitPrice > 0 ? {} : { costUnknown: true })
-      });
+      repReturnItems.push({ ...i, quantity: line.quantity, unitPrice: line.unitPrice, total: line.total,
+        manualUnitCost: line.manualUnitCost, unknownQty: line.unknownQty, priceSource: line.priceSource });
     }
-    // PC-014 (قرار ١٤ ديسمبر): الإجمالي بيتحسب من **سعر الطبقة × الكمية** — إجمالي الشاشة
-    // مش مصدر ثقة (كان بيفضل ٢٠٠ والسعر الصح ٦٠×٢ = ١٢٠، فدين المندوب يزيد عن قيمة البضاعة).
     const totalValue = roundMoney(repReturnItems.reduce((sum, it) => sum + (Number(it.total) || 0), 0));
     const retId = generateId();
     let products = [...cur.products];
@@ -4794,8 +4807,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     for (let idx = 0; idx < r.items.length; idx++) {
       const item = r.items[idx];
       const product = products.find(p => p.id === item.productId);
-      const consumed = consumeFifoLayers(layers, item.productId, item.quantity, item.unitPrice || product?.purchasePrice || 0, { notAfterDate: r.date });
-      layers = consumed.layers;
+      const line = pricedReturn.lines[idx];
+      const consumedParts:any[] = [...(line.consumedParts||[])];
+      for (const part of consumedParts) {
+        layers = layers.map((l:any)=>String(l.id)===String(part.layerId)?{...l,quantity:Math.round(((Number(l.quantity)||0)-part.quantity)*1e6)/1e6}:l).filter((l:any)=>Number(l.quantity)>0.000001);
+      }
+      let unknownLeft = Number(line.unknownQty)||0;
+      if (unknownLeft>0) {
+        const knownIds=new Set(repKnownLayers(cur,r.representativeId,r.date).filter((l:any)=>l.costUnknown!==true).map((l:any)=>String(l.id)));
+        for (const l of [...layers].filter((x:any)=>x.productId===item.productId && !knownIds.has(String(x.id))).sort((a:any,b:any)=>String(a.date||'').localeCompare(String(b.date||'')))) {
+          if(unknownLeft<=0)break; const take=Math.min(unknownLeft,Number(l.quantity)||0); if(take<=0)continue;
+          consumedParts.push({layerId:String(l.id),productId:String(item.productId),quantity:take,unitCost:(l.costUnknown===true?line.manualUnitCost:(Number(l.unitCost)||0)),costUnknown:false,date:l.date,...(typeof l.seq==='number'?{seq:l.seq}:{}),receiptId:l.receiptId,manualCost:true});
+          layers=layers.map((x:any)=>x.id===l.id?{...x,quantity:Math.round(((Number(x.quantity)||0)-take)*1e6)/1e6}:x).filter((x:any)=>Number(x.quantity)>0.000001);
+          unknownLeft=Math.round((unknownLeft-take)*1e6)/1e6;
+        }
+        if(unknownLeft>0) consumedParts.push({layerId:'manual:'+retId+':'+String(item.productId),productId:String(item.productId),quantity:unknownLeft,unitCost:line.manualUnitCost,costUnknown:false,date:r.date,manualCost:true});
+      }
+      const consumed={consumed:consumedParts};
       // AG-P2-M81: **الأجزاء اللي اتخصمت من الطبقات بتتحفظ على سطر المرتجع بهويتها** (id الطبقة،
       // الكمية، التكلفة، التاريخ، الترتيب). قبل كده كانت الهوية تُرمى، فحذف المرتجع كان بيرجّع
       // الكمية بقيمة مجهولة (مفيش `costAtSale` على السطر) أو بمتوسط/سعر بيع — مش بنفس الوحدات.
@@ -4876,13 +4904,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const consumedParts = (item as any).consumedLayers;
       let restored = 0;
       if (Array.isArray(consumedParts) && consumedParts.length > 0) {
-        const res = restoreConsumedLayers(layers, consumedParts, `rep-ret-${ret.id}`, missingQty);
+        const res = restoreConsumedLayers(layers, consumedParts, `rep-ret-${ret.id}`, missingQty, item.productId);
         layers = res.layers;
         restored = res.restored;
       }
       const leftover = Math.max(0, missingQty - restored);
       if (leftover > 0.00001) {
-        layers = pushRestoredLayer(layers, item.productId, leftover, item, `rep-ret-${ret.id}`, ret.date);
+        layers = pushRestoredLayer(layers, item.productId, leftover, { ...item, costAtSale: (Number((item as any).unitPrice) > 0 ? Number((item as any).unitPrice) : (item as any).costAtSale) }, `rep-ret-${ret.id}`, ret.date);
       }
       cancelMovements.push({
         id: generateId(),

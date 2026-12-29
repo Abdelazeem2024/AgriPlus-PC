@@ -65,7 +65,7 @@ import { formatCurrency, formatDate, includesArabic, normalizeArabic, todayLocal
 import { generateId } from '../lib/utils';
 import { appAlert, appConfirm } from '../lib/dialogs';
 import NumberInput from './NumberInput';
-import { ambiguousRateMessage } from '../lib/amounts';
+import { ambiguousRateMessage, toAmount } from '../lib/amounts';
 
 interface Props {
   onClose: () => void;
@@ -2276,9 +2276,9 @@ export default function OpeningInventoryModal(props: Props) {
                   </p>
                   {approvedTotals &&
                     !(!financialUnlocked) &&
-                    Math.abs(Number(approvedDoc.totalValuedAmount || 0) - approvedTotals.totalValuedAmount) > 0.004 && (
+                    Math.abs(toAmount(approvedDoc.totalValuedAmount) - approvedTotals.totalValuedAmount) > 0.004 && (
                       <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1 leading-relaxed" data-approved-value-diff="1">
-                        الإجمالي المخزَّن عند الاعتماد كان {formatCurrency(Number(approvedDoc.totalValuedAmount || 0), data.settings.currency)}،
+                        الإجمالي المخزَّن عند الاعتماد كان {formatCurrency(toAmount(approvedDoc.totalValuedAmount), data.settings.currency)}،
                         والإجمالي المحسوب من السطور {formatCurrency(approvedTotals.totalValuedAmount, data.settings.currency)}.
                         المخزَّن سجل تاريخي ما اتغيّرش، والمعروض هو المحسوب من السطور.
                       </p>

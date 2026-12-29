@@ -35,7 +35,7 @@ test('الاستيراد بيشيل صف الترخيص الجاي من ملف �
   db.resignDbSeal(db.initDatabase());
   const payload = basePayload();
   payload.license = { activated: 1, type: 'permanent', machineId: 'OTHER', licenseCode: CODE };
-  const res = db.importJson(JSON.stringify(payload));
+  const res = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(res && res.success, true, 'الاستيراد فشل: ' + JSON.stringify(res && res.error));
   const said = (res.warnings || []).some((w) => /صف ترخيص/.test(String(w)));
   assert.ok(said, 'مفيش تحذير مسمّى عن صف الترخيص: ' + JSON.stringify(res.warnings));

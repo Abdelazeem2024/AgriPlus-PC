@@ -46,7 +46,7 @@ const seed = db.saveAllData(dropDanglingCollections(payload), { replaceAll: true
 assert.equal(seed && seed.success, true, 'التجهيز فشل: ' + JSON.stringify(seed && seed.error));
 
 const exported = db.exportJson();
-const imp = db.importJson(exported);
+const imp = db.importJson(exported, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 assert.equal(imp && imp.success, true, 'الاستيراد فشل: ' + JSON.stringify(imp && imp.error));
 
 test('١) إجمالي المرتجع بعد تصدير←استيراد = المخزَّن بالحرف (٥٬٨٧٨٫٥١)', () => {
@@ -67,7 +67,7 @@ test('٣) وضابط: مرتجع تالف فعلاً (بلا خصم) لسه بي
   p2.returns = [{ ...payload.returns[0], total: 9999.99 }];
   db.saveAllData(dropDanglingCollections(p2), { replaceAll: true });
   const out = db.exportJson();
-  const res = db.importJson(out);
+  const res = db.importJson(out, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   const said = (res.warnings || []).filter((w) => /مرتجع إجماليه المخزَّن مش مطابق/.test(String(w)));
   assert.equal(said.length, 1, 'المرتجع التالف ما اتحذّرش: ' + JSON.stringify(res.warnings));
   const r = db.loadAllData().returns.find((x) => x.id === 'ret-d1');
@@ -102,7 +102,7 @@ for (const c of realCases) {
     assert.equal(seed3 && seed3.success, true, 'التجهيز فشل: ' + JSON.stringify(seed3 && seed3.error));
     const before = db.loadAllData().returns.find((x) => x.id === 'ret-' + c.tag);
     assert.equal(Number(before && before.total), c.stored, 'القيمة ما اتخزنتش صح قبل التصدير: ' + Number(before && before.total));
-    const res3 = db.importJson(db.exportJson());
+    const res3 = db.importJson(db.exportJson(), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
     assert.equal(res3 && res3.success, true, 'الاستيراد فشل: ' + JSON.stringify(res3 && res3.error));
     const after3 = db.loadAllData().returns.find((x) => x.id === 'ret-' + c.tag);
     assert.ok(after3, 'المرتجع اختفى بعد الاستيراد');

@@ -58,19 +58,19 @@ test('استيراد مقطوع في المنتصف: رفض والقاعدة ك�
   const buf = fs.readFileSync(out);
   const trunc = path.join(ROOT, 'trunc.json');
   fs.writeFileSync(trunc, buf.subarray(0, Math.floor(buf.length * 0.6)));
-  assert.equal(db.importJsonFromFile(trunc, { destructiveConfirmed: true }).success, false);
+  assert.equal(db.importJsonFromFile(trunc, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, destructiveConfirmed: true }).success, false);
   assert.equal(cnt('invoices'), 2); assert.equal(sumInv(), 1800); assert.equal(cnt('customers'), 1);
 });
 
 test('استيراد معبث برقم إجمالي: رفض بالبصمة والقاعدة كما هي', () => {
   const p = path.join(ROOT, 'tamper.json');
   fs.writeFileSync(p, fs.readFileSync(out, 'utf8').replace('"total":1500', '"total":1501'));
-  assert.equal(db.importJsonFromFile(p, { destructiveConfirmed: true }).success, false);
+  assert.equal(db.importJsonFromFile(p, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, destructiveConfirmed: true }).success, false);
   assert.equal(sumInv(), 1800);
 });
 
 test('إعادة استيراد نظيفة: عدّادات وأرصدة وتكلفة وقت البيع حرفيًا', () => {
-  assert.equal(db.importJsonFromFile(out, { destructiveConfirmed: true }).success, true);
+  assert.equal(db.importJsonFromFile(out, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, destructiveConfirmed: true }).success, true);
   assert.equal(cnt('invoices'), 2); assert.equal(sumInv(), 1800);
   const items = JSON.parse(conn().prepare("SELECT items_json FROM invoices WHERE id='i2'").get().items_json);
   assert.equal(items[0].costAtSale, 100);

@@ -43,7 +43,11 @@ const L2 = { id: 'L2', productId: 'p1', quantity: 5, unitCost: 200, receiptId: '
 
 const initialData = () => ({
   customers: [], representatives: [rep], products: [{ ...product }], invoices: [], collections: [], returns: [],
-  stockReceipts: [], inventoryLayers: [{ ...L1 }, { ...L2 }], representativeReturns: [], payments: [], stockMovements: [],
+  // 1.7.56: مرتجع مندوب استلم صفراً ممنوع — استلامات الطبقتين من المندوب نفسه
+  stockReceipts: [
+    { id: 'R1', representativeId: 'r1', representativeName: 'مندوب', date: '2026-11-01', items: [{ productId: 'p1', productName: 'مبيد', quantity: 5, unitCost: 100 }], totalValue: 500, paidAmount: 0, notes: '', createdAt: DAY },
+    { id: 'R2', representativeId: 'r1', representativeName: 'مندوب', date: '2026-11-20', items: [{ productId: 'p1', productName: 'مبيد', quantity: 5, unitCost: 200 }], totalValue: 1000, paidAmount: 0, notes: '', createdAt: DAY }
+  ], inventoryLayers: [{ ...L1 }, { ...L2 }], representativeReturns: [], payments: [], stockMovements: [],
   openingInventoryDocs: [], openingInventoryAdjustments: [], auditLogs: [], trialStart: DAY,
   settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
   license: { activated: false, type: 'trial', machineId: '' }

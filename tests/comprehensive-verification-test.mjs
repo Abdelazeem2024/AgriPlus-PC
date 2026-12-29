@@ -280,7 +280,7 @@ try {
     };
     // AG-P2-20 (ب): رقم مكرر في ملف الاستيراد لم يبقَ رفضاً — كل صف يُكتب وكل رقم يعود، والصف المتصادم
     // وحده يأخذ أول رقم فائض، والتقرير يسمّي الرقم الذي كان والذي أُخذ والصف الذي أبقى الرقم.
-    const impRes = dbMod.importJson(JSON.stringify(importPayload));
+    const impRes = dbMod.importJson(JSON.stringify(importPayload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
     assert.strictEqual(impRes.success, true, 'الاستيراد رفض ملفاً فيه رقم مكرر: ' + (impRes.error || ''));
     const dupGroup = (impRes.duplicateNumbers || []).find((d) => d.number === 'INV-55');
     assert.ok(dupGroup && dupGroup.rows.length === 2, 'التقرير لم يسمِّ الصفين اللذين يحملان INV-55: ' + JSON.stringify(impRes.duplicateNumbers));
@@ -292,7 +292,7 @@ try {
     assert.deepStrictEqual(storedNumbers, ['INV-55', numberCorrection.took].sort(), 'الصفوف المخزَّنة ليست الصفين برقميهما: ' + JSON.stringify(storedNumbers));
     assert.strictEqual(dbMod.verifyProfitPassword('secret-999').valid, true);
     const cleanPayload = { ...legacyExported, invoices: [importPayload.invoices[0]] };
-    const cleanRes = dbMod.importJson(JSON.stringify(cleanPayload));
+    const cleanRes = dbMod.importJson(JSON.stringify(cleanPayload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
     assert.strictEqual(cleanRes.success, true, 'الاستيراد السليم فشل: ' + (cleanRes.error || ''));
     assert.strictEqual(dbMod.verifyProfitPassword('secret-999').valid, true);
 

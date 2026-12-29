@@ -52,7 +52,7 @@ await test('N-01) تحصيل قديم مربوط بفاتورة الملف بي�
   assert.equal(db.saveAllData(basePayload(), { replaceAll: true }).success, true);
   assert.equal(orphanCollections(db), 0, 'قاعدة البداية فيها صف يتيم أصلاً');
 
-  const res = db.importJson(JSON.stringify(importPayload()));
+  const res = db.importJson(JSON.stringify(importPayload()), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   const orphansAfter = orphanCollections(db);
   console.log('       القياس: استيراد ناجح = ' + (res && res.success ? 1 : 0) + '  ·  صفوف يتيمة بعد الاستيراد = ' + orphansAfter + '  (المطلوب 0)');
 
@@ -65,7 +65,7 @@ await test('N-01ب) الرفض قبل أي كتابة: الفواتير والت
   const { db } = loadDbModule({ tag: 'n01b' });
   assert.equal(db.saveAllData(basePayload(), { replaceAll: true }).success, true);
   const before = db.loadAllData();
-  db.importJson(JSON.stringify(importPayload()));
+  db.importJson(JSON.stringify(importPayload()), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   const after = db.loadAllData();
   assert.equal(after.invoices.length, before.invoices.length, 'عدد الفواتير اتغيّر رغم الرفض');
   assert.equal(after.collections.length, before.collections.length, 'عدد التحصيلات اتغيّر رغم الرفض');
@@ -78,7 +78,7 @@ await test('M-01) نتيجة الاستيراد تحمل مقارنة الأعد
   const payload = importPayload();
   // ملف كامل بلا صفوف يتيمة: التحصيلات جاية معاه ومربوطة بفاتورته
   payload.collections = [{ ...basePayload().collections[0], invoiceId: 'i-new' }];
-  const res = db.importJson(JSON.stringify(payload));
+  const res = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(res.success, true, 'الاستيراد فشل: ' + JSON.stringify(res.error || res.message));
   const cmp = res.rowComparison;
   assert.ok(Array.isArray(cmp) && cmp.length > 0, 'النتيجة مفيهاش مقارنة أعداد (rowComparison)');

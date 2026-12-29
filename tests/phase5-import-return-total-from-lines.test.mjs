@@ -39,7 +39,7 @@ console.log('\n=== إجمالي المرتجع من سطوره عند الاست
 // التست بيكتب القاعدة مباشرة قبل الاستيراد ⇒ الختم بيتغيّر، والاستيراد بيرفض التعديل الخارجي (صح).
 // إعادة ختم من باب المنتج قبل القياس عشان نقيس الاستيراد مش الختم.
 try { db.resignDbSeal(db.initDatabase()); } catch { /* ignore */ }
-const res = db.importJson(JSON.stringify(payload));
+const res = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 
 test('٠) الاستيراد نجح', () => {
   assert.equal(res.success, true, 'الاستيراد فشل: ' + (res.error || res.message));

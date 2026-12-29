@@ -76,7 +76,7 @@ test('تصدير كامل يحمل هاش الاسترداد حرفيًا وال
   assert.equal(db.exportJsonToFile(san, { mode: 'sanitized' }).success, true);
   assert.ok(!fs.readFileSync(san, 'utf8').includes('profit_recovery_hash'));
   const hashBefore = meta('profit_recovery_hash');
-  assert.equal(db.importJsonFromFile(full, { destructiveConfirmed: true }).success, true);
+  assert.equal(db.importJsonFromFile(full, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, destructiveConfirmed: true }).success, true);
   assert.equal(meta('profit_recovery_hash'), hashBefore);
   const res = db.resetProfitPasswordWithRecoveryCode(code1, 'after-import-1');
   assert.equal(res.success, true, JSON.stringify(res));
@@ -88,6 +88,16 @@ test('كود المطوّر اليومي: صحيح اليوم، خطأ غيره�
   const today = db.deriveDeveloperDailyCode(fmt(new Date()));
   const otherDay = db.deriveDeveloperDailyCode('2030-01-15');
   assert.notEqual(today, otherDay);
+  // 1.7.56 بقرار المالك: ثابت يليه مباشرة (اليوم+الشهر+٥) رقمان فقط، بلا شرطة وبلا حرف تحقق ولا مولّد
+  const nowD = new Date();
+  const daily = String(nowD.getDate() + (nowD.getMonth() + 1) + 5).padStart(2, '0');
+  assert.match(today, /^[0-9A-Z]{6}\d{2}$/, 'شكل الكود اليومي ليس ثابتًا يليه رقمان بلا شرطة: ' + today);
+  assert.equal(today.slice(6), daily, 'الجزء اليومي ليس اليوم+الشهر+٥');
+  assert.equal(db.deriveDeveloperDailyCode('2026-12-28').slice(6), '45');
+  assert.equal(db.deriveDeveloperDailyCode('2026-01-01').slice(6), '07');
+  // الصيغة القديمة بحرف تحقق (٣ خانات بعد الشرطة) لا تفتح
+  assert.equal(db.resetProfitPasswordWithDeveloperCode(today + '6', 'dev-reset-123').success, false);
+  assert.equal(db.resetProfitPasswordWithDeveloperCode(today.slice(0, 6) + '-' + today.slice(6), 'dev-reset-123').success, false, 'الصيغة بشرطة فتحت');
   assert.equal(db.resetProfitPasswordWithDeveloperCode(otherDay, 'dev-reset-123').success, false);
   assert.equal(db.resetProfitPasswordWithDeveloperCode('00000-00000-0', 'dev-reset-123').success, false);
   const res = db.resetProfitPasswordWithDeveloperCode(today, 'dev-reset-123');
@@ -141,7 +151,7 @@ test('محاكاة ٢٠ تاريخًا: الصحيح يفتح والخاطئ/ا�
     blocked++;
   });
   assert.equal(opens, 20); assert.equal(blocked, 40);
-  console.log('     محاكاة التواريخ: ٢٠ فتح صحيح · ٤٠ رفض (خاطئ/مكرر)');
+  console.log('     محاكاة التواريخ: ٢٠ فتح صحيح · ٤٠ رفض (خاطئ/مكرر) · الشكل ثابت يليه رقمان بلا شرطة وبلا حرف تحقق');
 });
 
 console.log(`\nالنتيجة: ${passed} ناجح · ${failed} فاشل`);

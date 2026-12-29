@@ -286,7 +286,7 @@ function AppRoutes() {
           <Route path="/profits" element={<ItemsGate label="الأرباح"><Profits /></ItemsGate>} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/sync" element={<Sync />} />
-          <Route path="/customer-returns" element={<ItemsGate label="مرتجعات العملاء"><CustomerReturns /></ItemsGate>} />
+          <Route path="/customer-returns" element={<CustomerReturns />} />
           <Route path="/invoices/:id/edit" element={<ItemsGate label="تعديل الفاتورة" scope="invoice"><SavingGate><EditInvoice /></SavingGate></ItemsGate>} />
           <Route path="/rep-payments" element={<RepPayments />} />
           <Route path="/stock-receipts" element={<StockReceipts />} />

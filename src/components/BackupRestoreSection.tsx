@@ -1,3 +1,4 @@
+import { toAmount } from '../lib/amounts';
 import { useWriteForm } from '../lib/useWriteForm';
 import { useState, useEffect, useCallback } from 'react';
 import {
@@ -344,6 +345,14 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
       acceptFutureDates = true;
     }
     if (preDateReport.ancient.length > 0) appAlert(ancientDatesWarning(preDateReport));
+    let sanitizedRestore = false;
+    // U02: أرشيف منقّح — تحذير مسمّى قبل الكتابة ونسخة أمان محفوظة.
+    if (inspectPreview.manifest?.exportMode === 'sanitized' || inspectPreview.exportMode === 'sanitized') {
+      const okSan = appConfirm('النسخة دي «منقّحة للمشاركة» — منزوعة التكلفة والأسرار، مش نسخة كاملة. استعادتها فوق بياناتك هتخلي التكلفة والأرباح وتقييم المخزون «غير معروفة» بدل أرقامها الحالية. هنعمل نسخة أمان من بياناتك الحالية قبل الكتابة ونحتفظ بيها.\n\nأكمل الاستعادة؟');
+      if (!okSan) return;
+      setConfirmSafetyBackup(true);
+      sanitizedRestore = true;
+    }
     setBusy(true);
     setProgressInfo({ progress: 10, message: 'جارٍ بدء الاستعادة الذرية الآمنة...' });
     try {
@@ -351,7 +360,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
         filePath: inspectPreview.filePath,
         password: inspectPasswordUsed,
         ownArchiveConfirmed: !!inspectPreview.ownArchiveConfirmed,
-        backupBeforeRestore: confirmSafetyBackup,
+        backupBeforeRestore: confirmSafetyBackup || sanitizedRestore,
         currentUiPreferences: uiPreferencesPayload(),
         dateDecisions: { acceptFuture: acceptFutureDates, dropInvalid: true }
       });
@@ -361,7 +370,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
         res = await api.backupRestoreArchive({
           filePath: inspectPreview.filePath, password: inspectPasswordUsed,
           ownArchiveConfirmed: !!inspectPreview.ownArchiveConfirmed, openWallConfirmed: true,
-          backupBeforeRestore: confirmSafetyBackup, currentUiPreferences: uiPreferencesPayload(),
+          backupBeforeRestore: confirmSafetyBackup || sanitizedRestore, currentUiPreferences: uiPreferencesPayload(),
           dateDecisions: { acceptFuture: acceptFutureDates, dropInvalid: true }
         });
       }
@@ -440,6 +449,70 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
       setBusy(false);
       setProgressInfo(null);
     }
+  });
+
+  // M3: استيراد JSON على سطح المكتب بالتدفق من مسار الملف (dbImportJsonFile)
+  // — بلا سقف 32MB النصي وبلا تحميل الملف كله في ذاكرة الواجهة.
+  const handleDesktopJsonImport = () => submitWrite('handleDesktopJsonImport', async () => {
+    const api = window.electronAPI as any;
+    if (!api?.dbImportJsonFile) { appAlert('استيراد JSON بالتدفق غير متاح في هذه النسخة.'); return; }
+    setBusy(true);
+    try {
+      setProgressInfo({ progress: 5, message: 'جارٍ قراءة ملف الاستيراد وفحصه...' });
+      let res = await api.dbImportJsonFile({});
+      if (res?.canceled) return;
+      // U02/U11/U12 + الحذف الواسع: كل تأكيد قبل الكتابة، والأعلام تتراكم في إعادة النداء.
+      const confirmFlags: any = {};
+      for (let round = 0; round < 4 && (res?.needsImportConfirmation || res?.needsDestructiveConfirmation); round++) {
+        if (res?.needsImportConfirmation) {
+          if (!appConfirm(res.message || res.error || 'أكمل الاستيراد؟')) return;
+          confirmFlags.sanitizedConfirmed = true;
+          confirmFlags.noFingerprintConfirmed = true;
+          confirmFlags.differencesConfirmed = true;
+        }
+        if (res?.needsDestructiveConfirmation) {
+          const lines = Array.isArray(res.removal)
+            ? res.removal.map((r: any) => `${r.label || r.table}: عندك ${r.before} وفي الملف ${r.inFile}`).join('\n')
+            : (res.error || '');
+          if (!appConfirm(`الاستيراد هيشيل صفوف موجودة عندك:\n${lines}\n\nنكمل الاستيراد؟`)) return;
+          confirmFlags.destructiveConfirmed = true;
+        }
+        res = await api.dbImportJsonFile({ filePath: res.filePath, ...confirmFlags });
+      }
+      if (false) {
+        const lines = Array.isArray(res.removal)
+          ? res.removal.map((r: any) => `${r.label || r.table}: عندك ${r.before} وفي الملف ${r.inFile}`).join('\n')
+          : (res.error || '');
+        if (!appConfirm(`الاستيراد هيشيل صفوف موجودة عندك:\n${lines}\n\nنكمل الاستيراد؟`)) return;
+        res = await api.dbImportJsonFile({ filePath: res.filePath, destructiveConfirmed: true });
+      }
+      if (!res?.success) { appAlert('فشل الاستيراد: ' + (res?.message || res?.error || 'سبب غير معروف')); return; }
+      const importWarnings = restoreWarningsNotice(res.warnings);
+      appAlert(`تم الاستيراد بنجاح\nعملاء: ${res.summary?.customers}\nأصناف: ${res.summary?.products}\nفواتير: ${res.summary?.invoices}`
+        + (importWarnings ? `\n\n${importWarnings}` : ''));
+      window.location.reload();
+    } finally { setBusy(false); setProgressInfo(null); }
+  });
+
+
+  // أرشفة السنوات القديمة: طريق بدل جدار الوضع الآمن — معاينة ثم تأكيد مسمّى.
+  const handleArchiveOldYears = () => submitWrite('handleArchiveOldYears', async () => {
+    const api: any = window.electronAPI;
+    if (!api?.dbArchiveOldYears) { appAlert('أرشفة السنوات القديمة غير متاحة في هذه النسخة.'); return; }
+    const yearText = window.prompt('أرشفة السنوات القديمة: اكتب سنة القطع (مثال 2024) — المستندات قبلها تتصدّر ملف أرشيف ثم تتشال من البرنامج، وأرصدة العملاء تفضل كما هي.');
+    if (!yearText) return;
+    const cutoffYear = Number(String(yearText).trim());
+    setBusy(true);
+    try {
+      let res = await api.dbArchiveOldYears({ cutoffYear });
+      if (res?.needsArchiveConfirmation) {
+        if (!appConfirm(res.message)) return;
+        res = await api.dbArchiveOldYears({ cutoffYear, confirmed: true });
+      }
+      if (!res?.success) { appAlert(res?.error || 'فشلت الأرشفة — لم يُحذف شيء.'); return; }
+      appAlert(res.message);
+      window.location.reload();
+    } finally { setBusy(false); }
   });
 
   // ── وضع المتصفح (Web Fallback للاستيراد JSON) ──
@@ -692,6 +765,15 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
               >
                 <Upload className="w-4 h-4" /> استعادة نسخة احتياطية (معاينة وفحص أولاً)
               </button>)}
+              {!exportOnly && (<button
+                type="button"
+                disabled={busy}
+                onClick={handleDesktopJsonImport}
+                className="flex items-center gap-2 bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 px-3.5 py-2.5 rounded-xl text-xs hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50"
+                title="يقرأ الملف بالتدفق من القرص — بلا سقف حجم عملي"
+              >
+                <Upload className="w-3.5 h-3.5" /> استيراد JSON
+              </button>)}
               <button
                 type="button"
                 disabled={busy}
@@ -701,6 +783,15 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
               >
                 <Download className="w-3.5 h-3.5" /> JSON كامل
               </button>
+              {!exportOnly && (<button
+                type="button"
+                disabled={busy}
+                onClick={handleArchiveOldYears}
+                className="flex items-center gap-2 bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200 px-3.5 py-2.5 rounded-xl text-xs hover:bg-amber-200 dark:hover:bg-amber-900 disabled:opacity-50"
+                title="تصدير السنوات القديمة ملف أرشيف ثم إزالتها من البرنامج — أرصدة العملاء كما هي"
+              >
+                <FileArchive className="w-3.5 h-3.5" /> أرشفة السنوات القديمة
+              </button>)}
               <button type="button" disabled={busy} onClick={() => handleLegacyJsonExport('sanitized')}
                 className="flex items-center gap-2 bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 px-3.5 py-2.5 rounded-xl text-xs hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50">
                 <Download className="w-3.5 h-3.5" /> JSON منقّح للمشاركة
@@ -1248,7 +1339,7 @@ export default function BackupRestoreSection({ exportOnly = false }: { exportOnl
                     ['بضاعة أول المدة', inspectPreview.tableCounts?.openingInventoryDocs, inspectPreview.currentStats?.tableCounts?.openingInventoryDocs],
                     ['المصروفات', inspectPreview.tableCounts?.expenses, inspectPreview.currentStats?.tableCounts?.expenses],
                     ['حركات المخزون والتدقيق', (inspectPreview.tableCounts?.stockMovements || 0) + (inspectPreview.tableCounts?.auditLogs || 0), (inspectPreview.currentStats?.tableCounts?.stockMovements || 0) + (inspectPreview.currentStats?.tableCounts?.auditLogs || 0)],
-                    ['إجمالي المبيعات', `${Number(inspectPreview.financialSummary?.totalInvoicesSales || 0).toLocaleString()} ج.م`, `${Number(inspectPreview.currentStats?.financialSummary?.totalInvoicesSales || 0).toLocaleString()} ج.م`],
+                    ['إجمالي المبيعات', `${toAmount(inspectPreview.financialSummary?.totalInvoicesSales).toLocaleString()} ج.م`, `${toAmount(inspectPreview.currentStats?.financialSummary?.totalInvoicesSales).toLocaleString()} ج.م`],
                     ['شعار الشركة', inspectPreview.hasLogo ? 'موجود في النسخة' : (inspectPreview.currentStats?.hasLogo ? 'غير موجود — الشعار الحالي هيتمسح' : 'غير موجود'), inspectPreview.currentStats?.hasLogo ? 'موجود' : 'غير موجود']
                   ].map(([label, incomingVal, currentVal], idx) => (
                     <tr key={idx}>

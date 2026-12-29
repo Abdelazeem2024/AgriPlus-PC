@@ -15,7 +15,7 @@ const product = { id: 'p1', name: 'صنف', tradeName: '', activeIngredient: '',
 const initialData = {
   customers: [{ id: 'c1', name: 'عميل', phone: '', address: '', region: '', notes: '', status: 'active', openingBalance: 0, createdAt: DAY, updatedAt: DAY }],
   representatives: [{ id: 'r1', name: 'مندوب', phone: '', company: '', region: '', notes: '', createdAt: DAY, updatedAt: DAY }],
-  products: [product], invoices: [], collections: [], returns: [], stockReceipts: [], inventoryLayers: [],
+  products: [product], invoices: [], collections: [], returns: [], stockReceipts: [{ id: 'rc1', representativeId: 'r1', representativeName: 'مندوب', items: [{ productId: 'p1', productName: 'صنف', quantity: 50, unitCost: 60 }], totalValue: 3000, paidAmount: 0, date: DAY, notes: '', createdAt: DAY }], inventoryLayers: [],
   representativeReturns: [], payments: [], stockMovements: [], openingInventoryDocs: [], openingInventoryAdjustments: [],
   settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
   license: { activated: false, type: 'trial', machineId: '' }, auditLogs: [], trialStart: DAY
@@ -79,7 +79,7 @@ await test('مرتجع مندوب بلا طبقة: القيمة اليدوية �
   const h = await mountAppProvider({ initialData });
   const ok = await h.ctx().addRepresentativeReturn({
     representativeId: 'r1', representativeName: 'مندوب', date: DAY, notes: '', paidAmount: 0,
-    items: [{ productId: 'p1', productName: 'صنف', quantity: 1, unitPrice: 1.005, total: 1.01 }]
+    items: [{ productId: 'p1', productName: 'صنف', quantity: 1, unitPrice: 1.005, manualUnitCost: 1.005, total: 1.01 }]
   });
   await h.settle(40);
   assert.equal(ok, true, 'قيمة يدوية بلا طبقة اترفضت: ' + JSON.stringify(h.alerts));

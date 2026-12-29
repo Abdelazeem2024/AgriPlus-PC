@@ -35,7 +35,7 @@ console.log('\n=== نسخة الأمان قبل الاستيراد ===\n');
 
 test('١) نسخة الأمان بتتعمل وفيه جداول، والاستيراد بينجح', () => {
   const { db, dbPath } = freshDb('m02ok');
-  const res = db.importJson(payload);
+  const res = db.importJson(payload, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.ok(res && res.success !== false, 'الاستيراد فشل في الحالة السليمة: ' + JSON.stringify(res).slice(0, 160));
   // PC-031 (قرار ١٤ ديسمبر، النسخة النهائية): النسخة المؤقتة بتتمسح بعد نجاح الاستيراد —
   // فالحارس بقى يقيس **الأثر**: مفيش نسخة قاعدة خام تفضل على القرص بعد النجاح، وسلامة النسخة
@@ -52,7 +52,7 @@ test('٢) لو النسخة ما اتقدرتش تتعمل ⇒ الاستيرا�
   // نمنع الكتابة: نخلي مكان المجلد **ملف** — النسخ بيفشل
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
   fs.writeFileSync(dir, 'مش مجلد');
-  const res = db.importJson(payload);
+  const res = db.importJson(payload, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(res && res.success, false, 'الاستيراد اتم وهو مالوش نسخة أمان: ' + JSON.stringify(res).slice(0, 200));
   assert.match(String(res.message || res.error || ''), /نسخة أمان/, 'الرسالة مش بتقول السبب: ' + (res.message || res.error));
   assert.equal(db.loadAllData().invoices.length, before, 'البيانات اتغيّرت والنسخة فشلت');

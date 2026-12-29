@@ -195,7 +195,7 @@ await test('1. Historical stockMovements (1200+) & auditLogs (650+) are never tr
     // tip30-تجربة: تجربة سارية (بدأت من يومين) — التاريخ الثابت 2026-01-01 بقى أقدم من
     // ٣٠ يوماً، فالحفظ كان بيُرفض بحالة `expired`. التست ده عن التصلّب مش عن الترخيص.
     trialStart: new Date(Date.now() - 2 * 86400000).toISOString()
-  }));
+  }), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 
   // محاكاة حفظ دوري من الواجهة يحتوي فقط على آخر 200 حركة وآخر 50 سجل تدقيق
   const current = dbMod.loadAllData();

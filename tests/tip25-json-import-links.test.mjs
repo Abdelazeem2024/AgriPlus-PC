@@ -84,7 +84,7 @@ const receiptFor = (representativeId) => ({
 // ── 1. زر الاستيراد: فاتورة لعميل مش موجود في الملف ──
 await test('importJson refuses an invoice whose customer is missing, before writing anything', () => {
   const before = dbMod.loadAllData().invoices.length;
-  const res = dbMod.importJson(JSON.stringify(payload({ invoices: [invoiceFor('ghost')] })));
+  const res = dbMod.importJson(JSON.stringify(payload({ invoices: [invoiceFor('ghost')] })), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   console.log('      الرسالة:', String(res.message || res.error || '').slice(0, 200));
   assert.equal(res.success, false, 'الاستيراد نجح على فاتورة بلا عميل');
   const msg = String(res.message || res.error || '');
@@ -96,7 +96,7 @@ await test('importJson refuses an invoice whose customer is missing, before writ
 
 // ── 2. زر الاستيراد: استلام بلا مندوب ──
 await test('importJson names the unassigned receipt in its warnings', () => {
-  const res = dbMod.importJson(JSON.stringify(payload({ stockReceipts: [receiptFor('')] })));
+  const res = dbMod.importJson(JSON.stringify(payload({ stockReceipts: [receiptFor('')] })), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(res.success, true, String(res.message || ''));
   const w = (res.warnings || []).join(' | ');
   console.log('      التحذيرات:', w.slice(0, 220));
@@ -106,7 +106,7 @@ await test('importJson names the unassigned receipt in its warnings', () => {
 
 // ── 3. زر الاستيراد: استلام لمندوب محذوف ──
 await test('importJson clears an orphan representative link and names it', () => {
-  const res = dbMod.importJson(JSON.stringify(payload({ stockReceipts: [receiptFor('ghost')] })));
+  const res = dbMod.importJson(JSON.stringify(payload({ stockReceipts: [receiptFor('ghost')] })), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(res.success, true, String(res.message || ''));
   const w = (res.warnings || []).join(' | ');
   console.log('      التحذيرات:', w.slice(0, 220));

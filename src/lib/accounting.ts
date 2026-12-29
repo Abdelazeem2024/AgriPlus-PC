@@ -13,6 +13,7 @@ import { generateId, roundMoney, todayLocalDate, formatMoney } from './utils';
 import { readOpeningLineCost } from './lineCost';
 import { toAmount, sumAmounts, isAmountUnreadable, isAmountMissing } from './amounts';
 import { liveReturns, cashKeptByCustomer, cashKeptOf } from './returnCancel';
+import { totalExpenses } from './expenses';
 
 export interface AccountingDataSlice {
   customers: Customer[];
@@ -729,7 +730,10 @@ export function splitLineCostParts(item: any, kind: 'sale' | 'return'): LineCost
   if (!item || !(qty > 0)) { out.allUnknown = true; out.hasUnknown = true; return out; }
   const EPS = 0.000001;
   const addPart = (partQty: number, unitCost: number | null, unknown: boolean, estimated: boolean) => {
-    const q = Math.max(0, Math.min(partQty, qty));
+    // N4: تكلفة السطر المركّب = Σ(كمية الجزء × تكلفته) بسقف كمية السطر كلها —
+    // سقف كل جزء وحده كان يسمح لمجموع الأجزاء بتجاوز كمية السطر فيتضخم الربح/التكلفة.
+    const remaining = Math.max(0, qty - (out.knownQty + out.unknownQty + out.estimatedQty));
+    const q = Math.max(0, Math.min(partQty, remaining));
     if (!(q > EPS)) return;
     if (unknown || unitCost === null || !(unitCost > 0)) { out.unknownQty += q; return; }
     if (estimated) { out.estimatedQty += q; out.estimatedCost += q * unitCost; return; }
@@ -1307,6 +1311,77 @@ export function documentMismatchNoteText(mismatches: DocumentTotalMismatch[]): s
   return `اختلاف إجمالي مستند (${mismatches.length}) — الرقم المعروض على الإجمالي المخزَّن، راجع المستند: ${rows.join(' · ')}`;
 }
 // M28: تحصيلات غير مقروءة معدودة ومسمّاة، والإجمالي جزئي صراحة.
+
+/**
+ * 1.7.56: «خزنة اليوم» بتعريفات المبالغ الموحدة نفسها — كانت تجمع
+ * Number(amount)||0 خاماً: تحصيل «150-200» يختفي صفراً، ومصروف سالب
+ * يرفع الصافي، ودفعة مندوب غير مقروءة تسقط بصمت. الآن كل مكوّن يقرأ
+ * بقارئه الموحد (تحصيل/مرتجع/مصروفات totalExpenses/دفعات)، وغير
+ * المقروء أو السالب يُستبعد ويُعدّ ويُسمّى، والصافي من المقروء فقط.
+ */
+export function cashTodaySummary(data: any, today: string): {
+  collections: number; refunds: number; expenses: number; repPayments: number; net: number;
+  excluded: Array<{ label: string; count: number; names: string[] }>;
+} {
+  const day = String(today || '').slice(0, 10);
+  const onDay = (r: any) => String(r?.date || '').slice(0, 10) === day;
+  const excluded: Array<{ label: string; count: number; names: string[] }> = [];
+  const note = (label: string, names: string[]) => {
+    if (names.length) excluded.push({ label, count: names.length, names: names.slice(0, 5) });
+  };
+  const badMoney = (raw: unknown) => isAmountMissing(raw) || isAmountUnreadable(raw) || !(toAmount(raw) >= 0);
+
+  const colNames: string[] = [];
+  let collections = 0;
+  for (const c of (data?.collections || []).filter(onDay)) {
+    if (badMoney(c?.amount)) { colNames.push(`تحصيل ${c?.customerName || ''} «${String(c?.amount ?? '')}»`.trim()); continue; }
+    collections += toAmount(c.amount);
+  }
+  note('تحصيلات', colNames);
+
+  const refNames: string[] = [];
+  let refunds = 0;
+  for (const r of (liveReturns(data?.returns || []) as any[]).filter(onDay)) {
+    const refundRaw = (r as any)?.refundAmount;
+    if (returnHasUnreadableAmount(r) || (refundRaw !== undefined && refundRaw !== null && String(refundRaw).trim() !== '' && badMoney(refundRaw))) {
+      refNames.push(`مرتجع ${r?.customerName || r?.number || r?.id || ''}`.trim()); continue;
+    }
+    refunds += toAmount(refundRaw);
+  }
+  for (const r of (data?.returns || []).filter((x: any) => String(x?.cancelledAt || '').slice(0, 10) === day)) {
+    const kept = cashKeptOf(r);
+    if (kept > 0) { refunds += kept; continue; }
+    const raw = (r as any)?.cashNotReturned;
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '' && String(raw).trim() !== '0' && badMoney(raw)) {
+      refNames.push(`كاش لم يُرَد ${r?.customerName || ''} «${String(raw)}»`.trim());
+    }
+  }
+  note('مستردات', refNames);
+
+  const exp = totalExpenses(data?.expenses || [], day, day);
+  const expNames = (data?.expenses || []).filter(onDay)
+    .filter((e: any) => isAmountUnreadable(e?.amount) || !(toAmount(e?.amount) >= 0))
+    .map((e: any) => `مصروف ${e?.category || ''} «${String(e?.amount ?? '')}»`.trim());
+  if (exp.unreadable > expNames.length) expNames.push(`${exp.unreadable - expNames.length} مصروف بتاريخ/مبلغ غير صالح`);
+  note('مصروفات', expNames);
+
+  const payNames: string[] = [];
+  let repPayments = 0;
+  for (const pay of (data?.payments || []).filter(onDay)) {
+    if (badMoney(pay?.amount)) { payNames.push(`دفعة ${pay?.representativeName || ''} «${String(pay?.amount ?? '')}»`.trim()); continue; }
+    repPayments += toAmount(pay.amount);
+  }
+  note('دفعات مندوبين', payNames);
+
+  collections = roundMoney(collections); refunds = roundMoney(refunds);
+  repPayments = roundMoney(repPayments);
+  return {
+    collections, refunds, expenses: exp.total, repPayments,
+    net: roundMoney(collections - refunds - exp.total - repPayments),
+    excluded
+  };
+}
+
 export function unreadableCollections(collections: any[]): { count: number; names: string[] } {
   const bad = (collections || []).filter((c) => c && isAmountUnreadable(c.amount));
   return { count: bad.length, names: bad.slice(0, 5).map((c) => `تحصيل ${c.date || ''} «${String(c.amount)}»`) };
@@ -1962,6 +2037,97 @@ export function consumeFifoLayers(
 }
 
 /**
+ * 1.7.56 (تسوية عجز مختلط): بيع ٨ (٥×١٠٠ من طبقة + عجز ٣) ثم استلام/دفعة
+ * افتتاحية ١٠×١٢٠ — التكلفة الصح ٥×١٠٠+٣×١٢٠=٨٦٠ والربح ٢٤٠٠−٨٦٠=١٥٤٠
+ * والمجهول صفر. قفل وسم العجز وحده كان يترك `consumedLayers` على ٥ فقط،
+ * فيقرأ `splitLineCostParts` الباقي ٣ مجهولاً رغم أن تكلفته وصلت فعلاً.
+ * الحكم الموحد لكل باب دخول مخزون (استلام/أول مدة/تسوية): الجزء المسدد
+ * يُضاف إلى `consumedLayers` بهوية طبقته، الأقدم فاتورةً أولاً، وتُعاد
+ * كتابة الوسوم من الأجزاء نفسها — لا من متوسط يبتلع جزءاً.
+ */
+export function settleShortfallParts<T extends { id?: string; date?: string; createdAt?: string; items?: any[] }>(
+  invoices: T[],
+  productId: string,
+  settledParts: ConsumedLayerPart[]
+): { invoices: T[]; settledQty: number } {
+  const queue = (settledParts || [])
+    .filter(p => p && String(p.productId) === String(productId) && toAmount(p.quantity) > 0.000001)
+    .map(p => ({ ...p, quantity: roundQty4(toAmount(p.quantity)) }));
+  if (!queue.length) return { invoices, settledQty: 0 };
+  const order = [...(invoices || [])]
+    .filter(inv => (inv.items || []).some((it: any) => String(it?.productId) === String(productId) && toAmount(it?.stockShortfall) > 0.000001))
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))
+      || String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+      || String(a.id || '').localeCompare(String(b.id || '')))
+    .map(inv => String(inv.id));
+  const rank = new Map(order.map((id, i) => [id, i]));
+  let settledQty = 0;
+  const takeParts = (need: number): ConsumedLayerPart[] => {
+    const out: ConsumedLayerPart[] = [];
+    let left = need;
+    while (left > 0.000001 && queue.length) {
+      const head = queue[0];
+      const take = Math.min(head.quantity, left);
+      out.push({ ...head, quantity: roundQty4(take) });
+      head.quantity = roundQty4(head.quantity - take);
+      if (!(head.quantity > 0.000001)) queue.shift();
+      left = roundQty4(left - take);
+      settledQty = roundQty4(settledQty + take);
+    }
+    return out;
+  };
+  // التوزيع بترتيب الأقدمية، والإخراج بترتيب القائمة الأصلي.
+  const byId = new Map<string, T>();
+  for (const inv of [...(invoices || [])].sort((a, b) => (rank.get(String(a.id)) ?? 9999) - (rank.get(String(b.id)) ?? 9999))) {
+    if (!rank.has(String(inv.id)) || !queue.length) { byId.set(String(inv.id), inv); continue; }
+    const items = (inv.items || []).map((it: any) => {
+      if (!queue.length || String(it?.productId) !== String(productId)) return it;
+      const sh = toAmount(it?.stockShortfall);
+      if (!(sh > 0.000001)) return it;
+      const parts = takeParts(sh);
+      if (!parts.length) return it;
+      const taken = parts.reduce((s, p) => s + p.quantity, 0);
+      const rest = roundQty4(Math.max(0, sh - taken));
+      const merged: any[] = [...(Array.isArray(it.consumedLayers) ? it.consumedLayers : [])];
+      for (const part of parts) {
+        const at = merged.findIndex((p: any) => String(p?.layerId || '') === String(part.layerId)
+          && toAmount(p?.unitCost) === toAmount(part.unitCost)
+          && (p?.costUnknown === true) === (part.costUnknown === true)
+          && !(p as any)?.futureStock);
+        if (at >= 0) merged[at] = { ...merged[at], quantity: roundQty4(toAmount(merged[at].quantity) + part.quantity) };
+        else merged.push(part);
+      }
+      const qty = Math.max(0, toAmount(it.quantity));
+      const knownParts = merged.filter((p: any) => p?.costUnknown !== true && !(p as any)?.futureStock && toAmount(p?.unitCost) > 0);
+      const knownQty = knownParts.reduce((s: number, p: any) => s + toAmount(p.quantity), 0);
+      const knownValue = knownParts.reduce((s: number, p: any) => s + toAmount(p.quantity) * toAmount(p.unitCost), 0);
+      const unknownPartsQty = merged
+        .filter((p: any) => p?.costUnknown === true || (p as any)?.futureStock === true || !(toAmount(p?.unitCost) > 0))
+        .reduce((s: number, p: any) => s + toAmount(p.quantity), 0);
+      const settledKnown = parts.filter(p => p.costUnknown !== true && toAmount(p.unitCost) > 0);
+      const settledAvg = settledKnown.length
+        ? settledKnown.reduce((s, p) => s + p.quantity * toAmount(p.unitCost), 0)
+          / settledKnown.reduce((s, p) => s + p.quantity, 0)
+        : 0;
+      const unknownQty = roundQty4(rest + unknownPartsQty);
+      const { stockShortfall: _sh, ...others } = it;
+      return {
+        ...others,
+        consumedLayers: merged,
+        ...(qty > 0 ? { costAtSale: Math.round(((knownValue + rest * settledAvg) / qty) * 10000) / 10000 } : {}),
+        ...(rest > 0.000001 ? { stockShortfall: rest } : {}),
+        ...(unknownQty > 0.000001 || knownQty < qty - 0.000001
+          ? { costUnknown: true, unknownQty: Math.max(unknownQty, roundQty4(qty - knownQty)) }
+          : { costUnknown: undefined, unknownQty: undefined }),
+        ...(rest > 0.000001 ? { costEstimated: true } : { costEstimated: undefined })
+      };
+    });
+    byId.set(String(inv.id), { ...inv, items });
+  }
+  return { invoices: (invoices || []).map(inv => byId.get(String(inv.id)) || inv), settledQty };
+}
+
+/**
  * AG-P2-M81 (حكم المراجع): تكلفة الكمية الراجعة هي تكلفة سطرها وقت البيع (`costAtSale`) وحدها،
  * بتاريخ الطبقة الأصلية. سعر البيع ليس تكلفة، وسعر شراء اليوم يعيد تقييم تاريخ، ومتوسط الطبقات
  * تكلفة بضاعة أخرى. المفقود أو غير المقروء = مجهول: الكمية ترجع، والقيمة لا تُختلق.
@@ -2026,8 +2192,12 @@ export function restoreConsumedLayers(
   layers: InventoryLayer[],
   parts: ConsumedLayerPart[] | undefined,
   receiptId: string,
-  maxQuantity = Number.POSITIVE_INFINITY
+  maxQuantity = Number.POSITIVE_INFINITY,
+  fallbackProductId = ''
 ): { layers: InventoryLayer[]; restored: number } {
+  // 1.7.58: جزء قديم بلا productId (عيب مرتجع المندوب) يأخذ صنف سطره من المستدعي،
+  // وطبقة متضررة productId='undefined' تُرمَّم في مكانها بدل إنشاء معرّف مكرر.
+  const validPid = (v: any) => { const t = String(v ?? '').trim(); return t && t !== 'undefined' && t !== 'null' ? t : ''; };
   const out = (layers || []).map(l => ({ ...l }));
   const list = Array.isArray(parts) ? parts : [];
   const total = list.reduce((s, p) => s + toAmount(p && p.quantity), 0);
@@ -2038,7 +2208,31 @@ export function restoreConsumedLayers(
     if (!(budget > 0)) break;
     const take = Math.min(toAmount(part.quantity), budget);
     if (!(take > 0)) continue;
-    const existing = out.find(l => String(l.id) === String(part.layerId) && String(l.productId) === String(part.productId));
+    const partAvail = String((part as any).availableFrom || '').slice(0, 10);
+    const partProductId = validPid(fallbackProductId) || validPid((part as any).productId); // صنف السطر سلطة
+    const sameId = out.filter(l => String(l.id) === String(part.layerId));
+    let existingFound = sameId.find(l => validPid(l.productId) === partProductId && partProductId !== '')
+      || sameId.find(l => !validPid(l.productId));
+    if (existingFound && !validPid(existingFound.productId) && partProductId) existingFound.productId = partProductId;
+    // دمج صفوف متضررة مكررة بنفس الهوية والصنف والتكلفة والاستلام والتاريخ قبل الإضافة.
+    if (existingFound) {
+      for (let i = out.length - 1; i >= 0; i--) {
+        const dup: any = out[i];
+        if (dup === existingFound || String(dup.id) !== String(part.layerId)) continue;
+        if ((validPid(dup.productId) || partProductId) !== partProductId) continue;
+        if (toAmount(dup.unitCost) !== toAmount(part.unitCost)) continue;
+        if (String(dup.receiptId || '') !== String((part as any).receiptId || dup.receiptId || '')) continue;
+        existingFound.quantity = Math.round((toAmount(existingFound.quantity) + toAmount(dup.quantity)) * 10000) / 10000;
+        if (dup.costUnknown === true) (existingFound as any).costUnknown = true;
+        out.splice(i, 1);
+      }
+    }
+    // U01 وجه الدمج: كمية متاحة من تاريخ لاحق لا تندمج في طبقة متاحة قبله،
+    // وإلا صارت متاحة قبل رجوعها. تُفصل طبقة بنفس الهوية والتكلفة وتاريخ الإتاحة.
+    const existingAvail = existingFound ? String((existingFound as any).availableFrom || existingFound.date || '').slice(0, 10) : '';
+    const existing = existingFound && (!partAvail || existingAvail === partAvail)
+      && ((existingFound as any).costUnknown === true) === (part.costUnknown === true)
+      && Math.abs(toAmount(existingFound.unitCost) - toAmount(part.unitCost)) < 0.000001 ? existingFound : undefined;
     if (existing) {
       existing.quantity = Math.round((toAmount(existing.quantity) + take) * 10000) / 10000;
       if (part.costUnknown && (existing as any).costUnknown !== true) {
@@ -2046,14 +2240,15 @@ export function restoreConsumedLayers(
       }
     } else {
       out.push({
-        id: String(part.layerId) || generateId(),
-        productId: String(part.productId),
+        id: (existingFound && partAvail) || sameId.length > 0 ? generateId() : (String(part.layerId) || generateId()),
+        productId: partProductId,
         quantity: take,
         unitCost: toAmount(part.unitCost),
         ...(part.costUnknown ? { costUnknown: true } : {}),
         // هوية الاستلام الأصلية للجزء أولاً — `receiptId` الممرَّر بديل احتياطي للأجزاء القديمة.
         receiptId: String((part as any).receiptId || receiptId || ''),
         date: String(part.date || ''),
+        ...(partAvail ? { availableFrom: partAvail } : {}),
         ...(typeof part.seq === 'number' ? { seq: part.seq } : {}),
         createdAt: new Date().toISOString()
       } as InventoryLayer);
@@ -2750,7 +2945,8 @@ export function reallocateProductFifo(params: {
       const qty = toAmount((l as any)?.quantity);
       if (!(qty > 0)) continue;
       addIn(String((l as any)?.date || ''), -0.9, rawRid || String((l as any)?.id || ''), qty, cost,
-        (l as any)?.costUnknown === true || !(cost > 0), 'x' + String((l as any)?.id || ''), String((l as any)?.createdAt || ''));
+        (l as any)?.costUnknown === true || !(cost > 0), 'x' + String((l as any)?.id || ''), String((l as any)?.createdAt || ''), undefined,
+        (l as any)?.availableFrom ? String((l as any).availableFrom).slice(0, 10) : undefined);
     }
   }
   // R-016: نفس اليوم بترتيب الإنشاء الحقيقي لا أبجديًا بالمعرّف.

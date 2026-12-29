@@ -700,7 +700,8 @@ await test('9. Auto-backup scheduler respects daily/weekly windows, blocks insta
     backupBeforeRestore: true,
     backupBeforeMigrate: true
   }, TEST_USER_DATA);
-  assert.equal(backupMod.setAutoBackupPassword('shop-pass-1', true, TEST_USER_DATA).success, true);
+  // 1.7.56 M4: كلمة النسخ التلقائي هي كلمة سر البرنامج الحالية نفسها
+  assert.equal(backupMod.setAutoBackupPassword('secret-profit-pass', true, TEST_USER_DATA).success, true);
 
   for (let i = 0; i < 8; i++) {
     const fakeNow = new Date(2026, 11, 1 + i, 12, 0, i);

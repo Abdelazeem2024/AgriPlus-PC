@@ -163,7 +163,7 @@ await test('استلام لصنف سعره المخزَّن «1,250»: بيتح�
 // فبقى يقيس القرار النافذ: السؤال بيسمّي الصنف، والمستند بيتحفظ موسوم، والرسالة بتقول الأثر.
 await test('مرتجع مندوب بلا قيمة: لا يُحفظ حتى تُدخل يدويًا، والرفض يسمّي الصنف', async () => {
   const legacy2 = { ...legacyProduct, purchasePrice: 'غير محدد' };
-  const h = await mountAppProvider({ bundlePath, initialData: { ...initialData(), products: [legacy2] } });
+  const h = await mountAppProvider({ bundlePath, initialData: { ...initialData(), products: [legacy2], stockReceipts: [{ id: 'rc1', representativeId: 'r1', representativeName: 'مندوب', items: [{ productId: 'p2', productName: 'سماد ورقي', quantity: 5, unitCost: 0 }], totalValue: 0, paidAmount: 0, date: DAY, notes: '', createdAt: DAY }] } });
   await h.settle(100);
   let ok;
   try {

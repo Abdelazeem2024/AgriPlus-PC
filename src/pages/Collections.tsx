@@ -60,12 +60,12 @@ export default function Collections() {
     const dateRead = readPaymentDate(date);
     if (!dateRead.ok) { appAlert(dateRead.message); return; }
     // ١٢ ديسمبر (قارئ B): تحصيل أكبر من المستحق ما بيتحفظش بصامت — بيتقال بالرقمين.
-    if (!invoiceId && !appConfirm(`التحصيل ده مش مربوط بفاتورة — هيتسجل دفعة على الحساب للعميل «${customer.name}». تحب تحفظ؟`)) return;
+    // N1: سقف واحد وسؤال واحد — تأكيد تجاوز المستحق يغطي عدم الربط، لا سؤالان لنفس الحفظ.
     const overpay = collectionOverpayGate(Number(amountRead.value) || 0, getCustomerBalance(customer, data), data.settings.currency);
     if (overpay) {
       if (overpay.kind === 'alert') { appAlert(overpay.message); return; }
-      if (!appConfirm(overpay.message)) return;
-    }
+      if (!appConfirm((invoiceId ? '' : `التحصيل ده مش مربوط بفاتورة — هيتسجل دفعة على الحساب للعميل «${customer.name}».\n`) + overpay.message)) return;
+    } else if (!invoiceId && !appConfirm(`التحصيل ده مش مربوط بفاتورة — هيتسجل دفعة على الحساب للعميل «${customer.name}». تحب تحفظ؟`)) return;
     // AG-P1-13: لا تُغلق النافذة ولا تُفرَّغ الحقول إلا بعد قبول الحفظ
     const ok = await write(() => addCollection({
       customerId,

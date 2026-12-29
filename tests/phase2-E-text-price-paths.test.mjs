@@ -22,7 +22,7 @@ const product = (id) => ({
 const initialData = {
   customers: [{ id: 'c1', name: 'عميل', phone: '', address: '', region: '', notes: '', status: 'active', openingBalance: 0, createdAt: DAY, updatedAt: DAY }],
   representatives: [{ id: 'r1', name: 'مندوب', phone: '', company: '', region: '', notes: '', createdAt: DAY, updatedAt: DAY }],
-  products: [product('p1')], invoices: [], collections: [], returns: [], stockReceipts: [],
+  products: [product('p1')], invoices: [], collections: [], returns: [], stockReceipts: [{ id: 'rc1', representativeId: 'r1', representativeName: 'مندوب', items: [{ productId: 'p1', productName: 'صنف', quantity: 50, unitCost: 60 }], totalValue: 3000, paidAmount: 0, date: DAY, notes: '', createdAt: DAY }],
   inventoryLayers: [], representativeReturns: [], payments: [], stockMovements: [],
   openingInventoryDocs: [], openingInventoryAdjustments: [],
   settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },

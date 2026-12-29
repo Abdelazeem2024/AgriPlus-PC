@@ -40,7 +40,7 @@ const v = db.validateAndSanitizeImportPayload(legacy);
 const warns = (v.warnings || []).join(' | ');
 check(v.ok === true, 'legacy import rejected: ' + warns);
 check(/2 صنف بلا سعر شراء/.test(warns) && warns.includes('صنف ألف') && warns.includes('صنف باء') && !/بلا سعر شراء[^|]*صنف جيم/.test(warns), 'M34 names incomplete: ' + warns);
-const imp = db.importJson(JSON.stringify(legacy), [], {});
+const imp = db.importJson(JSON.stringify(legacy), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,});
 check(imp.success === true, 'M35 legacy import failed: ' + JSON.stringify(imp).slice(0, 200));
 const sr = db.loadAllData().stockReceipts.find(r => r.id === 'sr1');
 check(sr && Number(sr.totalValue) === 110, 'M35 totalValue not backfilled from lines: ' + sr?.totalValue);

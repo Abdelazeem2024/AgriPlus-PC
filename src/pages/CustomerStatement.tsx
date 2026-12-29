@@ -87,15 +87,15 @@ export default function CustomerStatement() {
         // PC-101 (قرار ١٤ ديسمبر): الكشف كان بيعرض الصافي ٢٥٠ بلا أي ذكر للخصم ٥٠، فاللي بيقرا
         // ما يوصلش ٣٠٠ − ٥٠. السطر بقى يقول المعادلة كاملة لما فيه خصم.
         desc: (mode === 'detailed' ? `فاتورة ${inv.number}` : `فاتورة بيع ${inv.number}`)
-          + (Number(inv.discount) > 0 && !unreadable
-            ? ` — ${formatCurrency(Number(inv.subtotal || 0))} − خصم ${formatCurrency(Number(inv.discount))} = ${formatCurrency(Number(inv.total || 0))}`
+          + (toAmount(inv.discount) > 0 && !unreadable
+            ? ` — ${formatCurrency(toAmount(inv.subtotal))} − خصم ${formatCurrency(toAmount(inv.discount))} = ${formatCurrency(toAmount(inv.total))}`
             : '')
           + (unreadable ? ' — مبلغها غير مقروء' : ''),
         debit: unreadable ? 0 : inv.total,
         credit: 0,
         detail: unreadable
           ? 'المبلغ المخزَّن غير مقروء — الصف مطبوع بنصه ولم يُحسب صفراً'
-          : (mode === 'detailed' ? `الأصناف: ${itemsDetail} | إجمالي: ${formatCurrency(Number(inv.total || 0))}` : undefined),
+          : (mode === 'detailed' ? `الأصناف: ${itemsDetail} | إجمالي: ${formatCurrency(toAmount(inv.total))}` : undefined),
         sort: inv.date + inv.createdAt,
         ...(unreadable ? { rawDebit: String(inv.total), excluded: true } : {})
       });

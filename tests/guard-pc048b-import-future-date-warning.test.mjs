@@ -50,7 +50,7 @@ payload.invoices = [{
 }];
 payload.collections = [{ id: 'k1', customerId: 'c1', customerName: 'مزارع', amount: 50, invoiceId: 'i1', date: FUTURE_DATE, notes: '', createdAt: NOW }];
 
-const res = db.importJson(JSON.stringify(payload), []);
+const res = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 console.log('  رد الاستيراد:', JSON.stringify(res).slice(0, 220));
 const warnings = (res && Array.isArray(res.warnings)) ? res.warnings : [];
 const note = warnings.find((w) => /بعد النهارده/.test(String(w))) || '';
@@ -65,7 +65,7 @@ eq('٣ب) وبيسمّي الأنواع', /فواتير/.test(note) && /تحصي
 const cleanPayload = JSON.parse(JSON.stringify(exported)); delete cleanPayload.exportMeta;
 cleanPayload.invoices = [{ ...payload.invoices[0], id: 'i2', number: 'INV-OK', date: '2026-12-01' }];
 cleanPayload.collections = [];
-const resClean = db.importJson(JSON.stringify(cleanPayload), []);
+const resClean = db.importJson(JSON.stringify(cleanPayload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 const cleanNote = ((resClean && resClean.warnings) || []).find((w) => /بعد النهارده/.test(String(w))) || '';
 eq('٤) ملف بتواريخ ماضية ⇒ مفيش تحذير مستقبلي', cleanNote, '');
 

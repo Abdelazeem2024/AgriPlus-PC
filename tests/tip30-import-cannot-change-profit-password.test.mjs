@@ -31,7 +31,7 @@ const before = stored();
 assert.ok(before && before.length > 10, 'مفيش كلمة مرور مخزَّنة للتجربة: ' + JSON.stringify(before));
 
 const fileWithPassword = JSON.stringify({ ...basePayload(), settings: { name: 'محل تاني', phone: '0111', address: 'الجيزة', logo: '', currency: 'ج.م', profitPassword: '9999' } });
-const res1 = db.importJson(fileWithPassword);
+const res1 = db.importJson(fileWithPassword, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 const after1 = stored();
 console.log('      بعد استيراد فيه كلمة مرور: نفس الهاش =', before === after1, '| تحذير =', (res1.warnings || []).find((w) => /كلمة مرور/.test(w)) ? 'مذكور' : 'مفيش');
 
@@ -49,7 +49,7 @@ test('والتحذير بيقول الحقيقة: الملف فيه كلمة م�
 test('والحمولة ما بتوصلش للحفظ وفيها الأسرار', () => {
   // لو الحقل عدّى، الحفظ هياخده — الفحص هنا على إن العمود ما اتغيّرش في الاستيراد التاني
   const fileNoPassword = JSON.stringify({ ...basePayload(), settings: { name: 'محل تالت', phone: '0222', address: 'القاهرة', logo: '', currency: 'ج.م' } });
-  const res2 = db.importJson(fileNoPassword);
+  const res2 = db.importJson(fileNoPassword, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(res2.success, true, 'الاستيراد التاني فشل');
   assert.equal(stored(), before, 'استيراد بلا كلمة مرور مسح كلمة المحل');
 });

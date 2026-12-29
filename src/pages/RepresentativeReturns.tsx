@@ -6,7 +6,7 @@ import { useState } from 'react';
 import { Plus, Search, Trash2, RotateCcw } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { getRepresentativeReturnValue } from '../lib/accounting';
-import { priceRepReturnByFifo } from '../lib/repReturnPricing';
+import { priceRepReturnByFifo, repKnownLayers } from '../lib/repReturnPricing';
 import { formatCurrency, formatDate, includesArabic, todayLocalDate, invoiceDateOnSave } from '../lib/utils';
 import { appAlert } from '../lib/dialogs';
 import SearchSelect from '../components/SearchSelect';
@@ -35,7 +35,7 @@ export default function RepresentativeReturns() {
   // فاضلة مفتوحة. لو الموظف ما لمسش الخانة، التاريخ هو يوم الحفظ.
   const [dateEdited, setDateEdited] = useState(false);
   const [notes, setNotes] = useState('');
-  const [items, setItems] = useState<{ productId: string; productName: string; quantity: number; unitPrice: number }[]>([]);
+  const [items, setItems] = useState<{ productId: string; productName: string; quantity: number; unitPrice: number; manualUnitCost: number }[]>([]);
   const [productSearch, setProductSearch] = useState('');
   const [selectedProductId, setSelectedProductId] = useState('');
   const [qty, setQty] = useState(1);
@@ -87,17 +87,17 @@ export default function RepresentativeReturns() {
     // من طبقات المخزون (PC-014) — فالسعر المعروض بيتستبدل **صامتاً** عند الحفظ. القاعدة: السعر
     // إما «تلقائي» (صفر) والسطر بيتسعّر من الطبقات ويُعرض قبل الإضافة، أو رقم مكتوب — وساعتها
     // لو مش مطابق لتكلفة الطبقات بنقوله بالنصين ونرفض، مش نستبدله في سكوته.
-    const fifoLine = priceRepReturnByFifo([{ productId: product.id, productName: product.name, quantity: qty, unitPrice: priceRead.value }], data.inventoryLayers as any);
-    const layerCost = Number(fifoLine.lines[0]?.unitPrice || 0);
     const typedPrice = Number(priceRead.value) || 0;
-    if (typedPrice > 0 && layerCost > 0 && Math.abs(typedPrice - layerCost) > 0.0001) {
-      appAlert(`سعر الوحدة المكتوب ${formatCurrency(typedPrice)} مش تكلفة طبقة المخزون ${formatCurrency(layerCost)} — المرتجع بيتسعّر من الطبقات (PC-014). سيب السعر صفر للاحتساب التلقائي، أو اكتب ${formatCurrency(layerCost)}. لم يُضف السطر.`);
+    const returnDate = invoiceDateOnSave(date, dateEdited);
+    const candidate = { productId: product.id, productName: product.name, quantity: qty, manualUnitCost: typedPrice };
+    const priced = priceRepReturnByFifo([...items, candidate] as any, repKnownLayers(data, repId, returnDate), { notAfterDate: returnDate });
+    const line = priced.lines[priced.lines.length - 1];
+    if (line.unknownQty > 0 && !(typedPrice > 0)) {
+      appAlert(`تكلفة ${line.unknownQty} وحدة من «${product.name}» غير معروفة — اكتب تكلفتها يدويًا قبل الإضافة، ولن يُحفظ المرتجع بفراغ أو صفر.`);
       return;
     }
-    // حكم المالك 2026-12-20: لا حفظ بلا قيمة — بلا تكلفة طبقة معروفة القيمة
-    // اليدوية إجبارية، والسعر المعروض في السطر قبل الحفظ هو ما سيُحفظ.
-    if (!(layerCost > 0) && !(typedPrice > 0)) {
-      appAlert('مفيش سعر طبقة معروف لهذا الصنف — اكتب سعر الوحدة يدويًا قبل الإضافة، ولن يُحفظ المرتجع بلا قيمة.');
+    if (line.unknownQty === 0 && typedPrice > 0 && Math.abs(typedPrice - line.unitPrice) > 0.0001) {
+      appAlert(profitGate.unlocked ? `التكلفة اليدوية المكتوبة ${formatCurrency(typedPrice)} مش تكلفة طبقة المخزون ${formatCurrency(line.unitPrice)} — سيبها صفر للاحتساب التلقائي. لم يُضف السطر.` : 'التكلفة اليدوية المكتوبة لا تطابق التكلفة المسجلة — سيبها صفر للاحتساب التلقائي. لم يُضف السطر.');
       return;
     }
     const alreadyAdded = items.filter(i => i.productId === product.id).reduce((s, i) => s + i.quantity, 0);
@@ -105,21 +105,7 @@ export default function RepresentativeReturns() {
       appAlert(`المخزون غير كافٍ للصنف "${product.name}". المتاح: ${product.currentStock}`);
       return;
     }
-    // السعر الفعلي للسطر = تكلفة الطبقات، أو القيمة اليدوية بلا طبقة معروفة
-    const effectivePrice = layerCost > 0 ? layerCost : typedPrice;
-    const existing = items.find(i => i.productId === product.id && i.unitPrice === effectivePrice);
-    if (existing) {
-      setItems(items.map(i => (i.productId === product.id && i.unitPrice === effectivePrice)
-        ? { ...i, quantity: i.quantity + qty }
-        : i));
-    } else {
-      setItems([...items, {
-        productId: product.id,
-        productName: product.name,
-        quantity: qty,
-        unitPrice: effectivePrice
-      }]);
-    }
+    setItems([...items, { ...candidate, unitPrice: line.unitPrice }]);
     setSelectedProductId('');
     setProductSearch('');
     setQty(1);
@@ -129,7 +115,7 @@ export default function RepresentativeReturns() {
   // tip25 (خطوة 1): نفس تعريف القائمة والكشف — الملف الواحد ما فيهوش رقمين
   // ١٥ ديسمبر (مقاس المحاكاة): المعاينة بتمشي على نفس توزيع FIFO اللي الحفظ بيمشيه — كانت
   // بتعرض (كمية × سعر مكتوب) بعد دمج السطور (٧×٢٠٠ = ١٤٠٠) والحفظ يسجّل ٩٠٠.
-  const fifoPreview = priceRepReturnByFifo(items as any, data.inventoryLayers as any);
+  const fifoPreview = priceRepReturnByFifo(items as any, repKnownLayers(data, repId, invoiceDateOnSave(date, dateEdited)), { notAfterDate: invoiceDateOnSave(date, dateEdited) });
   const totalValue = fifoPreview.total;
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -146,7 +132,7 @@ export default function RepresentativeReturns() {
       ok = await write(() => addRepresentativeReturn({
       representativeId: repId,
       representativeName: rep.name,
-      items: items.map(i => ({ productId: i.productId, productName: i.productName, quantity: i.quantity, unitPrice: i.unitPrice })),
+      items: items.map(i => ({ productId: i.productId, productName: i.productName, quantity: i.quantity, unitPrice: i.unitPrice, manualUnitCost: i.manualUnitCost })),
       totalValue,
       date: invoiceDateOnSave(date, dateEdited),
       notes
@@ -272,8 +258,8 @@ export default function RepresentativeReturns() {
                 <NumberInput value={qty} onChange={setQty} onRawText={setQtyRaw} fieldLabel="كمية الصنف المرتجع من المندوب" min={MIN_QUANTITY} placeholder="الكمية"
                   className="w-20 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center" />
                 <div>
-                  <label className="text-[11px] text-slate-400 block mb-0.5">سعر الوحدة</label>
-                  <NumberInput value={unitPrice} onChange={setUnitPrice} onRawText={setUnitPriceRaw} fieldLabel="سعر الوحدة في مرتجع المندوب" min={0} placeholder="السعر"
+                  <label className="text-[11px] text-slate-400 block mb-0.5">تكلفة يدوية (عند الحاجة)</label>
+                  <NumberInput value={unitPrice} onChange={setUnitPrice} onRawText={setUnitPriceRaw} fieldLabel="التكلفة اليدوية في مرتجع المندوب" min={0} placeholder="السعر"
                     className="w-28 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-center" />
                 </div>
                 <button type="button" onClick={addItem} className="bg-accent-bg text-white px-3 py-2 rounded-xl text-sm">

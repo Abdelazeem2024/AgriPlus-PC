@@ -59,7 +59,7 @@ check('SIM-ADV-01 حفظ متسلسل بأجيال في storage',
 // استيراد: نسخة مشفرة + وحدة مختلفة + كلمة أرباح لا تُمسح
 {
   const payload = basePayload();
-  const imp = db.importJson(JSON.stringify(payload));
+  const imp = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   check('R-027 استيراد JSON ناجح', imp.success === true, JSON.stringify(imp).slice(0, 200));
   const preDir = path.join(path.dirname(db.getDbPath()), 'pre-import-backups');
   const leftovers = fs.existsSync(preDir) ? fs.readdirSync(preDir) : [];

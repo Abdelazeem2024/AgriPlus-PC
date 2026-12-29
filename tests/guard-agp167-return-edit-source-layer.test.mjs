@@ -69,7 +69,7 @@ await new Promise((r) => setTimeout(r, 350));
 eq('١) مرتجع ١ اتحفظ', okRet, true);
 const afterCreate = layerView();
 console.log('      بعد المرتجع ١: ' + JSON.stringify(afterCreate));
-eq('٢) الوحدة رجعت لطبقة ٦٠ بتاريخ ١٢-٠١', afterCreate.find((l) => l.cost === 60), { cost: 60, qty: 4, date: '2026-12-01' });
+eq('٢) الوحدة رجعت لطبقة ٦٠ بتاريخ ١٢-٠١ (مجموع المقسوم بإتاحة المرتجع U01)', afterCreate.filter((l) => l.cost === 60 && l.date === '2026-12-01').reduce((sum, l) => sum + l.qty, 0), 4);
 eq('٣) مفيش طبقة بتاريخ المرتجع', afterCreate.some((l) => l.date === '2026-12-07'), false);
 
 const retId = (db.loadAllData().returns || [])[0].id;

@@ -8,10 +8,9 @@ import { formatCurrency, formatDate, includesArabic, todayLocalDate } from '../l
 import { appAlert } from '../lib/dialogs';
 import SearchSelect from '../components/SearchSelect';
 import NumberInput from '../components/NumberInput';
-import { readMoney, ambiguousMoneyMessage, unreadableMoneyMessage } from '../lib/amounts';
+import { readMoney, ambiguousMoneyMessage, unreadableMoneyMessage, toAmount } from '../lib/amounts';
 import { EXPENSE_CATEGORIES, expensesInPeriod, totalExpenses } from '../lib/expenses';
-import { liveReturns } from '../lib/returnCancel';
-import { cashKeptOf } from '../lib/returnCancel';
+import { cashTodaySummary } from '../lib/accounting';
 import type { Expense } from '../types';
 import { amountProblemMessage } from '../lib/fieldTexts';
 import { countPhrase } from '../lib/arabicCount';
@@ -50,24 +49,7 @@ export default function Expenses() {
   const paged = usePaged(list, search);
 
   const today = todayLocalDate();
-  const cashToday = useMemo(() => {
-    const collections = (data.collections || [])
-      .filter(c => String(c.date || '').slice(0, 10) === today)
-      .reduce((x, c) => x + (Number(c.amount) || 0), 0);
-    const refunds = liveReturns(data.returns)
-      .filter(r => String(r.date || '').slice(0, 10) === today)
-      .reduce((x, r) => x + (Number(r.refundAmount) || 0), 0);
-    const kept = (data.returns || [])
-      .filter(r => String((r as any).cancelledAt || '').slice(0, 10) === today)
-      .reduce((x, r) => x + cashKeptOf(r), 0);
-    const expenses = (data.expenses || [])
-      .filter(e => String(e.date || '').slice(0, 10) === today)
-      .reduce((x, e) => x + (Number(e.amount) || 0), 0);
-    const repPayments = (data.payments || [])
-      .filter(p => String(p.date || '').slice(0, 10) === today)
-      .reduce((x, p) => x + (Number(p.amount) || 0), 0);
-    return { collections, refunds: refunds + kept, expenses, repPayments, net: collections - refunds - kept - expenses - repPayments };
-  }, [data, today]);
+  const cashToday = useMemo(() => cashTodaySummary(data, today), [data, today]);
 
   const openNew = (addItem = false) => {
     setEditing(null); setCategory(addItem ? NEW_CATEGORY : EXPENSE_CATEGORIES[0]); setNewCategory('');
@@ -75,7 +57,7 @@ export default function Expenses() {
     setDate(todayLocalDate()); setNotes(''); setRepresentativeId(''); setShow(true);
   };
   const openEdit = (e: Expense) => {
-    setEditing(e); setCategory(e.category); setAmount(Number(e.amount) || 0); setAmountRaw(null);
+    setEditing(e); setCategory(e.category); setAmount(toAmount(e.amount)); setAmountRaw(null);
     setDate(String(e.date).slice(0, 10)); setNotes(e.notes || ''); setRepresentativeId(e.representativeId || ''); setNewCategory(''); setShow(true);
   };
 
@@ -141,6 +123,11 @@ export default function Expenses() {
           <div>دفعات مندوبين<div className="font-bold tabular-nums">{formatCurrency(cashToday.repPayments)}</div></div>
           <div>الصافي<div className="font-bold tabular-nums">{formatCurrency(cashToday.net)}</div></div>
         </div>
+        {cashToday.excluded.length > 0 && (
+          <p className="text-xs text-amber-700 dark:text-amber-300 mt-2" data-cash-today-excluded="1">
+            مستبعد من خزنة اليوم (مبلغ غير مقروء أو سالب، لم يُحسب صفراً): {cashToday.excluded.map(x => `${x.label}: ${x.names.join('، ')}`).join(' · ')}
+          </p>
+        )}
       </div>
 
       <div className="flex flex-wrap gap-3 items-center">
@@ -183,7 +170,7 @@ export default function Expenses() {
               <tr key={e.id} className="border-b border-slate-50 dark:border-slate-800">
                 <td className="p-4">{formatDate(e.date)}</td>
                 <td className="p-4 font-medium">{e.category}</td>
-                <td className="p-4 font-bold tabular-nums">{formatCurrency(Number(e.amount) || 0)}</td>
+                <td className="p-4 font-bold tabular-nums">{formatCurrency(toAmount(e.amount))}</td>
                 <td className="p-4">{e.representativeName || '—'}</td>
                 <td className="p-4 text-slate-500">{e.notes || '—'}</td>
                 <td className="p-4 whitespace-nowrap">

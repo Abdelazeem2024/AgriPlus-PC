@@ -20,7 +20,7 @@ eq('١) التصدير مافيهوش settingsPasswordHash', /settingsPasswordHa
 eq('٢) ولا تجزئة scrypt', /scrypt:/i.test(json), false);
 eq('٣) ولا كلمة السر نصاً', /"profitPassword"\s*:\s*"[^"]+"/.test(json), false);
 // الاستيراد بملف من غير الحقل
-const res = db.importJson(json, []);
+const res = db.importJson(json, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 console.log('  نتيجة الاستيراد:', JSON.stringify({ success: res && res.success }).slice(0, 120));
 eq('٤) الاستيراد نجح بملف بلا حقل كلمة السر', res && res.success, true);
 assert.equal(fail, 0, 'في فحوصات فاشلة');

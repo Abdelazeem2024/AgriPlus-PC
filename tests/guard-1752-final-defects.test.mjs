@@ -48,7 +48,7 @@ const sanStr = db.exportJson({ mode: 'sanitized' });
 check(fullStr.includes(PLANTED), 'full export lost planted purchase price');
 check(!sanStr.includes(PLANTED), 'sanitized leaks planted purchase price (audit details)');
 check(!/سعر الشراء:\s*\{/.test(sanStr), 'sanitized audit details still carry purchase-price pair');
-check(src('electron/backupArchive.cjs').includes('redactSanitizedAuditDetails'), 'sanitized archive does not redact audit details');
+check(src('electron/backupArchive.cjs').includes('sanitizeSnapshotDatabase') && src('electron/db.cjs').includes('redactSanitizedAuditDetails'), 'sanitized archive does not redact audit details'); // 1.7.56 H1: التنقية الصنفية في db.cjs
 check(src('src/db/storage.ts').includes('redactDetails(a?.details)'), 'browser sanitized export does not redact audit details');
 
 // D1: UI path — prepare authenticates original, full import sends original verbatim
@@ -56,11 +56,11 @@ const storageSrc = src('src/db/storage.ts');
 check(storageSrc.includes('payloadJson = json;'), 'storage does not pass full file verbatim');
 check(!storageSrc.includes('digest: undefined'), 'storage still strips digest from rebuilt payload');
 check(storageSrc.includes('preparedInternal: true'), 'storage sanitized rebuilt payload not marked prepared-internal');
-check(src('electron/preload.cjs').includes('preparedInternal'), 'preload does not forward preparedInternal');
+check(src('electron/preload.cjs').includes('opts || undefined'), 'preload does not forward import opts');
 check(src('electron/main.cjs').includes('preparedInternal'), 'main does not forward preparedInternal');
-const prepFull = db.importJson(fullStr, [], { prepareOnly: true });
+const prepFull = db.importJson(fullStr, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true });
 check(prepFull.success === true, 'full prepare failed: ' + (prepFull.error || ''));
-const impFull = db.importJson(fullStr, []);
+const impFull = db.importJson(fullStr, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 check(impFull.success === true, 'UI full import (original verbatim) rejected: ' + (impFull.error || impFull.message || ''));
 // unlinked-return discount roundtrip: 240.25 stays, not re-derived 250
 const afterFull = db.loadAllData();
@@ -69,19 +69,19 @@ check(retAfter && Math.abs(Number(retAfter.total) - 240.25) < 0.001, `unlinked r
 check(retAfter && Math.abs(Number(retAfter.discount) - 9.75) < 0.001, 'unlinked return discount lost on import');
 // tampered full rejected at prepare and at import, even with preparedInternal flag
 const tamperedFull = JSON.parse(fullStr); tamperedFull.customers[0].name = 'اسم معبث';
-check(db.importJson(JSON.stringify(tamperedFull), [], { prepareOnly: true }).tampered === true, 'tampered full passed prepare');
-check(db.importJson(JSON.stringify(tamperedFull), [], { preparedInternal: true }).success === false, 'tampered full accepted via preparedInternal');
+check(db.importJson(JSON.stringify(tamperedFull), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true }).tampered === true, 'tampered full passed prepare');
+check(db.importJson(JSON.stringify(tamperedFull), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, preparedInternal: true }).success === false, 'tampered full accepted via preparedInternal');
 // sanitized: rebuilt payload (realloc simulation) imports only as prepared-internal
-const sanPrep = db.importJson(sanStr, [], { prepareOnly: true });
+const sanPrep = db.importJson(sanStr, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true });
 check(sanPrep.success === true, 'sanitized prepare failed');
 const rebuilt = { ...sanPrep.data, invoices: (sanPrep.data.invoices || []).map(inv => ({ ...inv, items: (inv.items || []).map(it => ({ ...it, costAtSale: 100 })) })) };
-check(db.importJson(JSON.stringify(rebuilt), []).success === false, 'rebuilt sanitized payload accepted without prepared-internal authentication');
-check(db.importJson(JSON.stringify(rebuilt), [], { preparedInternal: true }).success === true, 'rebuilt sanitized payload rejected as prepared-internal');
+check(db.importJson(JSON.stringify(rebuilt), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true }).success === false, 'rebuilt sanitized payload accepted without prepared-internal authentication');
+check(db.importJson(JSON.stringify(rebuilt), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, preparedInternal: true }).success === true, 'rebuilt sanitized payload rejected as prepared-internal');
 const tamperedSan = JSON.parse(sanStr); tamperedSan.customers[0].name = 'اسم معبث';
-check(db.importJson(JSON.stringify(tamperedSan), [], { prepareOnly: true }).tampered === true, 'tampered sanitized passed prepare');
+check(db.importJson(JSON.stringify(tamperedSan), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true }).tampered === true, 'tampered sanitized passed prepare');
 
 // D4: CustomerReturns gate + ensure on selection before caps/price
-check(src('src/App.tsx').includes('<ItemsGate label="مرتجعات العملاء"><CustomerReturns />'), 'CustomerReturns route not lazy-gated');
+check(src('src/App.tsx').includes('path="/customer-returns" element={<CustomerReturns />}'), 'CustomerReturns route fetches all items (N8)');
 const crSrc = src('src/pages/CustomerReturns.tsx');
 check(crSrc.includes('ensureCustomerItems') && crSrc.includes('await ensureCustomerItems(customerId, invoiceId'), 'CustomerReturns does not ensure items on pick/submit');
 check((crSrc.match(/ensureCustomerItems\(/g) || []).length >= 4, 'CustomerReturns ensure not wired to customer/invoice/product/submit');

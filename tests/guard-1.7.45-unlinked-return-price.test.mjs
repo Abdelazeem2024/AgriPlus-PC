@@ -43,7 +43,10 @@ db.saveAllData({
     { id: 'p1', name: 'كالسيوم', unit: 'لتر', purchasePrice: 100, salePrice: 350, minStock: 0, currentStock: 20, createdAt: now, updatedAt: now },
     { id: 'p2', name: 'صنف بلا طبقة', unit: 'عبوة', purchasePrice: 0, salePrice: 120, minStock: 0, currentStock: 5, createdAt: now, updatedAt: now }
   ],
-  invoices: [], collections: [], returns: [], stockReceipts: [],
+  invoices: [], collections: [], returns: [],
+  // 1.7.56: مرتجع مندوب استلم صفراً ممنوع — استلام يغطي المرتجع المقاس
+  stockReceipts: [{ id: 'rc1', representativeId: 'rep1', representativeName: 'مندوب', date: today,
+    items: [{ productId: 'p2', productName: 'صنف بلا طبقة', quantity: 5, unitCost: 90 }], totalValue: 450, paidAmount: 0, notes: '', createdAt: now }],
   inventoryLayers: [{ id: 'L1', productId: 'p1', quantity: 20, unitCost: 100, receiptId: 'r0', date: today, seq: 1 }],
   representativeReturns: [], payments: [], stockMovements: [],
   openingInventoryDocs: [], openingInventoryAdjustments: [],

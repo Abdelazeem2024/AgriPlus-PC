@@ -16,7 +16,7 @@ const fail = [];
 { const __agriCond = (/profitPasswordHash/.test(text)); globalThis.__agriCheck?.(__agriCond ? 0 : 1, __agriCond ? 1 : 0); if (__agriCond) fail.push('profitPasswordHash لسه في التصدير'); }
 const back = JSON.parse(text);
 let imp = null;
-try { imp = m.db.importJson(text); } catch (e) { imp = { threw: String(e && e.message) }; }
+try { imp = m.db.importJson(text, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true }); } catch (e) { imp = { threw: String(e && e.message) }; }
 { const __agriCond = (!imp || imp.success !== true); globalThis.__agriCheck?.(__agriCond ? 0 : 1, __agriCond ? 1 : 0); if (__agriCond) fail.push('الاستيراد من ملف من غير التجزئة فشل: ' + JSON.stringify(imp).slice(0, 120)); }
 if (fail.length) { console.error('FAIL: PC-030 — ' + fail.join(' · ')); process.exit(1); }
 console.log('PASS: PC-030 — التصدير بلا أي تجزئة، والاستيراد منه نجح');

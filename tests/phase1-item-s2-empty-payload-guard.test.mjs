@@ -41,7 +41,7 @@ try {
   });
 
   await test('س2ص.2 الاستيراد بحمولة فارغة يترفض كمان (نفس النقطة)', () => {
-    const res = db.importJson(JSON.stringify(empty()));
+    const res = db.importJson(JSON.stringify(empty()), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
     assert.equal(res.success, false, 'الاستيراد نجح بحمولة فارغة: ' + JSON.stringify(res).slice(0, 160));
     assert.equal(count(), 1);
   });

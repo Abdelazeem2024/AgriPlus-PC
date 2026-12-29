@@ -244,12 +244,14 @@ export default function NumberInput({ value, onChange, onRawText, placeholder, f
       }}
     />
   );
-  if (!showStored) return field;
   const read = readText(text);
+  // U09: أزرار اختيار القراءتين في **كل** خانة مبلغ/معدّل، لا خانة «هيتخزن» فقط،
+  // وبلا قراءة مختارة مسبقاً — الزرّان بنفس الشكل والحسم بضغطة صاحب المحل وحده.
+  if (!showStored && !read.ambiguous) return field;
+  const fmtPick = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: decimals === 4 ? 4 : 2 });
   return (
     <div className="flex flex-col gap-0.5">
       {field}
-      {/* 39: الموظف بيشوف اللي هيتخزن قبل ما يحفظ — والعربي بيتحوّل، والقيمة ظاهرة. */}
       {read.ambiguous && (
         <div className="flex items-center gap-1 px-1" data-ambiguous-choice="1">
           <span className="text-[10px] text-amber-600 dark:text-amber-400">يحتمل قراءتين — اختار:</span>
@@ -259,22 +261,19 @@ export default function NumberInput({ value, onChange, onRawText, placeholder, f
               type="button"
               data-ambiguous-pick={v}
               onClick={() => {
-                // ١١ ديسمبر (تشغيل حقيقي): الشريط كان بيصلّح العرض والإجمالي بس، والحارس على
-                // السطر فضل شايع «غامض» فالحفظ مرفوض والسطر ما بيتضافش — الشريط كان ديكور.
-                // الحسم بيقلب الحالة: النص بيتكتب رقم واضح، والـissue بيتشال، والـrawText بيتزامن.
                 typedHere.current = true;
-                const shown = fmtStored(v);
+                const shown = String(v);
                 setText(shown);
                 setFieldIssue(fieldId, null);
                 onRawText?.(shown);
                 onChange(v);
               }}
               className="text-[10px] px-1.5 py-0.5 rounded border border-amber-400 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-900/30"
-            >{fmtStored(v)}</button>
+            >{fmtPick(v)}</button>
           ))}
         </div>
       )}
-      <span className="text-[10px] text-slate-500 dark:text-slate-400 px-1">
+      {showStored && (<span className="text-[10px] text-slate-500 dark:text-slate-400 px-1">
         {read.value !== null
           ? `هيتخزن: ${fmtStored(read.value)}`
           : read.ambiguous
@@ -287,7 +286,7 @@ export default function NumberInput({ value, onChange, onRawText, placeholder, f
             : looksLikeParenthesisNegative(text)
               ? 'الأقواس للسالب مش مدعومة هنا — اكتب السالب بعلامة ناقص قبل الرقم'
               : 'مش رقم — اكتبه بوضوح'}
-      </span>
+      </span>)}
     </div>
   );
 }

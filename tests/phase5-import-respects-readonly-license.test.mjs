@@ -31,7 +31,7 @@ test('٠) البوابة فعلاً مقفولة (ضابط: الحالة من ا
   assert.equal(gate.locked, true, 'البوابة مفتوحة والترخيص المفروض منتهي: ' + JSON.stringify(gate));
 });
 
-const res = db.importJson(JSON.stringify(payload));
+const res = db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 
 test('١) الاستيراد مرفوض برسالة بتقول السبب', () => {
   assert.equal(res.success, false, 'الاستيراد نجح والترخيص منتهي: ' + JSON.stringify(res).slice(0, 200));

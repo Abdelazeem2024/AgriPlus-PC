@@ -63,10 +63,10 @@ test('الربط: صفحة التقارير بتبني الورقة من ملخ�
   const src = fs.readFileSync(path.join(ROOT, 'src', 'pages', 'Reports.tsx'), 'utf8');
   // ١٤ ديسمبر: قايمة الفترة بقت `livePeriodReturns` (نفس الفلتر، ناقص المرتجعات الملغية) — نفس المعنى
   assert.match(src, /getProfitSummary\(filteredInvoices, (?:livePeriodReturns|filteredReturns), data\.products, periodExpenses\.total\)/);
-  assert.match(src, /costOfSales: Number\(periodProfitSummary\.cost \|\| 0\)/);
+  assert.match(src, /costOfSales: toAmount\(periodProfitSummary\.cost\)/);
   // نفس الفلتر = نفس الرقم: سطر الشاشة بيقرأ من نفس مصدر الورقة، مش من ملخص كل الفترة
   assert.doesNotMatch(src, /Number\(profitSummary\.cost \|\| 0\)/, 'سطر الشاشة لسه بيقرأ ملخص كل الفترة');
-  assert.match(src, /تكلفة المبيعات: <span className="font-mono" dir="ltr">\{\(profitVisible \? formatCurrency\(Number\(periodProfitSummary\.cost \|\| 0\), currency\) : 'مقفول'\)\}/);
+  assert.match(src, /تكلفة المبيعات: <span className="font-mono" dir="ltr">\{\(profitVisible \? formatCurrency\(toAmount\(periodProfitSummary\.cost\), currency\) : 'مقفول'\)\}/);
 });
 
 console.log(`\n  النتيجة: ${passed} ناجحة، ${failed} فاشلة\n`);

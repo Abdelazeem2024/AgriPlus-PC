@@ -42,7 +42,12 @@ const seed = {
   representatives: [{ id: 'rep1', name: 'مندوب أ', phone: '', region: '', createdAt: D, updatedAt: D }],
   // صنف **بلا** purchasePrice/salePrice — الحالة اللي المشرف قاسها
   products: [{ id: 'p1', name: 'مبيد بلا سعر', unit: 'كجم', minStock: 0, currentStock: 20, createdAt: D, updatedAt: D }],
-  invoices: [], collections: [], returns: [], stockReceipts: [], representativeReturns: [], payments: [], stockMovements: [],
+  invoices: [], collections: [], returns: [],
+  // 1.7.56: مرتجع مندوب استلم صفراً ممنوع — التجهيزة تستلم 20 من المندوب نفسه
+  // حتى يبقى مقاس هذا الحارس هو التكلفة المجهولة لا سقف الاستلام.
+  stockReceipts: [{ id: 'rc1', representativeId: 'rep1', representativeName: 'مندوب أ', date: '2026-11-01',
+    items: [{ productId: 'p1', productName: 'مبيد بلا سعر', quantity: 20, unitCost: 0 }], totalValue: 0, paidAmount: 0, notes: '', createdAt: D }],
+  representativeReturns: [], payments: [], stockMovements: [],
   openingInventoryDocs: [], openingInventoryAdjustments: [], auditLogs: [],
   inventoryLayers: [{ id: 'l1', productId: 'p1', quantity: 20, unitCost: 0, receiptId: 'r0', date: '2026-11-01', seq: 1, createdAt: D }],
   settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
@@ -93,7 +98,7 @@ eq('٦) قيمة المستند القديم المجهول = غير معروف�
 // التوقيع: (rep, data, fromDate, toDate) — فاضي = كل الفترة
 const statement = LIB.buildRepresentativeStatement((data.representatives || [])[0], { ...data, representativeReturns: [legacyRet] }, '', '');
 if (statement) {
-  eq('٧أ) الكشف عرض سطر المرتجع القديم', (statement.rows || []).length, 1);
+  eq('٧أ) الكشف عرض سطر المرتجع القديم (ومعه سطر الاستلام من تجهيزة 1.7.56)', (statement.rows || []).length >= 1, true);
   eq('٧) الكشف بيعدّ المستند القديم كمجهول', statement.unknownRows >= 1, true);
   eq('٨) وبيقول «مش شامل» في الحكم', /مش شامل|غير معروفة/.test(String(statement.verdictText || '')), true);
 } else {

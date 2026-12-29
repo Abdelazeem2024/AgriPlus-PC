@@ -37,7 +37,7 @@ const countCustomers = () => (db.loadAllData().customers || []).length;
 eq('٠) القاعدة فيها عميل واحد قبل أي استيراد', countCustomers(), 1);
 
 // ١) ملف مرفوض: قوائم أساسية ناقصة
-const bad = db.importJson(JSON.stringify({ settings: { name: 'x' } }), [], { prepareOnly: true });
+const bad = db.importJson(JSON.stringify({ settings: { name: 'x' } }), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true });
 eq('١) تحضير ملف ناقص ⇒ مرفوض', bad && bad.success === false, true);
 eq('٢) والقاعدة على القرص زي ما هي', sha(), before);
 eq('٣) والبيانات زي ما هي', countCustomers(), 1);
@@ -49,7 +49,7 @@ const good = db.importJson(JSON.stringify({
   representativeReturns: [], payments: [], stockMovements: [], openingInventoryDocs: [], openingInventoryAdjustments: [], auditLogs: [],
   settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' },
   license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true }, trialStart: now
-}), [], { prepareOnly: true });
+}), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true });
 eq('٤) تحضير ملف سليم ⇒ نجح', good && good.success === true, true);
 eq('٥) ورجّع الحمولة للواجهة', Array.isArray(good && good.data && good.data.customers), true);
 eq('٦) و**ما كتبش على القرص** (نفس البصمة)', sha(), before);

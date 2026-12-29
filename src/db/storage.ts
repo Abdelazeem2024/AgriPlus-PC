@@ -8,6 +8,8 @@ import type {
 import { generateId } from '../lib/utils';
 import { reallocateProductFifo } from '../lib/accounting';
 import { liveReturns } from '../lib/returnCancel';
+import { repairLayerData } from '../lib/layerRepair';
+import { appConfirm } from '../lib/dialogs';
 // تعريف «دائم» الواحد: نفس الملف اللي المحرّك بيقراه (electron/licenseTypes.json).
 import licenseTypes from '../../electron/licenseTypes.json';
 
@@ -36,6 +38,8 @@ export interface AppData {
   stockMovementsTotal?: number;
   /** س4: هل نافذة الحركات المحمّلة أقل من الكتاب كله */
   stockMovementsTruncated?: boolean;
+  /** U10: أقدم نشاط من القاعدة كلها (MIN)، لا من القائمة المقصوصة */
+  oldestActivityDate?: string | null;
   openingInventoryDocs: OpeningInventoryDocument[];
   expenses: Expense[];
   openingInventoryAdjustments: OpeningInventoryAdjustment[];
@@ -404,8 +408,12 @@ function normalizeData(d: any): AppData {
     ...((d as any)?.openCapacityNotice ? { openCapacityNotice: (d as any).openCapacityNotice } : {}),
     ...((d as any)?.safeMode ? { safeMode: (d as any).safeMode } : {})
   };
+  // 1.7.58: ترميم طبقات متضررة (حذف مرتجع مندوب) عند كل تحميل/استيراد واجهة.
+  const layerRepaired = repairLayerData(merged);
+  const mergedRepaired = layerRepaired.data;
+  if (layerRepaired.report.warnings.length) (mergedRepaired as any).layerRepairNotice = layerRepaired.report.warnings.join(' ');
   // مطابقة بالاسم لما المعرّف مش موجود، ووسم اللي اسمه مش موجود كمان (بيتسمّى في الكشف والتنبيه)
-  const relinked = relinkOrphanCustomerIds(merged);
+  const relinked = relinkOrphanCustomerIds(mergedRepaired);
   const out = withImportedPaidCollections(relinked.data);
   if (relinked.relinked > 0 || relinked.orphans > 0) {
     (out as any).customerRelinkNotice = {
@@ -645,6 +653,25 @@ function baselineMapFor(before: any[]): Map<string, any> {
   }
   return map;
 }
+// 1.7.59: صفّان بنفس المعرّف في حالة الشاشة كانا يُطويان في upsert واحد
+// (واحد لم يتغيّر فيُتخطى، والثاني يكتب فوقه) فيضيع صف بصمت. أي تكرار
+// يُلغي التفاضلي ويذهب لحفظ كامل يرفضه مسمّى (أو يرمّم طبقات متضررة بتحذير).
+// النتيجة تُحفظ بهوية المصفوفة فلا مسح متكرر لجدول لم يتغيّر.
+const duplicateIdCache = new WeakMap<any[], boolean>();
+function hasDuplicateIds(rows: any[]): boolean {
+  let cached = duplicateIdCache.get(rows);
+  if (cached !== undefined) return cached;
+  const seen = new Set<string>();
+  cached = false;
+  for (const row of rows) {
+    const id = row && row.id !== undefined && row.id !== null ? String(row.id) : '';
+    if (!id) continue;
+    if (seen.has(id)) { cached = true; break; }
+    seen.add(id);
+  }
+  duplicateIdCache.set(rows, cached);
+  return cached;
+}
 function buildDeltaPayload(data: AppData): any | null {
   const base: any = confirmedBaseline;
   if (!base) return null;
@@ -652,6 +679,7 @@ function buildDeltaPayload(data: AppData): any | null {
   for (const t of DELTA_TABLES) {
     const before: any[] = Array.isArray(base[t]) ? base[t] : [];
     const after: any[] = Array.isArray((data as any)[t]) ? (data as any)[t] : [];
+    if (hasDuplicateIds(after)) return null;
     if (before === after) {
       tables[t] = { upsert: [], deleteIds: [], total: after.length };
       continue;
@@ -1129,7 +1157,9 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
   if (typeof json === 'string' && json.length > WEB_JSON_MAX_BYTES) {
     return {
       success: false,
-      message: 'ملف JSON أكبر من 32 ميجا — مسار المتصفح بيحمله كله في الذاكرة فمش آمن. استخدم نسخة سطح المكتب: الاستيراد هناك بالتدفق من مسار الملف وبلا سقف عملي.'
+      message: isElectron()
+        ? 'ملف JSON أكبر من 32 ميجا — لا يُستورد كنص في الذاكرة. استخدم زر «استيراد JSON» في الإعدادات: يقرأ الملف بالتدفق من القرص وبلا سقف عملي.'
+        : 'ملف JSON أكبر من 32 ميجا — مسار المتصفح بيحمله كله في الذاكرة فمش آمن. استخدم نسخة سطح المكتب: الاستيراد هناك بالتدفق من مسار الملف وبلا سقف عملي.'
     };
   }
   try {
@@ -1218,7 +1248,16 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
             : null;
         }
       }
-      const res = await (window as any).electronAPI.dbImportJson(payloadJson ?? JSON.stringify(payload), absentFromFile, importOpts);
+      let res = await (window as any).electronAPI.dbImportJson(payloadJson ?? JSON.stringify(payload), absentFromFile, importOpts);
+      // U02/U11/U12: تحذير مسمّى قبل الكتابة — التأكيد من صاحب المحل ثم إعادة النداء بالأعلام.
+      if (res && res.needsImportConfirmation) {
+        if (!appConfirm(res.message || res.error || 'أكمل الاستيراد؟')) {
+          return { success: false, message: 'اتلغى الاستيراد قبل أي كتابة — بياناتك كما هي.' };
+        }
+        res = await (window as any).electronAPI.dbImportJson(payloadJson ?? JSON.stringify(payload), absentFromFile, {
+          ...(importOpts || {}), sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true
+        });
+      }
       if (res && res.success === false) {
         return { success: false, message: res.message || 'فشل حفظ البيانات المستوردة' };
       }
@@ -1228,7 +1267,7 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
       } else {
         setRestoredDataInMemory(incoming);
       }
-      // ١٥ ديسمبر (قرار المشرف): الأسرار ما بتتصدّرش، فملف JSON المستورد **ما فيهوش كلمة سر أرباح**.
+      // M2: الملف الكامل يحمل كلمة سر الأرباح ويطبّقها؛ المنقّح/القديم قد لا يحملها.
       // المحل كان بيتعيّن عليه من جديد بلا أي تنبيه، فيفتكر إن كلمة السر اتلغت أو إن حد دخل على
       // الأرباح. التنبيه صريح وبيسمّي الإجراء: عيّن كلمة سر جديدة الآن.
       const importedSettings = (reload?.success && reload.data && reload.data.settings) || (incoming && (incoming as any).settings) || {};

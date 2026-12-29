@@ -164,7 +164,7 @@ test('تصدير كامل متدفق: شكل وبصمات وعدّادات وك�
   assert.deepEqual(parsed.backupConfig, { auto: true });
   assert.ok('license' in parsed && 'settings' in parsed);
   // بصمة v1 يقبلها المستورد القديم نفسه
-  const prep = db.importJson(text, [], { prepareOnly: true });
+  const prep = db.importJson(text, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true });
   assert.equal(prep.success, true, prep.error);
 });
 
@@ -172,7 +172,7 @@ test('استيراد كامل متدفق: عدّادات وفلوس وتكلفة
   const live = db.loadAllData();
   live.customers[0].name = 'اسم متغير';
   assert.equal(db.saveAllData(live, {}).success, true);
-  const res = db.importJsonFromFile(fullPath, {});
+  const res = db.importJsonFromFile(fullPath, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,});
   assert.equal(res.success, true, res.error);
   assert.deepEqual(res.summary, { customers: 1, products: 1, invoices: 1, representatives: 0 });
   const after = db.loadAllData();
@@ -197,20 +197,20 @@ test('عبث/قطع/غموض/رابط معلّق: رفض والقاعدة كما
   const before = db.loadAllData().invoices[0].total;
   const tampered = path.join(work, 'tampered.json');
   fs.writeFileSync(tampered, fs.readFileSync(fullPath, 'utf8').replace('"total":300', '"total":999'));
-  const t = db.importJsonFromFile(tampered, {});
+  const t = db.importJsonFromFile(tampered, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,});
   assert.equal(t.success, false);
   assert.equal(t.tampered, true);
   const trunc = path.join(work, 'trunc.json');
   const text = fs.readFileSync(fullPath, 'utf8');
   fs.writeFileSync(trunc, text.slice(0, Math.floor(text.length / 2)));
-  assert.equal(db.importJsonFromFile(trunc, {}).success, false);
+  assert.equal(db.importJsonFromFile(trunc, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,}).success, false);
   const ambiguous = {
     customers: payload.customers, products: payload.products,
     invoices: [{ ...payload.invoices[0], total: '1.500' }]
   };
   const ambPath = path.join(work, 'amb.json');
   fs.writeFileSync(ambPath, JSON.stringify(ambiguous));
-  const a = db.importJsonFromFile(ambPath, {});
+  const a = db.importJsonFromFile(ambPath, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,});
   assert.equal(a.success, false);
   assert.ok(Array.isArray(a.review) && a.review.length > 0, 'قائمة مراجعة الغموض');
   const dangling = {
@@ -219,7 +219,7 @@ test('عبث/قطع/غموض/رابط معلّق: رفض والقاعدة كما
   };
   const dPath = path.join(work, 'dangling.json');
   fs.writeFileSync(dPath, JSON.stringify(dangling));
-  assert.equal(db.importJsonFromFile(dPath, {}).success, false);
+  assert.equal(db.importJsonFromFile(dPath, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,}).success, false);
   assert.equal(db.loadAllData().invoices[0].total, before);
 });
 
@@ -227,11 +227,11 @@ test('قديم بلا بصمة: غائب يُبقي و[] تُفرّغ ومجهو
   const legacy = { customers: payload.customers, products: payload.products, invoices: payload.invoices };
   const legPath = path.join(work, 'legacy.json');
   fs.writeFileSync(legPath, JSON.stringify(legacy, null, 2));
-  const r1 = db.importJsonFromFile(legPath, {});
+  const r1 = db.importJsonFromFile(legPath, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,});
   assert.equal(r1.success, true, r1.error);
   assert.equal(db.loadAllData().expenses.length, 1, 'الغائب أبقى المصروفات');
   fs.writeFileSync(legPath, JSON.stringify({ ...legacy, expenses: [], mysterySection: [{ a: 1 }] }));
-  const r2 = db.importJsonFromFile(legPath, {});
+  const r2 = db.importJsonFromFile(legPath, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,});
   assert.equal(r2.success, true, r2.error);
   assert.equal(db.loadAllData().expenses.length, 0, '[] الصريحة فرّغت');
   assert.deepEqual(r2.unknownSections, ['mysterySection']);
@@ -253,7 +253,7 @@ test('FIFO عند استيراد قديم: تكلفة من الاستلامات�
   };
   const p = path.join(work, 'fifo-legacy.json');
   fs.writeFileSync(p, JSON.stringify(legacy));
-  const res = db.importJsonFromFile(p, {});
+  const res = db.importJsonFromFile(p, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true,});
   assert.equal(res.success, true, res.error);
   const inv = db.loadAllData().invoices.find((i) => i.id === 'i9');
   assert.equal(inv.items[0].costAtSale, 100, 'FIFO من استلام 100');
@@ -289,7 +289,7 @@ test('ترحيل paidAmount القديم لصف دفعة مربوط', () => {
   };
   const p = path.join(work, 'legacy-paid.json');
   fs.writeFileSync(p, JSON.stringify(legacy));
-  const res = db.importJsonFromFile(p, { destructiveConfirmed: true });
+  const res = db.importJsonFromFile(p, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, destructiveConfirmed: true });
   assert.equal(res.success, true, res.error);
   const payments = db.loadAllData().payments;
   assert.equal(payments.length, 1);
@@ -366,7 +366,7 @@ test('60 ألف فاتورة: تصدير واستيراد متدفق وRSS مح�
   assert.equal(exp.success, true, exp.error);
   assert.equal(exp.sectionCounts.invoices, N);
   assert.ok(exp.fileSize > 20 * 1024 * 1024, 'ملف كبير فعلًا: ' + exp.fileSize);
-  const imp = db.importJsonFromFile(bulkPath, { destructiveConfirmed: true });
+  const imp = db.importJsonFromFile(bulkPath, { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, destructiveConfirmed: true });
   assert.equal(imp.success, true, imp.error);
   assert.equal(imp.summary.invoices, N);
   const rssAfter = process.memoryUsage().rss;

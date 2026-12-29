@@ -54,13 +54,13 @@ const exported = db.exportJson();
 const before = snapshot();
 console.log('  قبل: ' + JSON.stringify(before));
 
-const first = db.importJson(exported);
+const first = db.importJson(exported, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 check('استيراد أول مرة: نجح', first && first.success !== false, JSON.stringify(first).slice(0, 160));
 const afterFirst = snapshot();
 check('استيراد أول مرة: الأعداد زي ما هي (استبدال بنفس البيانات)',
   JSON.stringify(afterFirst) === JSON.stringify(before), JSON.stringify(afterFirst));
 
-const second = db.importJson(exported);
+const second = db.importJson(exported, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 check('استيراد تاني لنفس الملف: نجح', second && second.success !== false, JSON.stringify(second).slice(0, 160));
 const afterSecond = snapshot();
 check('استيراد تاني: الأعداد ما اتضاعفتش',
@@ -68,11 +68,11 @@ check('استيراد تاني: الأعداد ما اتضاعفتش',
 
 // ملف فيه عميل واحد بس: استبدال حقيقي (مش إضافة) — العدد ينزل لواحد، ومش يبقى ٣
 const parsed = JSON.parse(exported);
-const tampered = db.importJson(JSON.stringify({ ...parsed, customers: [parsed.customers[0]] }));
+const tampered = db.importJson(JSON.stringify({ ...parsed, customers: [parsed.customers[0]] }), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 check('ملف كامل معدّل بعد التصدير: مرفوض بالبصمة', tampered && tampered.success === false && /بصمة المحتوى/.test(JSON.stringify(tampered)), JSON.stringify(tampered).slice(0, 200));
 const { exportMeta: _meta, ...legacyParsed } = parsed;
 const oneCustomer = { ...legacyParsed, customers: [parsed.customers[0]] };
-const third = db.importJson(JSON.stringify(oneCustomer));
+const third = db.importJson(JSON.stringify(oneCustomer), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 if (third && third.success !== false) {
   check('ملف بعميل واحد: النتيجة عميل واحد (استبدال مش إضافة)', count('customers') === 1, 'العدد=' + count('customers'));
 } else {

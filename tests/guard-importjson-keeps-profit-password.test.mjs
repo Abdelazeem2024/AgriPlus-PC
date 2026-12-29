@@ -28,7 +28,7 @@ const fileWith = (settings) => {
 test('استيراد ملف فيه سر: العمود ما اتلمسش والسر القديم لسه بيفتح', () => {
   seed('shop-pass-9');
   const before = column();
-  const res = db.importJson(fileWith({ profitPassword: 'file-pass-9', settingsPasswordHash: db.hashProfitPassword('file-pass-9') }));
+  const res = db.importJson(fileWith({ profitPassword: 'file-pass-9', settingsPasswordHash: db.hashProfitPassword('file-pass-9') }), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   db.resignDbSeal(db.initDatabase());
   assert.equal(res && res.success, true, 'الاستيراد فشل: ' + JSON.stringify(res).slice(0, 200));
   assert.equal(column(), before, 'الاستيراد كتب السر في العمود');
@@ -39,7 +39,7 @@ test('استيراد ملف فيه سر: العمود ما اتلمسش والس
 test('استيراد عادي (ملف بلا سر) ⇒ البيانات بتستورد والسر يفضل', () => {
   seed('shop-pass-9');
   const before = column();
-  const res = db.importJson(fileWith({ profitPassword: '' }));
+  const res = db.importJson(fileWith({ profitPassword: '' }), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   db.resignDbSeal(db.initDatabase());
   assert.equal(res && res.success, true, 'الاستيراد فشل: ' + JSON.stringify(res).slice(0, 200));
   assert.equal(column(), before, 'استيراد عادي غيّر السر');
@@ -48,7 +48,7 @@ test('استيراد عادي (ملف بلا سر) ⇒ البيانات بتست
 
 test('محل بلا سر + استيراد ملف فيه سر ⇒ يفضل بلا سر', () => {
   seed('');
-  const res = db.importJson(fileWith({ profitPassword: 'file-pass-9' }));
+  const res = db.importJson(fileWith({ profitPassword: 'file-pass-9' }), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   db.resignDbSeal(db.initDatabase());
   assert.equal(res && res.success, true, 'الاستيراد فشل: ' + JSON.stringify(res).slice(0, 200));
   assert.equal(column(), '', 'الاستيراد عيّن سراً في محل ما عيّنش');

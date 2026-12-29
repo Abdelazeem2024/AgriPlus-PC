@@ -14,7 +14,7 @@ const base = { customers:[{id:'c1',name:'مزارع أ',phone:'',address:'',regi
 db.saveAllData(JSON.parse(JSON.stringify(base)), { internal:true, replaceAll:true, fullRestore:true });
 const bad = JSON.parse(JSON.stringify(base));
 bad.invoices = [{ id:'i-bad', number:'INV-BAD', customerId:'c1', customerName:'مزارع أ', items:[{ productId:'p1', productName:'مبيد أ', quantity:-5, unitPrice:100, total:-500 }], subtotal:-500, discount:0, total:999999, notes:'', date:D, createdAt:now, updatedAt:now }];
-const res = db.importJson(JSON.stringify(bad));
+const res = db.importJson(JSON.stringify(bad), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 const after = db.loadAllData();
 assert.equal(res && res.success, false, 'الاستيراد قبل ملف بكميات سالبة — المفروض يترفض');
 assert.equal((after.invoices||[]).length, 0, 'صفوف اتستوردت من ملف مرفوض');

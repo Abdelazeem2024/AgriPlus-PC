@@ -125,7 +125,7 @@ const OLD = '2026-10-01T09:00:00.000Z';
     openingInventoryDocs: [], openingInventoryAdjustments: [],
     settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', logo: '' }
   };
-  const res = db.importJson(JSON.stringify(legacy), []);
+  const res = db.importJson(JSON.stringify(legacy), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   check(res.success === true, 'D3 import failed: ' + (res.error || res.message || ''));
   const warningsText = (res.warnings || []).join('\n');
   check(warningsText.includes('اترحّلت') && warningsText.includes('400'), 'D3 migration warning unnamed: ' + warningsText);
@@ -138,14 +138,14 @@ const OLD = '2026-10-01T09:00:00.000Z';
   const legacyRows = (after.payments || []).filter((p) => String(p.id).startsWith('legacy-paid-'));
   check(legacyRows.length === 2, `D3 legacy payment rows ${legacyRows.length} != 2`);
   // إعادة استيراد نفس الملف: لا تكرار ولا تضاعف
-  const res2 = db.importJson(JSON.stringify(legacy), []);
+  const res2 = db.importJson(JSON.stringify(legacy), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   check(res2.success === true, 'D3 reimport failed');
   const after2 = db.loadAllData();
   eq(L.getRepresentativeBalance('r1', after2).balance, 600, 'D3 balance after reimport (no double)');
   check((after2.payments || []).filter((p) => String(p.id).startsWith('legacy-paid-')).length === 2, 'D3 reimport duplicated legacy rows');
   // ذهاب وعودة كامل: لا ترحيل جديد ولا تحذير ترحيل
   const full = db.exportJson({ mode: 'full' });
-  const res3 = db.importJson(full, []);
+  const res3 = db.importJson(full, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   check(res3.success === true, 'D3 full roundtrip failed: ' + (res3.error || ''));
   check(!(res3.warnings || []).join('\n').includes('اترحّلت'), 'D3 full roundtrip re-migrated');
   eq(L.getRepresentativeBalance('r1', db.loadAllData()).balance, 600, 'D3 balance after full roundtrip');

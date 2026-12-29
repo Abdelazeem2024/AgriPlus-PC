@@ -128,12 +128,14 @@ const seedColumn = (plain) => {
   db.resignDbSeal(db.initDatabase());
 };
 
-await test('محل بلا سر + استعادة ملف JSON ⇒ يفضل بلا سر', async () => {
+await test('محل بلا سر + استعادة ملف JSON كامل ⇒ سر الملف يتطبق (M2: كل شيء حرفياً)', async () => {
+  // 1.7.56 M2: باب الاستعادة وباب الاستيراد حكم واحد — الملف الكامل يحمل
+  // كلمة سر الأرباح ويطبّقها؛ الملف القديم/المنقّح بلا سر لا يخترع سراً.
   seedColumn('');
   const res = await backupArchive.restoreBackupArchive(ctx, { filePath: backupJson, backupBeforeRestore: false });
   assert.equal(res && res.success, true, 'الاسترجاع فشل: ' + JSON.stringify(res).slice(0, 200));
-  assert.equal(readColumn(), '', 'الاستعادة كتبت سراً في محل ما عيّنش');
-  assert.equal(db.verifyProfitPassword('shop-pass-9').hasPassword, false, 'المحل بقى عليه سر من غير ما حد يعيّنه');
+  assert.ok(readColumn().length > 0, 'سر الملف الكامل لم يتطبق في الاستعادة');
+  assert.equal(db.verifyProfitPassword(SECRET).valid, true, 'سر الملف الكامل لا يفتح بعد الاستعادة');
 });
 
 // ── مسار الأرشيف (.agpbackup): ملف قاعدة كامل، مش حمولة JSON ────────────────

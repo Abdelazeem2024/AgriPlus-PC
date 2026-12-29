@@ -34,23 +34,23 @@ const full = db.exportJson({ mode: 'full' });
 const fullStr = typeof full === 'string' ? full : JSON.stringify(full);
 const fullObj = JSON.parse(fullStr);
 check(fullObj.exportMeta && fullObj.exportMeta.digest, 'full export missing digest');
-const prep = db.importJson(fullStr, [], { prepareOnly: true });
+const prep = db.importJson(fullStr, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true });
 check(prep.success === true, 'full export not re-importable: ' + (prep.error || prep.message || ''));
 const mismatchPayload = JSON.parse(fullStr); mismatchPayload.invoices[0].total = 9999;
 const mismatchChecked = db.validateAndSanitizeImportPayload(mismatchPayload);
 check(mismatchChecked.ok === true && (mismatchChecked.warnings || []).some(w => /اختلاف إجمالي/.test(w)), 'invoice mismatch import warning missing');
 const tampered = JSON.parse(fullStr); delete tampered.exportMeta.digest;
-const tamp = db.importJson(JSON.stringify(tampered), [], { prepareOnly: true });
+const tamp = db.importJson(JSON.stringify(tampered), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true });
 check(tamp.success === false && tamp.tampered === true, 'absent digest tamper imported');
 const legacy = JSON.parse(fullStr); delete legacy.exportMeta;
-const leg = db.importJson(JSON.stringify(legacy), [], { prepareOnly: true });
+const leg = db.importJson(JSON.stringify(legacy), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true });
 check(leg.success === true && (leg.warnings || []).some(w => /قديم بلا بصمة/.test(w)), 'legacy import warning missing');
 const san = db.exportJson({ mode: 'sanitized' });
 const sanStr = typeof san === 'string' ? san : JSON.stringify(san);
 for (const leak of ['consumedLayers', 'returnCostParts', 'total_cost', 'unitCost', 'costAtSale', 'purchasePrice']) {
   check(!sanStr.includes(leak), 'sanitized leaks ' + leak);
 }
-const sanPrep = db.importJson(sanStr, [], { prepareOnly: true });
+const sanPrep = db.importJson(sanStr, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true, prepareOnly: true });
 check(sanPrep.success === true, 'sanitized not re-importable: ' + (sanPrep.error || ''));
 
 // 2 delta: logo preserved, referenced delete refused, header-only keeps items, atomic

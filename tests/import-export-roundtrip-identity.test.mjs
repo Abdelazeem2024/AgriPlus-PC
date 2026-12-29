@@ -230,7 +230,7 @@ const exportA = dbMod.exportJson();
 const freshUser = path.join(work, 'fresh', 'userData');
 const fresh = loadDb(freshUser);
 fresh.initDatabase();
-const imp = fresh.importJson(exportA);
+const imp = fresh.importJson(exportA, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 const exportB = fresh.exportJson();
 
 const A = JSON.parse(exportA), B = JSON.parse(exportB);

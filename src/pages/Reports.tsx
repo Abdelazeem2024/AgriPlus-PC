@@ -416,7 +416,7 @@ export default function Reports() {
     return rows;
   }, [data.auditLogs, fromDate, toDate]);
   const costSheet = useMemo(() => buildCostSheet({
-    fromDate, toDate, costOfSales: Number(periodProfitSummary.cost || 0), expenses: periodExpenses, returnsToStock: periodReturnsToStock,
+    fromDate, toDate, costOfSales: toAmount(periodProfitSummary.cost), expenses: periodExpenses, returnsToStock: periodReturnsToStock,
     repReturnsToStock: periodRepReturnsToStock, inventoryAdjustments: periodInventoryAdjustments,
     fifoCostOfSales: periodFifoCost,
     // M7: عجز الفترة الصافي — سبب مسمّى لفرق المعادلة بمقداره فقط
@@ -480,9 +480,15 @@ export default function Reports() {
   const totalCollections = getNetCollections(filteredCollections, filteredReturns);
   // البند 8: تحصيلات بقيت بلا فاتورة (حُذفت فاتورتها) — المال حقيقي ولا يُستَرجع تلقائياً، فيُسمّى
   // عدده ومبلغه صراحةً بدل أن يختفي من التقرير.
+  // 1.7.56 (سرعة): خريطة فواتير بالمعرّف مرة واحدة — البحث الخطي داخل كل تحصيل
+  // كان تربيعيًا (٥٠ ألف تحصيل مرتبط ≈ ٤٨ ثانية تجميد). النتيجة نفسها حرفيًا.
+  const invoiceById = useMemo(
+    () => new Map((data.invoices || []).map(i => [i.id, i])),
+    [data.invoices]
+  );
   const orphanCollections = useMemo(
-    () => (data.collections || []).filter(c => c.invoiceId && !data.invoices.some(i => i.id === c.invoiceId)),
-    [data.collections, data.invoices]
+    () => (data.collections || []).filter(c => c.invoiceId && !invoiceById.has(c.invoiceId)),
+    [data.collections, invoiceById]
   );
   // جمع مبلغ عبر المصدر الواحد: `Number(c.amount || 0)` على نص غير مقروء بيرجّع NaN فيلوّث الإجمالي
   const orphanCollectionsTotal = sumAmounts(orphanCollections, c => (c as any).amount);
@@ -490,11 +496,11 @@ export default function Reports() {
   // يُسمّى بالفاتورة والمبلغ والعميلين حتى يعرف المحل أي فاتورة ناقصة وبكم.
   const misplacedCollections = useMemo(
     () => (data.collections || [])
-      .map(c => ({ c, inv: c.invoiceId ? data.invoices.find(i => i.id === c.invoiceId) : undefined }))
+      .map(c => ({ c, inv: c.invoiceId ? invoiceById.get(c.invoiceId) : undefined }))
       .filter(x => !!x.inv && x.inv.customerId !== x.c.customerId),
-    [data.collections, data.invoices]
+    [data.collections, invoiceById]
   );
-  const misplacedTotal = misplacedCollections.reduce((s, x) => s + Number(x.c.amount || 0), 0);
+  const misplacedTotal = misplacedCollections.reduce((s, x) => s + toAmount(x.c.amount), 0);
   const totalReturns = returnsScope.value;
   // tip25 (خطوة 1): مجموع مرتجعات المندوبين من التعريف الواحد، لا من totalValue خام
   const repReturnValues = filteredRepReturns.map(r => getRepresentativeReturnValue(r, data.products));
@@ -1064,7 +1070,7 @@ export default function Reports() {
             <p className="text-slate-700 dark:text-slate-200">
               {/* tip30-٣: نفس الفلتر = نفس الرقم. السطر ده كان بيطبع ملخص كل الفترة جنب ورقة
                   مطبوعة بنطاق الفترة — الرقم على الشاشة لازم يقرأ من نفس مصدر الورقة. */}
-              تكلفة المبيعات: <span className="font-mono" dir="ltr">{(profitVisible ? formatCurrency(Number(periodProfitSummary.cost || 0), currency) : 'مقفول')}</span>
+              تكلفة المبيعات: <span className="font-mono" dir="ltr">{(profitVisible ? formatCurrency(toAmount(periodProfitSummary.cost), currency) : 'مقفول')}</span>
               {' | '}تقييم المخزون (من الطبقات): <span className="font-mono" dir="ltr">{(profitVisible ? formatCurrency(valuation.value, currency) : 'مقفول')}</span>
               {valuation.unknownLayers
                 ? ` | ${valuation.unknownLayers} طبقة/صنف بتكلفة غير معروفة خارج التقييم${valuation.unknownLayerNames.length ? `: ${valuation.unknownLayerNames.join('، ')}` : ''}`

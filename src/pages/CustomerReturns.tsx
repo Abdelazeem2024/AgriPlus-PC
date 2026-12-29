@@ -10,7 +10,7 @@ import { useApp } from '../store/AppContext';
 import { customerRiskOf, customerRiskConfirmText, customerIsStopped } from '../lib/customerRisk';
 import { formatCurrency, formatDate, includesArabic, todayLocalDate, invoiceDateOnSave } from '../lib/utils';
 import { getCustomerBalance, collectCustomerUnreadableAmounts, lastCustomerSalePrice, allocateCustomerReturnCostParts } from '../lib/accounting';
-import { moneyCellText } from '../lib/amounts';
+import { moneyCellText, toAmount } from '../lib/amounts';
 import type { InvoiceItem } from '../types';
 import { appAlert, appConfirm } from '../lib/dialogs';
 import { isCancelledReturn, cancellationLabel, liveReturns, visibleNotes, cancellationNotes, cashKeptMarker } from '../lib/returnCancel';
@@ -102,10 +102,10 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
       productId: i.productId,
       productName: i.productName,
       quantity: Number(i.quantity) || 0,
-      unitPrice: Number(i.unitPrice) || 0,
-      total: Number(i.total) || 0
+      unitPrice: toAmount(i.unitPrice),
+      total: toAmount(i.total)
     })));
-    setRefundAmount(Number(r.refundAmount) > 0 ? Number(r.refundAmount) : '');
+    setRefundAmount(toAmount(r.refundAmount) > 0 ? toAmount(r.refundAmount) : '');
     setRefundRaw(null);
     setShowForm(true);
   };
@@ -252,9 +252,9 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
       for (const part of alloc.parts) {
         const srcInv = part.invoiceId ? data.invoices.find((i: any) => String(i.id) === String(part.invoiceId)) : null;
         const line = srcInv && part.invoiceLineIndex !== undefined ? srcInv.items[part.invoiceLineIndex] : null;
-        if (srcInv && line && Number(srcInv.discount) > 0 && Number(line.quantity) > 0) {
-          const lineNetUnit = (Number(line.total) - (Number(line.discountSharePi) || 0) / 100) / Number(line.quantity);
-          const ratio = Number(line.unitPrice) > 0 ? lineNetUnit / Number(line.unitPrice) : 1;
+        if (srcInv && line && toAmount(srcInv.discount) > 0 && Number(line.quantity) > 0) {
+          const lineNetUnit = (toAmount(line.total) - toAmount(line.discountSharePi) / 100) / Number(line.quantity);
+          const ratio = toAmount(line.unitPrice) > 0 ? lineNetUnit / toAmount(line.unitPrice) : 1;
           net += part.quantity * item.unitPrice * Math.min(1, Math.max(0, ratio));
         } else {
           net += part.quantity * item.unitPrice;
@@ -314,7 +314,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
       appAlert('اختر العميل وأضف أصنافاً');
       return;
     }
-    if (!invoiceId && items.some(i => !(Number(i.unitPrice) > 0))) {
+    if (!invoiceId && items.some(i => !(toAmount(i.unitPrice) > 0))) {
       appAlert('فيه بند في المرتجع غير المرتبط بفاتورة بسعر وحدة فارغ أو صفر — اكتب قيمته يدويًا، ولن يُحفظ المرتجع من دونها.');
       return;
     }
@@ -333,7 +333,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
         : `المبلغ المسترد «${refundRaw ?? ''}» مش رقم واضح — اكتبه بوضوح أو اتركه فارغاً.${fieldTextHint(refundRaw ?? '')}`);
       return;
     }
-    const refundVal = refundAmount === '' ? 0 : Number(refundAmount);
+    const refundVal = refundAmount === '' ? 0 : toAmount(refundAmount);
     if (refundVal < 0) {
       appAlert('المبلغ المسترد لا يمكن أن يكون سالباً');
       return;
@@ -467,7 +467,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                   {r.items.map(i => `${i.productName} (${i.quantity})`).join('، ')}
                 </td>
                 <td className="p-4 font-bold text-blue-600">{moneyCellText(r.total)}
-                  {Number((r as any).discount) > 0 && <span className="block text-[11px] font-normal text-amber-600 dark:text-amber-400">خصم المرتجع −{formatCurrency(Number((r as any).discount))}</span>}
+                  {toAmount((r as any).discount) > 0 && <span className="block text-[11px] font-normal text-amber-600 dark:text-amber-400">خصم المرتجع −{formatCurrency(toAmount((r as any).discount))}</span>}
                 </td>
                 <td className="p-4 text-slate-500">
                   {isCancelledReturn(r) && (
@@ -649,7 +649,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
 
             {/* D4 (قرار ١٤ ديسمبر): معاينة أثر المبلغ على الرصيد قبل الحفظ — الكاش الخارج والباقي خصم. */}
             {(() => {
-              const cashOut = Math.max(0, Number(refundAmount === '' ? 0 : refundAmount) || 0);
+              const cashOut = Math.max(0, toAmount(refundAmount === '' ? 0 : refundAmount));
               const onAccount = Math.max(0, Math.round((netReturnTotal - cashOut) * 100) / 100);
               const balanceAfter = customerCurrentBalance == null
                 ? null

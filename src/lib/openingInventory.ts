@@ -11,7 +11,7 @@ import type {
   Representative,
   StockMovement
 } from '../types';
-import { consumeFifoLayers, pushInventoryLayer } from './accounting';
+import { consumeFifoLayers, pushInventoryLayer, settleShortfallParts, type ConsumedLayerPart } from './accounting';
 import { formatCurrency, generateId, normalizeArabic, todayLocalDate, roundMoney, roundRate4, getCurrentShopCurrency } from './utils';
 import { readRate, rateProblemMessage } from './amounts';
 import { readOpeningLineCost, openingLineValue } from './lineCost';
@@ -105,7 +105,7 @@ export interface OpeningContextState {
 export function detectOpeningContextState(data: Pick<
   AppData,
   'products' | 'invoices' | 'stockReceipts' | 'stockMovements' | 'openingInventoryDocs'
->): OpeningContextState {
+> & { oldestActivityDate?: string | null }): OpeningContextState {
   const docs = data.openingInventoryDocs || [];
   const approvedDocs = docs.filter(d => d.status === 'approved');
   const draftDocs = docs.filter(d => d.status === 'draft');
@@ -121,7 +121,10 @@ export function detectOpeningContextState(data: Pick<
     ...(data.stockMovements || []).map(m => m.date)
   ].filter(Boolean).sort();
 
-  const earliestActivityDate = allDates[0] || null;
+  // U10: أقدم نشاط القاعدة (MIN) يغلب القائمة المقصوصة في الذاكرة.
+  const dbOldest = typeof data.oldestActivityDate === 'string' && data.oldestActivityDate
+    ? data.oldestActivityDate.slice(0, 10) : null;
+  const earliestActivityDate = [dbOldest, allDates[0] || null].filter(Boolean).sort()[0] || null;
   const hasExistingActivity =
     invoiceCount > 0 || stockReceiptCount > 0 || stockMovementCount > 0 || productsWithStockCount > 0;
 
@@ -595,6 +598,43 @@ export function applyOpeningInventoryToData(
     });
   }
 
+  // 1.7.56: اعتماد أول مدة يغطي عجز بيع سابق (٥×١٠٠ + عجز٣ ثم +١٠×١٢٠)
+  // بنفس حكم الاستلام: الجزء المسدد يدخل consumedLayers (التكلفة ٨٦٠)،
+  // والطبقة الجديدة تنقص بمقدار ما غطّى السالب/العجز فلا طبقة شبحية.
+  let nextInvoices: any[] = prevData.invoices || [];
+  for (const pid of qtyByProduct.keys()) {
+    const added = qtyByProduct.get(pid) || 0;
+    const prevStock = Number((prevData.products || []).find((x: any) => x.id === pid)?.currentStock) || 0;
+    const deficitBefore = Math.max(0, -prevStock);
+    const tagged = nextInvoices.reduce((sum: number, inv: any) => sum
+      + (inv.items || []).filter((it: any) => it.productId === pid)
+        .reduce((x: number, it: any) => x + Math.max(0, Number(it.stockShortfall) || 0), 0), 0);
+    const settleQty = Math.min(added, tagged);
+    const reduction = Math.min(added, Math.max(Math.min(deficitBefore, added), settleQty));
+    if (!(reduction > 0.000001)) continue;
+    let reduceLeft = reduction;
+    let partLeft = settleQty;
+    const parts: ConsumedLayerPart[] = [];
+    nextLayers = nextLayers.map((l: any) => {
+      if (!(reduceLeft > 0.000001) || l.productId !== pid || String(l.receiptId || '') !== `opening:${approvedDoc.id}`) return l;
+      const take = Math.min(Number(l.quantity) || 0, reduceLeft);
+      reduceLeft = Math.round((reduceLeft - take) * 10000) / 10000;
+      const partQty = Math.min(take, partLeft);
+      if (partQty > 0.000001) {
+        partLeft = Math.round((partLeft - partQty) * 10000) / 10000;
+        parts.push({
+          layerId: String(l.id), productId: pid, quantity: partQty,
+          unitCost: Number(l.unitCost) || 0, costUnknown: l.costUnknown === true || !(Number(l.unitCost) > 0),
+          date: String(l.date || approvedDoc.openingDate || ''),
+          ...(typeof l.seq === 'number' ? { seq: l.seq } : {}),
+          receiptId: String(l.receiptId || '')
+        });
+      }
+      return { ...l, quantity: Math.round(((Number(l.quantity) || 0) - take) * 10000) / 10000 };
+    }).filter((l: any) => (Number(l.quantity) || 0) > 0.000001);
+    if (parts.length) nextInvoices = settleShortfallParts(nextInvoices, pid, parts).invoices;
+  }
+
   const existingDocs = prevData.openingInventoryDocs || [];
   const docExists = existingDocs.some(d => d.id === approvedDoc.id);
   const nextDocs = docExists
@@ -619,6 +659,7 @@ export function applyOpeningInventoryToData(
     nextData: {
       ...prevData,
       products: nextProducts,
+      invoices: nextInvoices,
       inventoryLayers: nextLayers,
       stockMovements: [...newMovements, ...(prevData.stockMovements || [])],
       openingInventoryDocs: nextDocs,
@@ -740,6 +781,7 @@ export function applyOpeningAdjustmentToData(
   }
 
   let nextLayers: InventoryLayer[] = [...(prevData.inventoryLayers || [])];
+  let nextInvoices: any[] = prevData.invoices || [];
   const newMovements: StockMovement[] = [];
   const adjId = generateId();
 
@@ -750,17 +792,42 @@ export function applyOpeningAdjustmentToData(
     const prod = productById.get(item.productId)!;
     if (item.deltaQuantity > 0) {
       const deficitBefore = Math.max(0, -(Number(item.previousStock) || 0));
-      const layerQty = Math.max(0, Math.round((item.deltaQuantity - deficitBefore) * 10000) / 10000);
+      // 1.7.56: دفعة إضافية +١٠×١٢٠ فوق عجز ٣ من بيع ٨ (٥×١٠٠) تسدّد العجز
+      // كالاستلام: ٣×١٢٠ تدخل consumedLayers (تكلفة ٨٦٠/ربح ١٥٤٠/مجهول ٠)
+      // والطبقة الباقية ٧ فقط — لا عجز مفتوح ولا طبقة شبحية.
+      const tagged = nextInvoices.reduce((sum: number, inv: any) => sum
+        + (inv.items || []).filter((it: any) => it.productId === item.productId)
+          .reduce((x: number, it: any) => x + Math.max(0, Number(it.stockShortfall) || 0), 0), 0);
+      const settleQty = Math.min(item.deltaQuantity, tagged);
+      const reduction = Math.min(item.deltaQuantity, Math.max(Math.min(deficitBefore, item.deltaQuantity), settleQty));
+      const beforeIds = new Set(nextLayers.map((l: any) => String(l.id)));
       nextLayers = pushInventoryLayer(
         nextLayers,
         item.productId,
-        layerQty,
+        item.deltaQuantity,
         item.unitCost,
         `opening-adj:${adjId}`,
         input.date,
         // المجهولة تفضل مجهولة على الطبقة، زي باب الاعتماد بالظبط
         (item as any).costUnknown === true
       );
+      const newLayer: any = nextLayers.find((l: any) => !beforeIds.has(String(l.id)));
+      if (newLayer && reduction > 0.000001) {
+        const remainQty = Math.round((item.deltaQuantity - reduction) * 10000) / 10000;
+        nextLayers = remainQty > 0.000001
+          ? nextLayers.map((l: any) => String(l.id) === String(newLayer.id) ? { ...l, quantity: remainQty } : l)
+          : nextLayers.filter((l: any) => String(l.id) !== String(newLayer.id));
+      }
+      if (newLayer && settleQty > 0.000001) {
+        nextInvoices = settleShortfallParts(nextInvoices, item.productId, [{
+          layerId: String(newLayer.id), productId: item.productId, quantity: settleQty,
+          unitCost: Number(item.unitCost) || 0,
+          costUnknown: (item as any).costUnknown === true || !(Number(item.unitCost) > 0),
+          date: String(input.date || ''),
+          ...(typeof newLayer.seq === 'number' ? { seq: newLayer.seq } : {}),
+          receiptId: `opening-adj:${adjId}`
+        }]).invoices;
+      }
       const adjValue = openingLineValue(item);
       if (adjValue.value != null && adjValue.value > 0) lastPositiveCost.set(item.productId, adjValue.value);
     } else {
@@ -850,6 +917,7 @@ export function applyOpeningAdjustmentToData(
     nextData: {
       ...prevData,
       products: nextProducts,
+      invoices: nextInvoices,
       inventoryLayers: nextLayers,
       stockMovements: [...newMovements, ...(prevData.stockMovements || [])],
       openingInventoryAdjustments: [adjustment, ...(prevData.openingInventoryAdjustments || [])],

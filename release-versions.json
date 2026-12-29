@@ -410,11 +410,51 @@
       "version": "1.7.55",
       "commit": "unknown-not-yet-uploaded",
       "zip": "agri-plus-src-1.7.55-modified-only.zip",
+      "sha256": "10e81782952c0e0b5e9f60213716e3562881396f13c1c977689c6671264d0c62",
+      "bytes": 108521,
+      "buildId": "1.7.55-98927d3d39ff",
+      "status": "uploaded-built-success",
+      "note": "حزمة ملفات معدلة فقط تراكمية مقابل 1.7.54 في المستودع (12 ملفًا في الزيب، 11 تُرفع وبيان السلامة gitignored)؛ رُفعت وبُنيت بنجاح على GitHub 2026-12-28 وحُمّل الـinstaller. تجاوزتها 1.7.56 التراكمية، لا تعيد رفع 1.7.55."
+    },
+    {
+      "version": "1.7.56",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.56-modified-only.zip",
+      "sha256": "37746f553f6432517e39151700fc06779dd2f1c86f976ac3554e856fe89607bf",
+      "bytes": 944831,
+      "buildId": "1.7.56-7a10ae95b351",
+      "status": "delivered-not-uploaded-confirmed",
+      "note": "حزمة ملفات معدلة فقط تراكمية مقابل 1.7.55 في المستودع؛ تبسيط كود المطوّر اليومي بقرار المالك: جزء ثابت سري يليه مباشرة (اليوم+الشهر+٥) رقمان فقط، بلا شرطة وبلا حرف تحقق وبلا مولّد. بصمة الزيب وحجمه في قائمة الملفات المرافقة."
+    },
+    {
+      "version": "1.7.57",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.57-modified-files.zip",
+      "sha256": "73cfcaef6e4d00f27f0e30189e76b9a04bd3fbf68e9124c1821de9f2d2f1cb4b",
+      "bytes": 969679,
+      "buildId": "1.7.57-e6c4e10c746c",
+      "status": "delivered-not-uploaded",
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.55 في المستودع؛ قرارا المالك: استيراد كامل يستبدل كل البيانات عدا التفعيل الحالي، ومرتجع قديم مجهول الطبقة بتكلفة يدوية وفراغ/صفر لا يحفظ."
+    },
+    {
+      "version": "1.7.58",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.58-modified-only.zip",
       "sha256": "unknown-pending-packaging-see-file-list",
       "bytes": "unknown-pending-packaging-see-file-list",
-      "buildId": "1.7.55-98927d3d39ff",
+      "buildId": "1.7.58-1f6f4262e8fb",
       "status": "pending-packaging",
-      "note": "حزمة ملفات معدلة فقط تراكمية مقابل 1.7.54 في المستودع؛ إصلاح جذري لفشل CI: حراس مفتاح التحديث تقبل المهيأ أو المعطل باتساق، وCI يولد .gitattributes القانوني إن غاب الملف المخفي. بصمة الزيب وحجمه في قائمة الملفات المرافقة."
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.55 في المستودع؛ إصلاح حذف مرتجع المندوب وترميم الطبقات المتضررة."
+    },
+    {
+      "version": "1.7.59",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.59-modified-only.zip",
+      "sha256": "unknown-pending-packaging-see-file-list",
+      "bytes": "unknown-pending-packaging-see-file-list",
+      "buildId": "1.7.59-6a0ddc669ad2",
+      "status": "pending-packaging",
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.55 في المستودع؛ تحقق دليل repdel الخارجي على سيناريوهات حذف مرتجع المندوب، وحارس معرّف مكرر في الحفظ التفاضلي وبنائه."
     }
   ]
 }

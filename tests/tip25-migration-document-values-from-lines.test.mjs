@@ -179,7 +179,7 @@ await test('مسار استيراد JSON بيمشي على نفس التعمير
     inventoryLayers: [], openingInventoryDocs: [], openingInventoryAdjustments: [], representativeReturns: [],
     stockReceipts: [{ id: 's9', representativeId: 'r1', representativeName: 'مندوب', items: [{ productId: 'p1', productName: 'مبيد', quantity: 10, unitCost: 150 }], totalValue: null, paidAmount: null, date: D, notes: '', createdAt: D }]
   };
-  const res = dbMod.importJson(JSON.stringify(payload));
+  const res = dbMod.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   console.log('      الاستيراد:', res.success, '|', (res.warnings || []).join(' | ').slice(0, 200));
   assert.equal(res.success, true, 'الاستيراد فشل');
   const c = new Compat(DB, { readonly: true });

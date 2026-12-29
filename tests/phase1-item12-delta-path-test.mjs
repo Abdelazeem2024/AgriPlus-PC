@@ -55,7 +55,7 @@ await test('ب) حفظ ينقص منه جدول: يُرفض قبل أي كتاب
 await test('ج) حفظ بعد استعادة: الاستعادة الجزئية لا تُسقط الغائب والحفظ التالي لا يمسحه', async () => {
   const before = db.loadAllData();
   const json = { customers: before.customers, products: before.products, invoices: before.invoices, settings: before.settings };
-  const imported = db.importJson(JSON.stringify(json));
+  const imported = db.importJson(JSON.stringify(json), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   assert.equal(imported.success, true, 'استيراد/استعادة جزئية فشلت: ' + (imported.error || ''));
   const mid = db.loadAllData();
   assert.equal(mid.stockMovements.length, before.stockMovements.length, 'الاستعادة الجزئية مسحت حركات المخزون');

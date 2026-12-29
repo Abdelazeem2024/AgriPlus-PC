@@ -13,7 +13,7 @@ const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.string
 eq('١) المقاس محفوظ A5 قبل الاستيراد', db.loadAllData().settings?.invoicePaperSize, 'A5');
 // ملف قديم: settings بلا invoicePaperSize
 const legacy = JSON.stringify({ ...base, settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' }, license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true } });
-const res = db.importJson(legacy, []);
+const res = db.importJson(legacy, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 console.log('  نتيجة الاستيراد:', JSON.stringify({ success: res && res.success }).slice(0, 100));
 eq('٢) الاستيراد نجح', res && res.success, true);
 eq('٣) المقاس فضل A5 (الغياب ما مسحوش)', db.loadAllData().settings?.invoicePaperSize, 'A5');

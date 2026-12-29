@@ -85,14 +85,14 @@ check('حفظ أساسي', res.success === true, JSON.stringify(res));
 // A3 (1.7.48): [] الصريحة تستبدل بفارغ وتدور كما هي؛ الغياب وحده يُبقي الحالي.
 {
   const p2 = basePayload({ collections: [], returns: [] });
-  const r2 = db.importJson(JSON.stringify(p2), []);
+  const r2 = db.importJson(JSON.stringify(p2), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   const loaded = db.loadAllData();
   check('A3 قسم [] صريح في الاستيراد يستبدل بفارغ', (loaded.collections || []).length === 0,
     `collections=${(loaded.collections || []).length} res=${JSON.stringify(r2).slice(0, 200)}`);
   const p3 = basePayload(); delete p3.collections; delete p3.returns;
-  db.importJson(JSON.stringify(basePayload()), []);
+  db.importJson(JSON.stringify(basePayload()), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   const before = (db.loadAllData().collections || []).length;
-  db.importJson(JSON.stringify(p3), ['collections', 'returns']);
+  db.importJson(JSON.stringify(p3), ['collections', 'returns'], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
   check('A3 قسم غائب في الاستيراد يبقي الحالي', before >= 1 && (db.loadAllData().collections || []).length === before,
     `before=${before} after=${(db.loadAllData().collections || []).length}`);
 }
@@ -103,7 +103,7 @@ check('حفظ أساسي', res.success === true, JSON.stringify(res));
   bad.invoices = [{ ...bad.invoices[0], id: 'i-bad', date: '2026-02-30' }];
   let refused = false;
   try {
-    const r = db.importJson ? db.importJson(JSON.stringify(bad)) : null;
+    const r = db.importJson ? db.importJson(JSON.stringify(bad), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true }) : null;
     refused = !r || r.success === false;
   } catch { refused = true; }
   check('R-031 تاريخ مستند فاسد مرفوض', refused);

@@ -11,7 +11,7 @@ const base = { customers: [{ id: 'c1', name: 'عميل', phone: '', address: '',
 db.saveAllData(base);
 let pass = 0, fail = 0;
 const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.stringify(want); globalThis.__agriCheck?.(ok ? 1 : 0, ok ? 0 : 1);  ok ? pass++ : fail++; console.log(`  ${ok ? '✓' : '✗'} ${name}${ok ? '' : ` — متوقع ${JSON.stringify(want)} · مقاس ${JSON.stringify(got)}`}`); };
-const run = (payload) => db.importJson(JSON.stringify(payload), []);
+const run = (payload) => db.importJson(JSON.stringify(payload), [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 
 // ١) مبلغ سالب في تحصيل
 const negCollection = run({ ...base, collections: [{ id: 'c9', customerId: 'c1', customerName: 'عميل', amount: -50, date: D, notes: '', createdAt: D }] });

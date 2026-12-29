@@ -2,7 +2,7 @@ import { Users, UserCheck, Package, TrendingUp, Wallet, RotateCcw, AlertTriangle
 import { liveReturns } from '../lib/returnCancel';
 import { useApp } from '../store/AppContext';
 import { formatCurrency, formatDate, todayLocalDate } from '../lib/utils';
-import { sumAmounts } from '../lib/amounts';
+import { sumAmounts, toAmount } from '../lib/amounts';
 import { getNetCollections, netCollectionsWarning, sumMoneyRows, invoiceHasUnreadableAmount, returnHasUnreadableAmount, countInvoiceUnreadableFields, countReturnUnreadableFields, collectUnreadableAmounts, namedExclusionLines, unreadableCollections, documentTotalMismatches, documentMismatchNoteText } from '../lib/accounting';
 import { totalExpenses } from '../lib/expenses';
 import { cashKeptOf } from '../lib/returnCancel';
@@ -63,7 +63,7 @@ export default function Dashboard() {
   );
   const todayRefunds = liveReturns(data.returns)
     .filter((r: any) => String(r.date || '').slice(0, 10) === todayKey)
-    .reduce((x: number, r: any) => x + (Number(r.refundAmount) || 0), 0)
+    .reduce((x: number, r: any) => x + toAmount(r.refundAmount), 0)
     + (data.returns || [])
       .filter((r: any) => String(r.cancelledAt || '').slice(0, 10) === todayKey)
       .reduce((x: number, r: any) => x + cashKeptOf(r), 0);

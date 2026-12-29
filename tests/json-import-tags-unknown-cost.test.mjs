@@ -33,7 +33,7 @@ test('٠) المنقّح فعلاً بلا costAtSale والكامل بيحمل�
   assert.equal(db.exportJson().includes('costAtSale'), true, 'الكامل بلا تكلفة');
 });
 
-const res = db.importJson(exported);
+const res = db.importJson(exported, [], { sanitizedConfirmed: true, noFingerprintConfirmed: true, differencesConfirmed: true });
 test('١) الاستيراد نجح', () => {
   assert.equal(res && res.success, true, 'الاستيراد فشل: ' + JSON.stringify(res && (res.message || res.error)));
 });

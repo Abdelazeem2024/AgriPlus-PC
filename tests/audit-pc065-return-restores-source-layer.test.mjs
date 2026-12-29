@@ -57,7 +57,7 @@ const layers = (db.loadAllData().inventoryLayers || []).filter(l => l.productId 
   .map(l => ({ q: Number(l.quantity || 0), cost: Number(l.unitCost || 0), date: String(l.date || '').slice(0, 10) }))
   .sort((a, b) => a.date.localeCompare(b.date));
 console.log(`  الطبقات: ${JSON.stringify(layers)}`);
-eq('١) الطبقة الأصلية رجعت ٤×٦٠ بتاريخ 12-01', layers.some(l => l.q === 4 && l.cost === 60 && l.date === '2026-12-01'), true);
+eq('١) الطبقة الأصلية رجعت ٤×٦٠ بتاريخ 12-01 (مقسومة بإتاحة المرتجع U01)', layers.filter(l => l.cost === 60 && l.date === '2026-12-01').reduce((sum, l) => sum + l.q, 0), 4);
 eq('٢) والطبقة التانية فضلت ٥×٨٠ بتاريخ 12-05', layers.some(l => l.q === 5 && l.cost === 80 && l.date === '2026-12-05'), true);
 eq('٣) ومفيش طبقة مرتجع بتاريخ 12-20', layers.some(l => l.date === '2026-12-20'), false);
 eq('٤) وإجمالي الوحدات ٩ (١٠ − بيع ٢ + مرتجع ١)', layers.reduce((s, l) => s + l.q, 0), 9);

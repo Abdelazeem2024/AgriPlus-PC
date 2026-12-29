@@ -39,8 +39,8 @@ eq('٣) ومفيش صفر مدسوس في أي سطر', allUnknown.lines.every((
 const layers = [{ id: 'l1', productId: 'p1', quantity: 10, unitCost: 100, receiptId: 'r1', date: '2026-12-01' }];
 const partial = priceRepReturnByFifo(items, layers);
 console.log('  جزئي ⇒ ' + JSON.stringify({ total: partial.total, unknownLines: partial.unknownLines, allUnknown: partial.allUnknown }));
-eq('٤) التسعير الجزئي بيرجّع رقم', typeof partial.total, 'number');
-eq('٥) والرقم = تكلفة السطر المعروف (١×١٠٠)', partial.total, 100);
+eq('٤) جزئي بلا تكلفة يدوية لا يُحفظ وإجماليه غير معروف', partial.total, null);
+eq('٥) والسطر المعروف وحده ١×١٠٠', partial.lines[0].total, 100);
 eq('٦) وسطر واحد بس مجهول', partial.unknownLines, 1);
 
 // ── (٣) كل السطور معروفة ⇒ رقم كامل

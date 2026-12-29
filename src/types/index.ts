@@ -287,11 +287,12 @@ export interface RepresentativeReturn {
     productName: string;
     quantity: number;
     unitPrice?: number;
+    manualUnitCost?: number; unknownQty?: number; priceSource?: 'fifo'|'manual'|'fifo+manual';
     /**
      * AG-P2-M81: الأجزاء اللي اتخصمت من طبقات FIFO وقت المرتجع — بهويتها (id الطبقة، الكمية،
      * التكلفة، التاريخ، الترتيب) حتى يرجع حذف المرتجع **نفس الوحدات**، مش تقديراً.
      */
-    consumedLayers?: { layerId: string; productId: string; quantity: number; unitCost: number; costUnknown: boolean; date: string; seq?: number }[];
+    consumedLayers?: { layerId: string; productId: string; quantity: number; unitCost: number; costUnknown: boolean; date: string; seq?: number; receiptId?: string; availableFrom?: string; manualCost?: boolean }[];
   }[];
   totalValue: number | string | null; // قيمة البضاعة المرجعة — null = غياب، نص = غير مقروء كما كتبه المحل
   paidAmount?: number | string | null;
