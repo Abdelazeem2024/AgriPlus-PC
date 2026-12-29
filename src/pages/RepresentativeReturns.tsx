@@ -3,7 +3,7 @@ import { useWriteForm } from '../lib/useWriteForm';
 import { Pager, usePaged } from '../components/Pager';
 import { useUnsavedWork } from '../lib/useUnsavedWork';
 import { useState } from 'react';
-import { Plus, Search, Trash2, RotateCcw } from 'lucide-react';
+import { Plus, Search, Trash2, RotateCcw, Pencil } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { getRepresentativeReturnValue } from '../lib/accounting';
 import { priceRepReturnByFifo, repKnownLayers } from '../lib/repReturnPricing';
@@ -22,10 +22,11 @@ import { quantityProblemMessage, priceProblemMessage } from '../lib/fieldTexts';
  */
 export default function RepresentativeReturns() {
   const submitWrite = useWriteForm();
-  const { data, addRepresentativeReturn, deleteRepresentativeReturn } = useApp();
+  const { data, addRepresentativeReturn, updateRepresentativeReturn, deleteRepresentativeReturn } = useApp();
   const profitGate = useProfitUnlock();
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState('');
   useUnsavedWork(showForm);
 
   // Form state
@@ -90,7 +91,7 @@ export default function RepresentativeReturns() {
     const typedPrice = Number(priceRead.value) || 0;
     const returnDate = invoiceDateOnSave(date, dateEdited);
     const candidate = { productId: product.id, productName: product.name, quantity: qty, manualUnitCost: typedPrice };
-    const priced = priceRepReturnByFifo([...items, candidate] as any, repKnownLayers(data, repId, returnDate), { notAfterDate: returnDate });
+    const priced = priceRepReturnByFifo([...items, candidate] as any, repKnownLayers(previewData(), repId, returnDate), { notAfterDate: returnDate });
     const line = priced.lines[priced.lines.length - 1];
     if (line.unknownQty > 0 && !(typedPrice > 0)) {
       appAlert(`تكلفة ${line.unknownQty} وحدة من «${product.name}» غير معروفة — اكتب تكلفتها يدويًا قبل الإضافة، ولن يُحفظ المرتجع بفراغ أو صفر.`);
@@ -101,8 +102,9 @@ export default function RepresentativeReturns() {
       return;
     }
     const alreadyAdded = items.filter(i => i.productId === product.id).reduce((s, i) => s + i.quantity, 0);
-    if (alreadyAdded + qty > product.currentStock) {
-      appAlert(`المخزون غير كافٍ للصنف "${product.name}". المتاح: ${product.currentStock}`);
+    const stockAvail = product.currentStock + editingQtyOf(product.id);
+    if (alreadyAdded + qty > stockAvail) {
+      appAlert(`المخزون غير كافٍ للصنف "${product.name}". المتاح: ${stockAvail}`);
       return;
     }
     setItems([...items, { ...candidate, unitPrice: line.unitPrice }]);
@@ -112,10 +114,54 @@ export default function RepresentativeReturns() {
     setUnitPrice(0);
   };
 
+  // تعديل مرتجع مندوب (قرار المالك 2026-12-29): المعاينة والتسعير على حالة ما قبل
+  // المرتجع اللي بيتعدّل — طبقاته المستهلكة راجعة بهويتها، وكميته راجعة للمخزون
+  // وللمتاح للارتجاع — فلا يترفض تعديل الكمية نفسها ولا يتسعّر من طبقة ناقصة.
+  const editingReturn = editingId ? (data.representativeReturns || []).find(r => r.id === editingId) : null;
+  const editingQtyOf = (productId: string) => editingReturn
+    ? (editingReturn.items || []).filter(i => i.productId === productId).reduce((x, i) => x + (Number(i.quantity) || 0), 0) : 0;
+  const previewData = () => {
+    if (!editingReturn) return data;
+    let layers = [...(data.inventoryLayers || [])];
+    for (const item of (editingReturn.items || [])) {
+      for (const part of ((item as any).consumedLayers || [])) {
+        const idx = layers.findIndex(l => String(l.id) === String(part.layerId) && String(l.productId) === String(item.productId));
+        if (idx >= 0) layers = layers.map((l, i) => i === idx ? { ...l, quantity: Math.round((Number(l.quantity) + (Number(part.quantity) || 0)) * 10000) / 10000 } : l);
+        else if (part.layerId && !String(part.layerId).startsWith('manual:')) layers = [...layers, {
+          id: String(part.layerId), productId: item.productId, quantity: Number(part.quantity) || 0,
+          unitCost: Number(part.unitCost) || 0, receiptId: part.receiptId, date: part.date,
+          ...(typeof part.seq === 'number' ? { seq: part.seq } : {}), createdAt: editingReturn.createdAt
+        } as any];
+      }
+    }
+    return { ...data, inventoryLayers: layers };
+  };
+  const startEdit = (r: any) => {
+    setEditingId(r.id);
+    setRepId(r.representativeId || '');
+    setDate(r.date || todayLocalDate());
+    setDateEdited(true);
+    setNotes(visibleNotes(r));
+    setItems((r.items || []).map((i: any) => ({
+      productId: i.productId, productName: i.productName,
+      quantity: Number(i.quantity) || 0, unitPrice: Number(i.unitPrice) || 0,
+      manualUnitCost: Number(i.manualUnitCost) || 0
+    })));
+    setSelectedProductId(''); setProductSearch(''); setQty(1); setUnitPrice(0);
+    setQtyRaw(null); setUnitPriceRaw(null);
+    setShowForm(true);
+  };
+  const resetForm = () => {
+    setShowForm(false); setEditingId(''); setRepId(''); setItems([]); setNotes('');
+    setDate(todayLocalDate()); setDateEdited(false);
+    setSelectedProductId(''); setProductSearch(''); setQty(1); setUnitPrice(0);
+    setQtyRaw(null); setUnitPriceRaw(null);
+  };
+
   // tip25 (خطوة 1): نفس تعريف القائمة والكشف — الملف الواحد ما فيهوش رقمين
   // ١٥ ديسمبر (مقاس المحاكاة): المعاينة بتمشي على نفس توزيع FIFO اللي الحفظ بيمشيه — كانت
   // بتعرض (كمية × سعر مكتوب) بعد دمج السطور (٧×٢٠٠ = ١٤٠٠) والحفظ يسجّل ٩٠٠.
-  const fifoPreview = priceRepReturnByFifo(items as any, repKnownLayers(data, repId, invoiceDateOnSave(date, dateEdited)), { notAfterDate: invoiceDateOnSave(date, dateEdited) });
+  const fifoPreview = priceRepReturnByFifo(items as any, repKnownLayers(previewData(), repId, invoiceDateOnSave(date, dateEdited)), { notAfterDate: invoiceDateOnSave(date, dateEdited) });
   const totalValue = fifoPreview.total;
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -129,23 +175,20 @@ export default function RepresentativeReturns() {
     // حفظ بلا سكوت: لو الحارس رمى، المحل يشوف كلمة بدل ما يقعد يستنى حفظ ما حصلش
     let ok = false;
     try {
-      ok = await write(() => addRepresentativeReturn({
-      representativeId: repId,
-      representativeName: rep.name,
-      items: items.map(i => ({ productId: i.productId, productName: i.productName, quantity: i.quantity, unitPrice: i.unitPrice, manualUnitCost: i.manualUnitCost })),
-      totalValue,
-      date: invoiceDateOnSave(date, dateEdited),
-      notes
-    }));
+      const payload = {
+        representativeId: repId,
+        representativeName: rep.name,
+        items: items.map(i => ({ productId: i.productId, productName: i.productName, quantity: i.quantity, unitPrice: i.unitPrice, manualUnitCost: i.manualUnitCost })),
+        totalValue,
+        date: invoiceDateOnSave(date, dateEdited),
+        notes
+      };
+      ok = await write(() => editingId ? updateRepresentativeReturn(editingId, payload) : addRepresentativeReturn(payload));
     } catch (e) {
       appAlert(`تعذّر الحفظ: ${String((e as any)?.message || e)}` + '\nلم يُحفظ شيء.');
     }
     if (!ok) return;
-    setShowForm(false);
-    setRepId('');
-    setItems([]);
-    setNotes('');
-    setDate(todayLocalDate());
+    resetForm();
   });
   };
 
@@ -157,7 +200,7 @@ export default function RepresentativeReturns() {
           {profitGate.bar}
           <p className="text-sm text-slate-500">إرجاع بضاعة إلى مندوب الشركة — يخصم من رصيده ومن المخزون</p>
         </div>
-        <button onClick={() => { setDate(todayLocalDate()); setShowForm(true); }} className="flex items-center gap-2 bg-accent-bg text-white px-4 py-2.5 rounded-xl font-medium hover:bg-emerald-600">
+        <button onClick={() => { resetForm(); setShowForm(true); }} className="flex items-center gap-2 bg-accent-bg text-white px-4 py-2.5 rounded-xl font-medium hover:bg-emerald-600">
           <Plus className="w-4 h-4" /> تسجيل مرتجع مندوب
         </button>
       </div>
@@ -196,10 +239,20 @@ export default function RepresentativeReturns() {
                 <td className="p-4 font-bold text-orange-600">{!profitGate.unlocked ? 'مقفول' : (() => { const v = getRepresentativeReturnValue(r, data.products); return v === null ? 'غير مقروء' : formatCurrency(v); })()}</td>
                 <td className="p-4 text-slate-500">{visibleNotes(r) || '—'}</td>
                 <td className="p-4">
-                  <button onClick={() => submitWrite('deleteRepresentativeReturn:' + r.id, async write => write(() => deleteRepresentativeReturn(r.id)))}
-                    className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/30">
-                    <Trash2 className="w-4 h-4 text-danger" />
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button onClick={() => startEdit(r)}
+                      className="px-2 py-1 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 flex items-center gap-1"
+                      title="تعديل مرتجع المندوب — المخزون والطبقات ورصيد المندوب بيتحركوا بالفرق"
+                      data-edit-rep-return="1">
+                      <Pencil className="w-3.5 h-3.5" /> تعديل
+                    </button>
+                    <button onClick={() => submitWrite('deleteRepresentativeReturn:' + r.id, async write => write(() => deleteRepresentativeReturn(r.id)))}
+                      className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/30"
+                      title="حذف مرتجع المندوب"
+                      data-delete-rep-return="1">
+                      <Trash2 className="w-4 h-4 text-danger" />
+                    </button>
+                  </div>
                 </td>
               </tr>
             ))}
@@ -209,10 +262,10 @@ export default function RepresentativeReturns() {
 
       <Pager page={paged.page} pages={paged.pages} total={paged.total} onPage={paged.setPage} />
       {showForm && (
-        <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4 overflow-y-auto" onClick={() => setShowForm(false)}>
+        <div className="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4 overflow-y-auto" onClick={resetForm}>
           <form onClick={e => e.stopPropagation()} onSubmit={handleSubmit}
             className="bg-surface rounded-2xl p-6 w-full max-w-lg shadow-xl space-y-4 my-8">
-            <h3 className="text-lg font-bold">تسجيل مرتجع إلى مندوب</h3>
+            <h3 className="text-lg font-bold">{editingId ? 'تعديل مرتجع مندوب' : 'تسجيل مرتجع إلى مندوب'}</h3>
             <p className="text-xs text-slate-500">سيتم خصم الكمية من المخزون وخصم القيمة من رصيد المندوب</p>
 
             <div>
@@ -247,9 +300,9 @@ export default function RepresentativeReturns() {
                         .filter(r => String(r.representativeId) === String(repId))
                         .reduce((x, r) => x + (r.items || []).filter(i => i.productId === p.id).reduce((y, i) => y + (Number(i.quantity) || 0), 0), 0) : 0;
                       const returned = repId ? (data.representativeReturns || [])
-                        .filter(r => String(r.representativeId) === String(repId))
+                        .filter(r => String(r.representativeId) === String(repId) && r.id !== editingId)
                         .reduce((x, r) => x + (r.items || []).filter(i => i.productId === p.id).reduce((y, i) => y + (Number(i.quantity) || 0), 0), 0) : 0;
-                      return { id: p.id, label: p.name, sub: repId ? `مخزون: ${p.currentStock} · متاح للارتجاع: ${Math.max(0, received - returned)}` : `مخزون: ${p.currentStock}` };
+                      return { id: p.id, label: p.name, sub: repId ? `مخزون: ${p.currentStock + editingQtyOf(p.id)} · متاح للارتجاع: ${Math.max(0, received - returned)}` : `مخزون: ${p.currentStock + editingQtyOf(p.id)}` };
                     })}
                     onQueryChange={q => { setProductSearch(q); setSelectedProductId(''); }}
                     onPick={(id, label) => handlePickProduct(id, label)}
@@ -300,8 +353,8 @@ export default function RepresentativeReturns() {
               rows={2} className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
 
             <div className="flex gap-3">
-              <button type="submit" className="flex-1 bg-accent-bg text-white py-2.5 rounded-xl font-medium">حفظ المرتجع</button>
-              <button type="button" onClick={() => setShowForm(false)} className="flex-1 bg-slate-100 dark:bg-slate-700 py-2.5 rounded-xl font-medium">إلغاء</button>
+              <button type="submit" className="flex-1 bg-accent-bg text-white py-2.5 rounded-xl font-medium">{editingId ? 'حفظ التعديل' : 'حفظ المرتجع'}</button>
+              <button type="button" onClick={resetForm} className="flex-1 bg-slate-100 dark:bg-slate-700 py-2.5 rounded-xl font-medium">إلغاء</button>
             </div>
           </form>
         </div>

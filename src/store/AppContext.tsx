@@ -135,7 +135,8 @@ interface AppContextType {
   deleteCollection: (id: string) => void;
   // Returns
   addReturn: (r: Omit<Return, 'id' | 'createdAt' | 'totalCost'>, raws?: ReturnInputRaws) => Promise<boolean>;
-  deleteReturn: (id: string) => void;
+  /** حذف مرتجع عميل (قرار المالك 2026-12-29): يعكس المخزون والطبقات والرصيد والربح بالضبط، ويُرفض لو البضاعة الراجعة اتباعت تاني. */
+  deleteReturn: (id: string) => Promise<boolean>;
   /** تعديل مرتجع قائم (قرار المالك ١٤ ديسمبر): بديل الإلغاء — يعيد حساب المخزون والطبقات والرصيد بالفرق. */
   updateReturn: (id: string, r: Omit<Return, 'id' | 'createdAt' | 'totalCost'>, raws?: ReturnInputRaws) => Promise<boolean>;
   // Stock Receipts
@@ -154,6 +155,8 @@ interface AppContextType {
   updatePayment: (id: string, p: Omit<Payment, 'id' | 'createdAt'>) => Promise<boolean>;
   // Representative Returns (مرتجعات المندوبين)
   addRepresentativeReturn: (r: Omit<RepresentativeReturn, 'id' | 'createdAt'>) => Promise<boolean>;
+  /** تعديل مرتجع مندوب (قرار المالك 2026-12-29): نفس تحقق/تسعير الإنشاء مع استبدال الأثر القديم بالضبط. */
+  updateRepresentativeReturn: (id: string, r: Omit<RepresentativeReturn, 'id' | 'createdAt'>) => Promise<boolean>;
   deleteRepresentativeReturn: (id: string) => Promise<boolean>;
   // Expenses (المصروفات)
   addExpense: (e: Omit<Expense, 'id' | 'createdAt' | 'updatedAt'>) => Promise<boolean>;
@@ -2467,8 +2470,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // المالك ١٤ ديسمبر، وحذف المرتجع ممنوع، وتصفيره مرفوض. فالرسالة كانت بتلف في دايرة مسار
       // مش موجود. النص بقى يقول الحقيقة والمسارات المتاحة فعلاً.
       appAlert(`لا يمكن حذف الفاتورة ${invoice.number}: عليها ${linkedReturns.length === 1 ? 'مرتجع عميل ساري' : linkedReturns.length > 1 ? `${linkedReturns.length} مرتجعات عميل سارية` : 'مرتجع عميل غير مرتبط استهلك سطورها'}.\n`
-        + 'البرنامج ما بيمسحش مرتجع، وتصفير المرتجع مش متاح (قرار المالك: «المرتجع ما بيتمسح») — فلحد ما القرار ده يتغيّر، الفاتورة اللي عليها مرتجع ساري ما بتتمسحش.\n'
-        + 'المتاح دلوقتي: عدّل كمية/قيمة المرتجع من «مرتجعات العملاء» (التعديل بيتسجل في التدقيق ورصيد العميل والمخزون بيتصلّحوا بالفرق)، أو صحّح بيانات الفاتورة من «تعديل الفاتورة» (ملاحظات/طباعة).');
+        + 'احذف المرتجع الأول من «مرتجعات العملاء» بزر «حذف» (قرار المالك 2026-12-29 — الحذف بيتسجل في التدقيق وبيعكس المخزون ورصيد العميل)، أو عدّل كمية/قيمة المرتجع من نفس الشاشة، وبعدها احذف الفاتورة.');
       return;
     }
 
@@ -2742,7 +2744,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!r.items || r.items.length === 0) {
       // ١٥ ديسمبر: في التعديل، «مفيش بنود» معناها تصفير المرتجع — مش «أضف صنفاً».
       appAlert(replacing
-        ? 'مش ممكن تصفير المرتجع: البرنامج ما بيمسحش مرتجع (قرار المالك ١٣ ديسمبر)، وتصفيره مش متاح في النسخة دي.\nعدّل الكمية أو القيمة لحد ما المرتجع يبقى صح، أو صحّح الفاتورة نفسها.'
+        ? 'مش ممكن تصفير المرتجع من نموذج التعديل.\nلو المرتجع كله غلط احذفه بزر «حذف» من قائمة «مرتجعات العملاء» (قرار المالك 2026-12-29)، أو عدّل الكمية أو القيمة لحد ما المرتجع يبقى صح.'
         : 'أضف صنفاً واحداً على الأقل للمرتجع');
       return false;
     }
@@ -2763,7 +2765,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // ١٥ ديسمبر: كمية صفر في مرتجع قائم معناها «امسحه» — والمرتجع ما بيتمسحش. الرسالة القديمة
         // «بيانات غير صالحة للصنف» مكانتش بتقول السبب ولا البديل.
         appAlert(!(item.quantity > 0)
-          ? `كمية «${item.productName}» لازم تكون أكبر من صفر — المرتجع ما بيتمسحش من البرنامج. لو عايز تصفّيه، عدّل الكمية أو القيمة من «تعديل المرتجع»، أو سجّل تصحيحاً مسمّى.`
+          ? `كمية «${item.productName}» لازم تكون أكبر من صفر. لو عايز تصفّي المرتجع كله احذفه بزر «حذف» من قائمة «مرتجعات العملاء»، أو عدّل الكمية أو القيمة من «تعديل المرتجع».`
           : `سعر «${item.productName}» لا يمكن أن يكون سالباً.`);
         return false;
       }
@@ -3400,6 +3402,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         restoredParts.push(restorePartLayer(item.productId, part));
       }
       (item as any).restoredLayers = restoredParts;
+      // الهوية على المستند المحفوظ نفسه — حذف/تعديل لاحق يقرأها من السطر،
+      // لا من نسخة التسعير المؤقتة (كانت تضيع فلا يجد الحذف طبقاته).
+      const retItem = (ret.items as any[])[pricedItems.indexOf(item)];
+      if (retItem) retItem.restoredLayers = restoredParts;
       newMovements.push({
         id: generateId(),
         productId: item.productId,
@@ -3457,17 +3463,146 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   ): Promise<boolean> => addReturn(r, raws, { replaceId: id });
 
   /**
-   * الحذف ممنوع (قرار المالك ١٣ ديسمبر): «مافيش مسار يمسح السجل — لا من الشاشة ولا من الستور
-   * ولا من أي واجهة داخلية». الزر بيسمّي البديل بدل ما يختفي بلا كلام.
+   * حذف مرتجع عميل — قرار المالك 2026-12-29 (ينسخ منع 13/14 ديسمبر):
+   * الحذف يعكس أثر المرتجع بالضبط: الكمية من المخزون، والطبقات الراجعة بهويتها
+   * (`restoredLayers`)، وحركات المخزون، ورصيد العميل/المتبقي على الفاتورة/الربح
+   * (كلها مشتقة من المرتجعات السارية فتنعكس بحذف المستند)، والمسترد النقدي يرجع
+   * لرصيد العميل لأنه لم يعد مستردًا. سطر التدقيق يحمل قبل/بعد بالمبالغ.
+   * يُرفض الحذف مسمّى لو البضاعة الراجعة اتباعت تاني (الطبقة الراجعة ناقصة) —
+   * ساعتها التعديل أو تصحيح مسمّى هو المسار، لا حذف يخلق مخزونًا سالبًا صامتًا.
+   * المرتجع الملغي القديم: أثره انعكس وقت الإلغاء، فحذفه إزالة سجل فقط بلا عكس
+   * ثانٍ — إلا لو عليه كاش لم يُرَد (مديونية قائمة) فيُرفض حتى لا تختفي المديونية.
    */
-  const deleteReturn = async (id: string) => {
-    const ret = (dataRef.current.returns || []).find(r => r.id === id);
-    if (!ret) return;
-    // (١٤ ديسمبر) الرسالة كانت بتوجّه لزر «إلغاء المرتجع» — والزر ده اتشال بقرار عبدالعظيم.
-    // قاعدة: أي رسالة بتوجّه لزر لازم الزر يكون موجود فعلاً في الواجهة.
-    // ١٥ ديسمبر: «عدّل المرتجع» لوحدها مش مسار كامل — التصفير مرفوض برضه. النص بيقول الحدود.
-    appAlert('المرتجع ما بيتمسحش (قرار المالك ١٣ ديسمبر)، وتصفيره مش متاح في النسخة دي.\n'
-      + 'المتاح: عدّل الكمية أو القيمة من «تعديل المرتجع» — التعديل بيتسجل في التدقيق، ورصيد العميل والمخزون بيتصلّحوا بالفرق.');
+  const deleteReturn = async (id: string): Promise<boolean> => {
+    const cur = dataRef.current;
+    const ret = (cur.returns || []).find(r => r.id === id);
+    if (!ret) { appAlert('المرتجع المطلوب حذفه غير موجود — أعد تحميل الشاشة.'); return false; }
+    const total = roundMoney(Number(ret.total) || 0);
+    const refund = roundMoney(Math.max(0, Number(ret.refundAmount) || 0));
+    const itemsText = (ret.items || []).map((i: any) => `${i.productName}×${Number(i.quantity) || 0}`).join('، ') || '—';
+    const beforeText = `قبل: ${ret.date} | ${itemsText} | الصافي ${total} | المسترد ${refund}`;
+    if (isCancelledReturn(ret)) {
+      const kept = cashKeptOf(ret);
+      if (kept > 0.005) {
+        appAlert(`مش ممكن حذف المرتجع الملغي ده: عليه كاش لم يُرَد ${kept} لسه مديونية على العميل «${ret.customerName}» — حذف السجل هيمسح المديونية.\n`
+          + 'سجّل تحصيل الكاش أو صحّحه الأول، وبعدها احذف السجل.');
+        return false;
+      }
+      if (!appConfirm(`حذف سجل المرتجع الملغي للعميل «${ret.customerName}» بتاريخ ${ret.date} وقيمته ${total}؟\nأثره المحاسبي انعكس وقت الإلغاء، فالحذف هنا إزالة سجل فقط — المخزون والرصيد مش هيتغيّروا، وبيتسجل في التدقيق. هل أنت متأكد؟`)) return false;
+      const savedCancelled = await persist({
+        ...cur,
+        returns: (cur.returns || []).filter(r => r.id !== id),
+        stockMovements: (cur.stockMovements || []).filter(m => m.reference !== id)
+      }, {
+        action: 'delete_return', entity: 'return', entityId: id,
+        details: `حذف سجل مرتجع ملغي (بلا عكس ثانٍ) | العميل: ${ret.customerName} | ${beforeText} | بعد: محذوف — الصافي 0 | المسترد 0`
+      });
+      return savedCancelled.ok === true;
+    }
+    const keptLive = cashKeptOf(ret);
+    if (keptLive > 0.005) {
+      appAlert(`مش ممكن حذف المرتجع ده: عليه كاش لم يُرَد ${keptLive} لسه مديونية على العميل «${ret.customerName}» — حذف المستند هيمسح المديونية.\n`
+        + 'سجّل تحصيل الكاش أو صحّحه من «تعديل المرتجع» الأول، وبعدها احذف.');
+      return false;
+    }
+    // مرتجع أحدث لنفس العميل والصنف تكلفته متوزعة بعد ده — حذفه يعيد توزيعها صامتًا.
+    const later = liveReturns(cur.returns).filter((x: any) => x.customerId === ret.customerId && x.id !== ret.id
+      && (String(x.date || '') > String(ret.date || '')
+        || (String(x.date || '') === String(ret.date || '') && String(x.createdAt || '') > String(ret.createdAt || '')))
+      && (x.items || []).some((it: any) => (ret.items || []).some((ri: any) => ri.productId === it.productId)));
+    if (later.length > 0) {
+      appAlert('فيه مرتجع أحدث لنفس العميل والصنف، وحذف المرتجع ده هيغيّر توزيع تكلفة الأحدث. احذف أو عدّل المرتجع الأحدث أولًا.');
+      return false;
+    }
+    // فحص البضاعة الراجعة قبل أي تأكيد: المتاح في الطبقات الراجعة بهويتها.
+    // جزء العجز (shortfall) ما رجّعش طبقة أصلًا فمش داخل الفحص ولا السحب.
+    let layers: InventoryLayer[] = (cur.inventoryLayers || []).map(l => ({ ...l }));
+    const retReceiptId = `ret-${ret.id}`;
+    const shortages: string[] = [];
+    const stockNeedByProduct: Record<string, number> = {};
+    for (const item of (ret.items || [])) {
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      if (qty <= 0) continue;
+      const hasSavedParts = Array.isArray((item as any).restoredLayers);
+      // مرتجع محفوظ قبل 1.7.61 بلا restoredLayers على السطر: أجزاء التكلفة
+      // تحمل نفس الهوية (طبقة/استلام/تاريخ/تكلفة) عدا العجز فلا طبقة له.
+      const costParts = Array.isArray((item as any).returnCostParts)
+        ? (item as any).returnCostParts.filter((part: any) => !part.shortfall) : null;
+      const savedParts = hasSavedParts ? (item as any).restoredLayers : (costParts || []);
+      const hasParts = hasSavedParts || costParts !== null;
+      const need = hasParts
+        ? Math.round(savedParts.reduce((x: number, part: any) => x + (Number(part.quantity) || 0), 0) * 10000) / 10000
+        : qty;
+      if (need <= 1e-9) continue;
+      stockNeedByProduct[item.productId] = (stockNeedByProduct[item.productId] || 0) + need;
+      const prodNow = cur.products.find(x => x.id === item.productId);
+      if (prodNow && Number(prodNow.currentStock) + 1e-9 < stockNeedByProduct[item.productId]) {
+        shortages.push(`«${item.productName}»: المخزون الحالي ${prodNow.currentStock} أقل من البضاعة الراجعة ${stockNeedByProduct[item.productId]} — اتباعت تاني أو خرجت من المخزون`);
+      }
+      let rem = need;
+      const takeFrom = (matches: (layer: any) => boolean) => {
+        for (const layer of layers) {
+          if (rem <= 1e-9) break;
+          if (!matches(layer) || !(Number(layer.quantity) > 0)) continue;
+          const take = Math.min(Number(layer.quantity), rem);
+          layer.quantity = Math.round((Number(layer.quantity) - take) * 10000) / 10000;
+          rem = Math.round((rem - take) * 10000) / 10000;
+        }
+      };
+      if (hasParts) {
+        for (const part of savedParts) {
+          const want = Math.min(rem, Number(part.quantity) || 0);
+          if (!(want > 0)) continue;
+          const beforeRem = rem;
+          rem = want;
+          const sameCost = (layer: any) => Math.abs(Number(layer.unitCost || 0) - Number(part.unitCost || 0)) < 0.005;
+          const retAvail = String(ret.date || '').slice(0, 10);
+          const isReturnedSlice = (layer: any) => String(layer.availableFrom || '').slice(0, 10) === retAvail;
+          takeFrom((layer: any) => layer.productId === item.productId && isReturnedSlice(layer) && sameCost(layer)
+            && ((!!part.layerId && String(layer.id) === String(part.layerId))
+              || (String(layer.receiptId || '') === String(part.receiptId || '')
+                && (!part.date || String(layer.date || '').slice(0, 10) === String(part.date).slice(0, 10)))));
+          if (rem > 1e-9) takeFrom((layer: any) => layer.productId === item.productId && !!part.layerId && String(layer.id) === String(part.layerId));
+          if (rem > 1e-9) takeFrom((layer: any) => layer.productId === item.productId && sameCost(layer)
+            && String(layer.receiptId || '') === String(part.receiptId || '')
+            && (!part.date || String(layer.date || '').slice(0, 10) === String(part.date).slice(0, 10)));
+          if (rem > 1e-9) takeFrom((layer: any) => layer.productId === item.productId && sameCost(layer)
+            && (String(layer.receiptId || '') === retReceiptId || String(layer.receiptId || '') === String(part.receiptId || '')));
+          rem = Math.round((beforeRem - (want - rem)) * 10000) / 10000;
+        }
+      } else {
+        // مرتجع قديم بلا دفتر طبقات: طبقة المرتجع نفسها هي الهوية الوحيدة المعروفة.
+        takeFrom((layer: any) => layer.productId === item.productId && String(layer.receiptId || '') === retReceiptId);
+      }
+      if (rem > 1e-9) {
+        shortages.push(`«${item.productName}»: رجع ${need} والمتاح من بضاعته الراجعة ${Math.round((need - rem) * 10000) / 10000} — الناقص ${rem} اتباع تاني أو خرج من المخزون`);
+      }
+      layers = layers.filter(l => Number(l.quantity) > 0.00001);
+    }
+    if (shortages.length > 0) {
+      appAlert('مش ممكن حذف المرتجع: البضاعة الراجعة مش كلها موجودة في المخزون.\n' + shortages.join('\n')
+        + '\nالحذف هيعمل مخزون سالب أو يخصم من بضاعة تانية. عدّل المرتجع من «تعديل المرتجع» أو سجّل تصحيحًا مسمّى بدل الحذف.');
+      return false;
+    }
+    if (!appConfirm(`حذف مرتجع العميل «${ret.customerName}» بتاريخ ${ret.date} وقيمته ${total}${refund > 0 ? ` (مسترد نقدي ${refund})` : ''}؟\nالكمية هتتخصم من المخزون ورصيد العميل هيرجع زي قبل المرتجع${refund > 0 ? ` — بشرط إن المسترد النقدي ${refund} رجع للمحل فعلًا؛ لو الكاش لسه مع العميل إلغِ وعدّل المرتجع بدل الحذف عشان يتسجل «كاش لم يُرَد»` : ''}. الحذف بيتسجل في التدقيق بقبل/بعد. هل أنت متأكد؟`)) return false;
+    let products = [...cur.products];
+    for (const item of (ret.items || [])) {
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      if (qty <= 0) continue;
+      products = products.map(p => p.id === item.productId
+        ? { ...p, currentStock: Math.round((Number(p.currentStock) - qty) * 10000) / 10000 } : p);
+    }
+    const saved = await persist({
+      ...cur,
+      returns: (cur.returns || []).filter(r => r.id !== id),
+      products,
+      inventoryLayers: layers,
+      stockMovements: (cur.stockMovements || []).filter(m => m.reference !== id)
+    }, {
+      action: 'delete_return', entity: 'return', entityId: id,
+      details: `حذف مرتجع | العميل: ${ret.customerName} | ${beforeText} | بعد: محذوف — الصافي 0 | المسترد 0${refund > 0 ? ' (المسترد رجع للمحل بتأكيد الحذف)' : ''}`
+    });
+    return saved.ok === true;
   };
 
   // استلام بضاعة + طبقات FIFO + مبلغ مسدد اختياري
@@ -4685,7 +4820,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   // Representative Returns (مرتجعات المندوبين) - يخصم من رصيد المندوب والمخزون وطبقات FIFO
-  const addRepresentativeReturn = async (r: Omit<RepresentativeReturn, 'id' | 'createdAt'>): Promise<boolean> => {
+  const addRepresentativeReturn = async (
+    r: Omit<RepresentativeReturn, 'id' | 'createdAt'>,
+    opts?: { replaceId?: string }
+  ): Promise<boolean> => {
     // ١٢ ديسمبر (قارئ F): تاريخ مطلوب — الحفظ بلا تاريخ كان بيكتب يوم UTC صامتاً.
     const dateCheck = checkDocumentDate(r.date, 'تاريخ مرتجع المندوب');
     if (!dateCheck.ok) { appAlert(dateCheck.message); return false; }
@@ -4699,6 +4837,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       { label: 'إجمالي المرتجع', raw: (r as any).totalValue }, { label: 'المدفوع', raw: (r as any).paidAmount }
     ])) return false;
     const cur = dataRef.current;
+    // تعديل مرتجع مندوب (قرار المالك 2026-12-29): نفس مسار الإنشاء، مع سحب أثر
+    // المرتجع القديم (طبقاته بهويتها + كميته) قبل التسعير والتطبيق، فالفرق وحده يتحرك.
+    const replacing = opts?.replaceId ? (cur.representativeReturns || []).find(x => x.id === opts.replaceId) : null;
+    if (opts?.replaceId && !replacing) {
+      appAlert('مرتجع المندوب المطلوب تعديله غير موجود — أعد تحميل الشاشة.');
+      return false;
+    }
     const rep = cur.representatives.find(x => x.id === r.representativeId);
     if (!rep) {
       appAlert('المندوب المختار غير موجود');
@@ -4707,7 +4852,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // M8: الاسم من بيانات المندوب — المدخل قد لا يحمله، و«undefined» ممنوعة في أي رسالة
     const repName = String(rep.name || '').trim() || 'المندوب';
     if (!r.items || r.items.length === 0) {
-      appAlert('أضف صنفاً واحداً على الأقل');
+      appAlert(replacing
+        ? 'مش ممكن تصفير مرتجع المندوب من نموذج التعديل — لو المرتجع كله غلط احذفه بزر الحذف من القائمة، أو عدّل الكمية/التكلفة.'
+        : 'أضف صنفاً واحداً على الأقل');
       return false;
     }
     const qtyByProduct: Record<string, number> = {};
@@ -4724,13 +4871,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       qtyByProduct[item.productId] = (qtyByProduct[item.productId] || 0) + item.quantity;
     }
+    // قاعدة التعديل: طبقات/مخزون ما قبل المرتجع القديم — استعادة أجزائه المستهلكة
+    // بهويتها (نفس مسار الحذف وبنفس سقف الفجوة) قبل التسعير، فلا طبقة يتيمة ولا
+    // معرّف مكرر (فئة عيب 1.7.58/59)، والتسعير FIFO يرى الطبقات الراجعة.
+    let baseLayers: InventoryLayer[] = [...(cur.inventoryLayers || [])];
+    const restoredQtyByProduct: Record<string, number> = {};
+    if (replacing) {
+      const stockSoFar: Record<string, number> = {};
+      for (const oldItem of (replacing.items || [])) {
+        const oldQty = Number(oldItem.quantity) || 0;
+        if (!(oldQty > 0)) continue;
+        const prod = cur.products.find(x => x.id === oldItem.productId);
+        const stockBefore = (stockSoFar[oldItem.productId] ?? (Number(prod?.currentStock) || 0));
+        const targetQty = stockBefore + oldQty;
+        const layerQtyNow = baseLayers.filter(l => l.productId === oldItem.productId).reduce((x, l) => x + Number(l.quantity), 0);
+        const missingQty = Math.max(0, Math.min(oldQty, targetQty - layerQtyNow));
+        const consumedParts = (oldItem as any).consumedLayers;
+        let restored = 0;
+        if (Array.isArray(consumedParts) && consumedParts.length > 0) {
+          const res = restoreConsumedLayers(baseLayers, consumedParts, `rep-ret-${replacing.id}`, missingQty, oldItem.productId);
+          baseLayers = res.layers;
+          restored = res.restored;
+        }
+        const leftover = Math.max(0, missingQty - restored);
+        if (leftover > 0.00001) {
+          baseLayers = pushRestoredLayer(baseLayers, oldItem.productId, leftover, { ...oldItem, costAtSale: (Number((oldItem as any).unitPrice) > 0 ? Number((oldItem as any).unitPrice) : (oldItem as any).costAtSale) }, `rep-ret-${replacing.id}`, replacing.date);
+        }
+        stockSoFar[oldItem.productId] = targetQty;
+        restoredQtyByProduct[oldItem.productId] = (restoredQtyByProduct[oldItem.productId] || 0) + oldQty;
+      }
+    }
+    const effectiveStock = (productId: string) => {
+      const prod = cur.products.find(x => x.id === productId);
+      return (Number(prod?.currentStock) || 0) + (restoredQtyByProduct[productId] || 0);
+    };
     // M38: مرتجع مندوب فوق المخزون يتحفظ بتحذير مسمّى (زي البيع فوق المخزون) — الرصيد
     // بيروح سالب وحركة المخزون بتتسمّى، مش رفض يجمّد خطأ إدخال حقيقي.
     const negativeStockNotes: string[] = [];
     for (const [productId, needed] of Object.entries(qtyByProduct)) {
       const product = cur.products.find(p => p.id === productId)!;
-      if (product.currentStock < needed) {
-        negativeStockNotes.push(`«${product.name}»: المخزون ${product.currentStock} والمرتجع ${needed} — الرصيد بعد الحفظ ${product.currentStock - needed} (سالب)`);
+      const stockAvail = effectiveStock(productId);
+      if (stockAvail < needed) {
+        negativeStockNotes.push(`«${product.name}»: المخزون ${stockAvail} والمرتجع ${needed} — الرصيد بعد الحفظ ${stockAvail - needed} (سالب)`);
       }
     }
     if (negativeStockNotes.length && !appConfirm(`تحذير مخزون سالب:\n${negativeStockNotes.join('\n')}\nأحفظ المرتجع رغم ذلك؟`)) return false;
@@ -4756,6 +4938,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const returnedByProduct: Record<string, number> = {};
     for (const rr of (cur.representativeReturns || [])) {
+      if (replacing && String((rr as any).id || '') === String(replacing.id)) continue;
       if (String((rr as any).representativeId || '') !== String(r.representativeId)) continue;
       if (String((rr as any).date || '').slice(0, 10) > String(r.date || '').slice(0, 10)) continue;
       for (const it of ((rr as any).items || [])) {
@@ -4776,7 +4959,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     {
       const twin = (cur.representativeReturns || []).find((x: any) =>
-        String(x.representativeId) === String(r.representativeId)
+        (!replacing || String(x.id || '') !== String(replacing.id))
+        && String(x.representativeId) === String(r.representativeId)
         && String(x.date || '').slice(0, 10) === String(r.date || '').slice(0, 10)
         && (x.items || []).length === (r.items || []).length
         && (r.items || []).every((it: any) => (x.items || []).some((xi: any) => xi.productId === it.productId && Number(xi.quantity) === Number(it.quantity))));
@@ -4784,7 +4968,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const pricedReturn = priceRepReturnByFifo(
       r.items.map((i:any) => ({ ...i, manualUnitCost: Number(readUnitRate((i as any).manualUnitCost ?? 0).value) || 0 })),
-      repKnownLayers(cur, r.representativeId, r.date), { notAfterDate: r.date });
+      repKnownLayers({ ...cur, inventoryLayers: baseLayers }, r.representativeId, r.date), { notAfterDate: r.date });
     const repReturnItems: any[] = [];
     let unknownLines = 0;
     let unknownQuantity = 0;
@@ -4798,9 +4982,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         manualUnitCost: line.manualUnitCost, unknownQty: line.unknownQty, priceSource: line.priceSource });
     }
     const totalValue = roundMoney(repReturnItems.reduce((sum, it) => sum + (Number(it.total) || 0), 0));
-    const retId = generateId();
-    let products = [...cur.products];
-    let layers = [...(cur.inventoryLayers || [])];
+    const retId = replacing ? replacing.id : generateId();
+    let products = cur.products.map(prod => restoredQtyByProduct[prod.id]
+      ? { ...prod, currentStock: Math.round((Number(prod.currentStock) + restoredQtyByProduct[prod.id]) * 10000) / 10000 } : prod);
+    let layers = [...baseLayers];
     const newMovements: AppData['stockMovements'] = [];
     const repReturns = [...(cur.representativeReturns || [])];
 
@@ -4814,7 +4999,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       let unknownLeft = Number(line.unknownQty)||0;
       if (unknownLeft>0) {
-        const knownIds=new Set(repKnownLayers(cur,r.representativeId,r.date).filter((l:any)=>l.costUnknown!==true).map((l:any)=>String(l.id)));
+        const knownIds=new Set(repKnownLayers({ ...cur, inventoryLayers: baseLayers },r.representativeId,r.date).filter((l:any)=>l.costUnknown!==true).map((l:any)=>String(l.id)));
         for (const l of [...layers].filter((x:any)=>x.productId===item.productId && !knownIds.has(String(x.id))).sort((a:any,b:any)=>String(a.date||'').localeCompare(String(b.date||'')))) {
           if(unknownLeft<=0)break; const take=Math.min(unknownLeft,Number(l.quantity)||0); if(take<=0)continue;
           consumedParts.push({layerId:String(l.id),productId:String(item.productId),quantity:take,unitCost:(l.costUnknown===true?line.manualUnitCost:(Number(l.unitCost)||0)),costUnknown:false,date:l.date,...(typeof l.seq==='number'?{seq:l.seq}:{}),receiptId:l.receiptId,manualCost:true});
@@ -4848,18 +5033,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     const ret: RepresentativeReturn = {
-      ...r, representativeName: repName, items: repReturnItems, totalValue, id: retId, createdAt: new Date().toISOString(),
+      ...r, representativeName: repName, items: repReturnItems, totalValue, id: retId,
+      createdAt: replacing ? replacing.createdAt : new Date().toISOString(),
+      ...(replacing ? { updatedAt: new Date().toISOString() } : {}),
       // الوسم على المستند نفسه — الكشف والورق بيقروا منه بدل ما يخمّنوا من السطور.
       ...(unknownLines > 0 ? { costUnknown: true, unknownLines, unknownQuantity } : {})
     };
 
     const saved = await persist({
       ...cur,
-      representativeReturns: [...repReturns, ret],
+      representativeReturns: replacing
+        ? repReturns.map(x => (x.id === replacing.id ? ret : x))
+        : [...repReturns, ret],
       products,
       inventoryLayers: layers,
-      stockMovements: [...newMovements, ...(cur.stockMovements || [])]
-    }, { action: 'create', entity: 'representativeReturn', entityId: ret.id, details: `المندوب: ${repName} | القيمة: ${totalValue}` });
+      stockMovements: [...newMovements, ...(cur.stockMovements || []).filter(m => !(replacing && m.reference === replacing.id))]
+    }, replacing
+      ? { action: 'update_representative_return', entity: 'representativeReturn', entityId: ret.id,
+          details: `تعديل مرتجع مندوب | المندوب: ${replacing.representativeName} ← ${repName} | قبل: ${replacing.date} | ${(replacing.items || []).map((i: any) => `${i.productName}×${Number(i.quantity) || 0}`).join('، ')} | القيمة ${getRepresentativeReturnValue(replacing, cur.products) ?? 'غير معروفة'} | بعد: ${ret.date} | ${(ret.items || []).map((i: any) => `${i.productName}×${Number(i.quantity) || 0}`).join('، ')} | القيمة ${totalValue}` }
+      : { action: 'create', entity: 'representativeReturn', entityId: ret.id, details: `المندوب: ${repName} | القيمة: ${totalValue}` });
     if (!saved.ok) return false;
 
     if (unknownLines > 0) {
@@ -4869,6 +5061,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     return true;
   };
+
+  /** تعديل مرتجع مندوب قائم — نفس مسار الإنشاء مع استبدال الأثر القديم بالضبط. */
+  const updateRepresentativeReturn = async (
+    id: string,
+    r: Omit<RepresentativeReturn, 'id' | 'createdAt'>
+  ): Promise<boolean> => addRepresentativeReturn(r, { replaceId: id });
 
   const deleteRepresentativeReturn = async (id: string): Promise<boolean> => {
     const cur = dataRef.current;
@@ -4942,7 +5140,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const value = getRepresentativeReturnValue(ret, cur.products) ?? 0;
         // (١٤ ديسمبر) المرتجع بيخزّن سعر الطبقة في `unitPrice` — كان السطر بيقول «التكلفة: 0».
         const costs = items.map((it) => `${it?.productName || it?.productId || 'صنف'}=${Number(it?.unitCost ?? it?.unitPrice) || 0}`).join('، ');
-        return `${ret.representativeName} | القيمة: ${Math.round(value * 100) / 100} | الكمية: ${Math.round(qty * 10000) / 10000}`
+        return `حذف مرتجع مندوب | ${ret.representativeName} | قبل: القيمة ${Math.round(value * 100) / 100} | بعد: محذوف — القيمة 0 | الكمية: ${Math.round(qty * 10000) / 10000}`
           + ` | سطور: ${items.map((it) => `${it?.productName || it?.productId || 'صنف'}×${Number(it?.quantity) || 0}`).join('، ') || '—'}`
           + (costs ? ` | التكلفة: ${costs}` : '');
       })()
@@ -5604,7 +5802,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // خطاف الهيكل — في وضع الإنتاج بيتشال من القيمة (undefined) عشان ما يبقاش باباً في نسخة البيع
       applyQueuedSyncOps: process.env.NODE_ENV === 'production' ? undefined : applyQueuedSyncOpsForTest,
       setDialogSeam: process.env.NODE_ENV === 'production' ? undefined : __setDialogSeamForTest, addPayment: serialized(addPayment), deletePayment: serialized(deletePayment), updatePayment: serialized(updatePayment),
-      addRepresentativeReturn: serialized(addRepresentativeReturn), deleteRepresentativeReturn: serialized(deleteRepresentativeReturn),
+      addRepresentativeReturn: serialized(addRepresentativeReturn), updateRepresentativeReturn: serialized(updateRepresentativeReturn), deleteRepresentativeReturn: serialized(deleteRepresentativeReturn),
       addExpense: serialized(addExpense), updateExpense: serialized(updateExpense), deleteExpense: serialized(deleteExpense),
       saveOpeningDraft: serialized(saveOpeningDraft), deleteOpeningDraft: serialized(deleteOpeningDraft), approveOpeningInventory: serialized(approveOpeningInventory), addOpeningAdjustment: serialized(addOpeningAdjustment), addQuickProducts: serialized(addQuickProducts),
       updateSettings: serialized(updateSettings), verifyProfitPassword, setProfitPassword: serialized(setProfitPassword), regenerateProfitRecoveryCode, resetProfitPasswordWithRecoveryCode, resetProfitPasswordWithDeveloperCode, getProfitRecoveryDeviceCode, acknowledgeOpeningCosts, clearAllData: serialized(clearAllData),

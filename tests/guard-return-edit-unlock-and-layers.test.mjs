@@ -91,13 +91,7 @@ await m.ctx().deleteInvoice(invoiceId);
 await m.settle(120);
 const delInvMsg = m.alerts.join(' ');
 eq('٩) حذف فاتورة عليها مرتجع: مفيش «الغي المرتجع»', /الغي المرتجع/.test(delInvMsg), false);
-eq('١٠) والرسالة بتقول الحدود والمسارات المتاحة', /ما بيمسحش مرتجع/.test(delInvMsg) && /عدّل كمية\/قيمة المرتجع/.test(delInvMsg), true);
-
-m.alerts.length = 0;
-await m.ctx().deleteReturn(retId);
-await m.settle(120);
-const delRetMsg = m.alerts.join(' ');
-eq('١١) حذف المرتجع: الرسالة بتقول إن التصفير مش متاح', /تصفيره مش متاح/.test(delRetMsg) && /تعديل المرتجع/.test(delRetMsg), true);
+eq('١٠) والرسالة بتقول الحدود والمسارات المتاحة', /احذف المرتجع الأول/.test(delInvMsg) && /عدّل كمية\/قيمة المرتجع/.test(delInvMsg), true);
 
 m.alerts.length = 0;
 await m.ctx().updateReturn(retId, {
@@ -106,7 +100,13 @@ await m.ctx().updateReturn(retId, {
 });
 await m.settle(150);
 const zeroMsg = m.alerts.join(' ');
-eq('١٢) تصفير المرتجع: «مش ممكن تصفير» مش «أضف صنفاً»', /مش ممكن تصفير المرتجع/.test(zeroMsg) && /أضف صنفاً/.test(zeroMsg), false);
+eq('١١) تصفير المرتجع من التعديل: «مش ممكن تصفير» ويوجّه لزر الحذف', /مش ممكن تصفير المرتجع/.test(zeroMsg) && /احذفه بزر «حذف»/.test(zeroMsg), true);
+
+// قرار المالك 2026-12-29: الحذف متاح ويعكس الأثر ويسجّل تدقيقًا.
+const delOk = await m.ctx().deleteReturn(retId);
+await m.settle(150);
+eq('١٢) حذف المرتجع نجح والمستند اتشال', delOk === true && (m.ctx().data.returns || []).length === 0, true);
+eq('١٣) وسطر تدقيق delete_return بقبل/بعد', (m.ctx().data.auditLogs || []).some((x) => x.action === 'delete_return' && /قبل:/.test(x.details) && /بعد: محذوف/.test(x.details)), true);
 
 if (fail > 0) { console.log(`unlock+layers guard: ${pass} passed, ${fail} failed`); process.exit(1); }
 console.log(`unlock+layers guard: ${pass} passed, ${fail} failed`);

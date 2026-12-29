@@ -476,18 +476,26 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                   {visibleNotes(r) || '—'}
                 </td>
                 <td className="p-4">
-                  {/* قرار المالك (١٤ ديسمبر): «إلغاء المرتجع» اتشال نهائياً، وبديله تعديل المرتجع. */}
-                  {isCancelledReturn(r) ? (
-                    <span className="text-xs text-slate-400">مرتجع معدّل (سجل من نسخة قديمة) — مفيش إجراء</span>
-                  ) : (
+                  {/* قرار المالك 2026-12-29: تعديل وحذف المرتجع متاحان، والحذف يعكس
+                      المخزون والرصيد والربح ويتسجل في التدقيق بقبل/بعد. */}
+                  <div className="flex items-center gap-2">
+                    {!isCancelledReturn(r) && (
+                      <button
+                        onClick={() => startEdit(r)}
+                        className="px-2 py-1 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300"
+                        title="تعديل المرتجع — المخزون والطبقات والرصيد بيتحركوا بالفرق"
+                        data-edit-return="1">
+                        تعديل المرتجع
+                      </button>
+                    )}
                     <button
-                      onClick={() => startEdit(r)}
-                      className="px-2 py-1 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300"
-                      title="تعديل المرتجع — المخزون والطبقات والرصيد بيتحركوا بالفرق"
-                      data-edit-return="1">
-                      تعديل المرتجع
+                      onClick={() => submitWrite('deleteReturn:' + r.id, async write => write(() => deleteReturn(r.id)))}
+                      className="px-2 py-1 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-700 hover:bg-red-50 dark:hover:bg-red-900/30 text-danger flex items-center gap-1"
+                      title={isCancelledReturn(r) ? 'حذف سجل المرتجع الملغي — بلا تغيير في المخزون أو الرصيد' : 'حذف المرتجع — يعكس المخزون والرصيد والربح، ويُرفض لو البضاعة الراجعة اتباعت تاني'}
+                      data-delete-return="1">
+                      <Trash2 className="w-3.5 h-3.5" /> حذف
                     </button>
-                  )}
+                  </div>
                 </td>
               </tr>
             ))}

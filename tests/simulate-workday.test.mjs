@@ -231,14 +231,15 @@ must('تعديل المرتجع اتحفظ', okEdit === true);
 const dBefore = db.loadAllData();
 const before = ACC.getProfitSummary(dBefore.invoices || [], dBefore.returns || [], dBefore.products || []);
 alerts.length = 0;
-await act(async () => { api.deleteReturn(lastRet.id); });
+const latestRet = [...(dBefore.returns || [])].sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.createdAt).localeCompare(String(b.createdAt))).pop();
+await act(async () => { api.deleteReturn(latestRet.id); });
 await wait(800);
 const afterDel = db.loadAllData();
 const sum4 = ACC.getProfitSummary(afterDel.invoices || [], afterDel.returns || [], afterDel.products || []);
 const handAfter = handTotals(afterDel);
 console.log('   قبل الإلغاء: صافي=' + before.netProfit + ' · بعد الإلغاء: صافي=' + sum4.netProfit + ' · مرتجعات=' + (afterDel.returns || []).length + (alerts.length ? ' · تنبيه: ' + alerts[0].split('\n')[0] : ''));
-// قرار المالك ١٣ ديسمبر: المرتجع ما بيتمسحش — التعديل هو المسار المسموح.
-must('إلغاء المرتجع مرفوض بقرار المالك (١٣ ديسمبر)', (afterDel.returns || []).length === (dBefore.returns || []).length && /قرار المالك/.test(alerts[0] || ''), 'مرتجعات=' + (afterDel.returns || []).length + ' · ' + (alerts[0] || '').split('\n')[0]);
+// قرار المالك 2026-12-29: حذف المرتجع متاح ويعكس أثره (ينسخ منع 13 ديسمبر).
+must('حذف المرتجع نجح بقرار المالك (2026-12-29)', (afterDel.returns || []).length === (dBefore.returns || []).length - 1, 'مرتجعات=' + (afterDel.returns || []).length + ' · ' + (alerts[0] || '').split('\n')[0]);
 must('الشاشة بعد الإلغاء = الإجمالي بالإيد من المستندات', Math.abs(Number(sum4.netProfit) - handAfter.netProfit) < 0.005, 'شاشة=' + sum4.netProfit + ' بالإيد=' + handAfter.netProfit);
 
 console.log('\n١١) تحصيلات: جزئي · زيادة على المديونية');

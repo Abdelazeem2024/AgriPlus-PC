@@ -460,11 +460,21 @@
       "version": "1.7.60",
       "commit": "unknown-not-yet-uploaded",
       "zip": "agri-plus-src-1.7.60-modified-only.zip",
+      "sha256": "d25f4f6e6048b6afc6576b867b2c1a75268b76d632d849368f6c18753ee75fa5",
+      "bytes": 404697,
+      "buildId": "1.7.60-8cdb947625a9",
+      "status": "delivered-not-uploaded",
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.59 في المستودع؛ إصلاح سبعة ملفات حمراء في CI من جذورها ومنع فئتها. بصمة وحجم الزيب من قائمة ملفات التسليم؛ الرفع غير مؤكد — ارفعها قبل 1.7.61 التراكمية عليها، ولا تعيد رفع 1.7.59."
+    },
+    {
+      "version": "1.7.61",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.61-modified-only.zip",
       "sha256": "unknown-pending-packaging-see-file-list",
       "bytes": "unknown-pending-packaging-see-file-list",
-      "buildId": "1.7.60-8cdb947625a9",
+      "buildId": "1.7.61-6f8e8ee5f189",
       "status": "pending-packaging",
-      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.59 في المستودع؛ إصلاح سبعة ملفات حمراء في CI من جذورها ومنع فئتها."
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.60؛ قرار المالك 2026-12-29: حذف مرتجع العميل وتعديل مرتجع المندوب (تعديل/حذف في النوعين) مع عكس محاسبي كامل وتدقيق قبل/بعد ورفض حذف بضاعة أُعيد بيعها."
     }
   ]
 }

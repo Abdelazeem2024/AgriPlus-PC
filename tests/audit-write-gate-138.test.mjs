@@ -3,9 +3,9 @@
  *
  * ١) نفس التوكن على نفس الحفظة مرتين ⇒ كتابة واحدة (الفاتورة مرة، المخزون يتحرك مرة).
  * ٢) توكنين مختلفين على نفس الحفظة ⇒ النداء التاني بيحصل فعلاً (المنع مش عام على كل الحفظ).
- * ٣) `deleteReturn` مرتين ⇒ **مفيش حذف**: قرار المالك ١٣ ديسمبر إن المرتجع ما بيتمسحش،
- *    والتصفير مش متاح. القياس: الصف باقٍ بكميته، المخزون ما اتحركش، ومفيش حركة إلغاء ولا
- *    سطر تدقيق حذف، والرفض بيسمّي القاعدة والبديل (تعديل المرتجع).
+ * ٣) `deleteReturn` مرتين ⇒ حذف واحد فقط: قرار المالك 2026-12-29 إن حذف المرتجع
+ *    متاح ويعكس أثره. القياس: الصف اتشال مرة، المخزون رجع بالفرق مرة، سطر تدقيق
+ *    حذف واحد، والنداء التاني يرفض «غير موجود» بلا أثر ثانٍ.
  *
  * القياس من ملف القاعدة على القرص.
  */
@@ -79,7 +79,7 @@ const disk = () => {
     invoices: (d.invoices || []).length,
     stock: Number((d.products || []).find((p) => p.id === 'p1')?.currentStock ?? 0),
     returns: (d.returns || []).length,
-    // قرار المالك ١٣ ديسمبر: المرتجع ما بيتمسحش — فالمقاس هو إن محاولة الحذف ما بتسيبش أثر.
+    // قرار المالك 2026-12-29: الحذف متاح مرة واحدة — المقاس أثر واحد لا أثران.
     cancelMovements: (d.stockMovements || []).filter((m) => String(m.notes || '').includes('حذف مرتجع') || String(m.notes || '').includes('إلغاء مرتجع')).length,
     cancelAudit: (d.auditLogs || []).filter((a) => ['cancel_return', 'delete_return', 'delete'].includes(String(a.action)) && String(a.entity || '') === 'return').length,
     returnNotes: (d.returns || []).map((r) => String(r.notes || ''))
@@ -124,7 +124,7 @@ const afterCancel = disk();
 const rows = {
   '١) نفس التوكن مرتين': { فواتير: sameToken.invoices, مخزون: sameToken.stock, المتوقع: 'فاتورة واحدة · مخزون 45' },
   '٢) توكنين مختلفين': { فواتير: twoTokens.invoices, مخزون: twoTokens.stock, المتوقع: '٣ فواتير · مخزون 35' },
-  '٣) حذف المرتجع مرتين': { قبل: { مرتجعات: beforeCancel.returns, مخزون: beforeCancel.stock }, بعد: { مرتجع: afterCancel.returns, مخزون: afterCancel.stock, حركات_إلغاء: afterCancel.cancelMovements, سطور_تدقيق: afterCancel.cancelAudit, ملاحظات: afterCancel.returnNotes }, المتوقع: 'المرتجع باقٍ · صفر حركات إلغاء · صفر سطور حذف' }
+  '٣) حذف المرتجع مرتين': { قبل: { مرتجعات: beforeCancel.returns, مخزون: beforeCancel.stock }, بعد: { مرتجع: afterCancel.returns, مخزون: afterCancel.stock, حركات_إلغاء: afterCancel.cancelMovements, سطور_تدقيق: afterCancel.cancelAudit, ملاحظات: afterCancel.returnNotes }, المتوقع: 'المرتجع اتحذف مرة · المخزون رجع بالفرق · سطر تدقيق حذف واحد' }
 };
 console.log(JSON.stringify(rows, null, 1));
 
@@ -132,14 +132,11 @@ assert.equal(sameToken.invoices, 1, 'نفس التوكن لازم يكتب فا�
 assert.equal(sameToken.stock, 45, 'المخزون يتحرك مرة واحدة (50−5)');
 assert.equal(twoTokens.invoices, 3, 'توكنين مختلفين = كتابتين حقيقيتين');
 assert.equal(twoTokens.stock, 35, 'المخزون اتحرك مرتين إضافيتين (45−5−5)');
-// قرار المالك ١٣ ديسمبر: المرتجع ما بيتمسحش. الحارس القديم كان بيتوقع الحذف، وكان هيعدّي
-// لو المنتج رجع للحذف — يعني بيحرس عكس القرار.
-assert.equal(afterCancel.returns, 1, 'المرتجع اتمسح — قرار المالك إنه ما بيتمسحش: ' + afterCancel.returns);
-assert.equal(afterCancel.stock, beforeCancel.stock, 'المخزون اتحرك على محاولة حذف مرفوضة: ' + beforeCancel.stock + ' ⇒ ' + afterCancel.stock);
-assert.equal(afterCancel.cancelMovements, 0, 'حركة مخزون اتحركت لمحاولة حذف مرفوضة: ' + afterCancel.cancelMovements);
-assert.equal(afterCancel.cancelAudit, 0, 'سطر تدقيق حذف اتكتب لمحاولة مرفوضة: ' + afterCancel.cancelAudit);
-assert.equal(JSON.stringify(afterCancel.returnNotes), JSON.stringify(beforeCancel.returnNotes), 'ملاحظات المرتجع اتغيّرت');
-assert.ok(/ما بيتمسحش/.test(alerts.join(' ')), 'الرفض ما سمّاش قاعدة «ما بيتمسحش»: ' + JSON.stringify(alerts.slice(-2)));
-assert.ok(/تعديل المرتجع/.test(alerts.join(' ')), 'الرفض ما وجّهش للبديل المتاح: ' + JSON.stringify(alerts.slice(-2)));
-console.log('\nPASS: بوابة الكتابة — نفس التوكن ما بيكتبش مرتين، والتوكنين المختلفين بيكتبوا، وحذف المرتجع مرفوض والصف باقٍ.');
+// قرار المالك 2026-12-29: حذف المرتجع متاح — نداءان = حذف واحد وأثر واحد.
+assert.equal(afterCancel.returns, 0, 'المرتجع ما اتحذفش: ' + afterCancel.returns);
+assert.equal(afterCancel.stock, beforeCancel.stock - 2, 'المخزون ما رجعش بكمية المرتجع مرة واحدة: ' + beforeCancel.stock + ' ⇒ ' + afterCancel.stock);
+assert.equal(afterCancel.cancelMovements, 0, 'حركة إلغاء شبحية: ' + afterCancel.cancelMovements);
+assert.equal(afterCancel.cancelAudit, 1, 'سطور تدقيق الحذف مش واحد: ' + afterCancel.cancelAudit);
+assert.ok(/غير موجود/.test(alerts.join(' ')), 'النداء التاني ما رفضش «غير موجود»: ' + JSON.stringify(alerts.slice(-2)));
+console.log('\nPASS: بوابة الكتابة — نفس التوكن ما بيكتبش مرتين، والتوكنين المختلفين بيكتبوا، وحذف المرتجع مرة واحدة بأثر واحد.');
 process.exit(0);

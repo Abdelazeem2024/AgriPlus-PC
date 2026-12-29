@@ -18,7 +18,7 @@ ok(!collections.includes("if (!invoiceId && !appConfirm(`التحصيل ده م�
 
 const ctx = read('src/store/AppContext.tsx');
 ok(ctx.includes('يترك الردّ بلا غطاء') || ctx.includes('يسيب الردّ بلا غطاء'), 'N2 منع حذف تحصيل يغطي ردًا');
-ok(ctx.includes('repKnownLayers(cur, r.representativeId, r.date)') && read('src/lib/repReturnPricing.ts').includes('طبقة بلا هوية استلام معروفة'), 'N3 تسعير مرتجع المندوب من طبقاته والمجهول يدوي');
+ok(ctx.includes('repKnownLayers({ ...cur, inventoryLayers: baseLayers }, r.representativeId, r.date)') && read('src/lib/repReturnPricing.ts').includes('طبقة بلا هوية استلام معروفة'), 'N3 تسعير مرتجع المندوب من طبقاته والمجهول يدوي');
 ok(ctx.includes('رصيده سالب') && ctx.includes('سوِّ العجز الأول'), 'N9 منع حذف منتج برصيد سالب');
 
 const accounting = read('src/lib/accounting.ts');
