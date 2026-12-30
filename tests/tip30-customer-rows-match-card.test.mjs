@@ -68,12 +68,18 @@ function parity(name, invoices, returns) {
   ];
   const { s, rows } = parity('مرتجع مجهول', invoices, returns);
 
-  // PDF16 (٧): الفاتورة والمرتجع هنا بلا بنود وإجماليهما غير صفر، فتكلفتهما
-  // «غير معروف» والمؤكد صفر — الخام لسه ٥٠٠ والصف = البطاقة في الاتنين.
-  test('مرتجع مجهول: المؤكد صفر في البطاقة والصف، والخام ٥٠٠ — مفيش فرق ٢٠٠', () => {
-    assert.equal(s.netProfit, 0);
+  // حسم 1.7.67 لتعارض PDF16 (٧) مع حكم القارئ الموقَّع (§٢٠/tip30):
+  // الفاتورة [] بإجمالي ١٠٠٠ مجهولة التكلفة فتخرج من المؤكد، أما المرتجع
+  // [] الصريحة بلا وسم فحكمه للوسم/المختوم (قارئ القاعدة يوسم غير المختوم
+  // في البيانات الحقيقية) — تكلفته المعروفة صفر. الخام ٥٠٠ (١٠٠٠−٥٠٠)،
+  // والمؤكد −٥٠٠ (الخام − مبيعات مجهولة ١٠٠٠ + مرتجعات مجهولة صفر)،
+  // والصف = البطاقة في الاتنين — وهو شرط هذا الحارس الأصلي.
+  test('مرتجع مجهول: المؤكد −٥٠٠ في البطاقة والصف، والخام ٥٠٠ — مفيش فرق ٢٠٠', () => {
+    assert.equal(s.netProfit, -500);
+    assert.equal(s.unknownCostSales, 1000);
+    assert.equal(s.unknownCostReturns, 0);
     assert.equal(rows.length, 1);
-    assert.equal(rows[0].knownProfit, 0);
+    assert.equal(rows[0].knownProfit, -500);
     assert.equal(rows[0].profit, 500);
     assert.equal(rows[0].returns, 500);
   });
@@ -84,7 +90,7 @@ function parity(name, invoices, returns) {
 
   test('مرتجع مجهول: تكلفته (٢٠٠) مش داخلة ربح العميل بأي إشارة', () => {
     assert.equal(M.getReturnCost(returns[1], products).cost, 200);
-    assert.equal(rows[0].knownProfit, 0); // PDF16 (٧): بلا بنود = مجهول، المؤكد صفر
+    assert.equal(rows[0].knownProfit, -500); // حسم 1.7.67 فوق: فاتورة [] مجهولة، مرتجع [] بلا وسم معروف صفر
   });
 }
 

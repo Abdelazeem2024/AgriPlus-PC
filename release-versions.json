@@ -520,11 +520,21 @@
       "version": "1.7.66",
       "commit": "unknown-not-yet-uploaded",
       "zip": "agri-plus-src-1.7.66-modified-only.zip",
+      "sha256": "30293b0dbf81ddc09e84d287e7d9c5b7c0dcc1026a6b8da0b62aca865ffc538f",
+      "bytes": 98511,
+      "buildId": "1.7.66-a2f7f1663451",
+      "status": "delivered-uploaded-ci-failed-5-red-guards",
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.65 المرفوعة على الموقع (فشل CI typecheck)؛ إرسال src/types/index.ts بتعريف CustomerSettlement شاملًا invoiceId/invoiceNumber الاختياريين لربط التسوية بفاتورة، وحارس دائم يمنع غياب الحقلين أو أي حقل تسوية يستخدمه AppContext. رُفعت وفشل CI في 5 حراس (771 أخضر): حارس pubkey افترض الفراغ رغم حقن CI، وتعميم PDF16 على مرتجع [] كسر حكم القارئ (3 حراس)، وتوقع استعادة JSON بأعداد الملف رفض طبقة مرمّمة؛ أُصلحت جذريًا في 1.7.67."
+    },
+    {
+      "version": "1.7.67",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.67-modified-only.zip",
       "sha256": "unknown-pending-packaging-see-file-list",
       "bytes": "unknown-pending-packaging-see-file-list",
-      "buildId": "1.7.66-a2f7f1663451",
+      "buildId": "1.7.67-78fa54bba328",
       "status": "pending-packaging",
-      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.65 المرفوعة على الموقع (فشل CI typecheck)؛ إرسال src/types/index.ts بتعريف CustomerSettlement شاملًا invoiceId/invoiceNumber الاختياريين لربط التسوية بفاتورة، وحارس دائم يمنع غياب الحقلين أو أي حقل تسوية يستخدمه AppContext."
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.66 المرفوعة (CI: 771 أخضر/5 أحمر). إصلاح جذري: (1) حارس item24 يقبل pubkey المحقون في CI بشرط تطابق trust.cjs وEd25519 وعدم مساواة مفتاح الترخيص، ويرفض القمامة/الخاص/عدم التطابق؛ (2) حسم تعارض PDF16 مع حكم القارئ: فاتورة [] ومرتجع بنوده null مجهولان، ومرتجع [] حكمه للوسم/المختوم؛ (3) توقع استعادة JSON من أعداد ما بعد الترميم المعلن لا أعداد الملف. حارس انحدار guard-1767-ci-five-reds."
     }
   ]
 }

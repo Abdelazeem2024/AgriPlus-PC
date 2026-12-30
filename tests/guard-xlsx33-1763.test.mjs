@@ -128,8 +128,35 @@ check(dbSrc.includes('resetProfitPasswordWithDeveloperCode'), 'item4 developer d
 // 22: xlsx من CDN رسمي SheetJS مثبّت ببصمة sha512 في القفل (npm عنده نسخة أقدم)
 const lock = src('package-lock.json');
 check(lock.includes('"node_modules/xlsx"') && /xlsx-0\.20\.3\.tgz",\s*"integrity": "sha512-/.test(lock), 'item22 xlsx integrity pin missing');
-// 24: مفتاح التحديث فارغ في الريبو بتصميم — CI يحقن AGRI_UPDATE_PUBKEY_HEX والبوابة ترفض الإصدار بدونه
-check(fs.statSync(path.join(process.cwd(), 'electron/update-pubkey.txt')).size === 0, 'item24 pubkey file not empty in repo');
+// 24: مفتاح التحديث العام — فارغ في الريبو بتصميم، لكن CI يحقن
+// AGRI_UPDATE_PUBKEY_HEX **قبل** الحراس (build-windows.yml: inject ثم
+// verify:guards)، فالملف غير فارغ شرعيًا لما المتغير مضبوط. الحارس القديم
+// افترض بيئة الريبو الخام فاحمرّ في CI المضبوط (1.7.66). الحكم الصحيح
+// أقوى لا أضعف: فارغ ⇔ trust=null، أو PEM عام Ed25519 يطابق trust.cjs
+// حرفيًا ومش مفتاح الترخيص — وأي قمامة/خاص/عدم تطابق يفشل في البيئتين.
+{
+  const pub = src('electron/update-pubkey.txt');
+  const trustSrc = src('electron/updates/trust.cjs').replaceAll('\r\n', '\n');
+  const m = trustSrc.match(/^'use strict';\n\/\/ Public Ed25519 key for Agri Plus updates; this is not a license key\.\nmodule\.exports = ("[^"\n]*"|null);\n$/);
+  check(!!m, 'item24 trust.cjs not in exact generated form');
+  const embedded = m ? JSON.parse(m[1]) : undefined;
+  check(!/PRIVATE KEY/.test(pub), 'item24 private key material in pubkey file');
+  if (embedded === null) {
+    check(pub.trim() === '', 'item24 pubkey file non-empty while trust is null (unconfigured)');
+  } else {
+    check(pub.trim() === String(embedded).trim(), 'item24 pubkey file does not match injected trust.cjs');
+    let keyType = '';
+    try { keyType = require('node:crypto').createPublicKey(pub).asymmetricKeyType; } catch { keyType = ''; }
+    check(keyType === 'ed25519', 'item24 injected pubkey is not a valid Ed25519 public key');
+    const { licenseHex } = require(path.join(process.cwd(), 'scripts/inject-update-pubkey.cjs'));
+    let hex = '';
+    try {
+      const der = require('node:crypto').createPublicKey(pub).export({ type: 'spki', format: 'der' });
+      hex = der.subarray(der.length - 32).toString('hex');
+    } catch { hex = ''; }
+    check(!!hex && hex !== licenseHex(), 'item24 update pubkey equals license key');
+  }
+}
 check(src('scripts/inject-update-pubkey.cjs').includes('AGRI_UPDATE_PUBKEY_HEX'), 'item24 inject script missing');
 check(src('scripts/update-key-gate.cjs').includes('AGRI_REQUIRE_UPDATE_KEY'), 'item24 release gate missing');
 const main = src('electron/main.cjs');

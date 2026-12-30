@@ -2856,6 +2856,27 @@ async function restoreBackupArchive(ctx, options = {}) {
         if (jsonSaveRes && Array.isArray(jsonSaveRes.warnings)) {
           jsonWarnings = [...jsonWarnings, ...jsonSaveRes.warnings];
         }
+        // 1.7.67 (جذر tip25): التوقع كان أعداد **الملف** قبل الاستيراد، بينما
+        // الاستيراد نفسه يرمّم/يبني شرعيًا وبإعلان مسمّى (طبقات FIFO من
+        // الاستلامات لما القسم فارغ، دمج طبقات مكررة، ترحيل «مسدد» قديم لصف
+        // دفعة، إسقاط تواريخ تالفة) — فاستعادة سليمة اترفضت واترجّعت:
+        // «inventoryLayers: متوقع 0، الفعلي 1». التوقع الصحيح أعداد المرحلة
+        // **بعد** الترميم (jsonSaveRes.counts = stage.counts، والاستيراد
+        // نفسه يتحقق منها داخل المعاملة قبل الالتزام)؛ فحص ما بعد الاستعادة
+        // يقيس أمانة الكتابة مرحلة→حية، لا يعاقب الترميم المعلن. قسم غائب
+        // عن الملف يفضل بتوقع ما قبل الكتابة (محفوظ)، إلا لو الترميم أنشأ
+        // فيه صفوفًا (دفعات قديمة) فتُضاف أعداده فوق المحفوظ.
+        if (jsonSaveRes && jsonSaveRes.counts && expectedStats && expectedStats.tableCounts) {
+          for (const tbl of Object.keys(expectedStats.tableCounts)) {
+            if (!(tbl in jsonSaveRes.counts)) continue;
+            const staged = Number(jsonSaveRes.counts[tbl] || 0);
+            if (!sanitizedJsonAbsentTables.includes(tbl)) {
+              expectedStats.tableCounts[tbl] = staged;
+            } else if (staged > 0) {
+              expectedStats.tableCounts[tbl] = Number(expectedStats.tableCounts[tbl] || 0) + staged;
+            }
+          }
+        }
         if (jsonSaveRes && jsonSaveRes.uiPreferences) restoredUiPreferences = jsonSaveRes.uiPreferences;
         try { fs.rmSync(preJsonCopyPath, { force: true }); } catch { /* ignore */ }
         // لا يُستبدل التوقّع بإحصاء القاعدة الحية: مقارنة القاعدة بنفسها لا يمكن أن تفشل (A2).

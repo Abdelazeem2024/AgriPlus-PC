@@ -6,7 +6,7 @@
   "main.cjs": "1c188c00f082ded1803e9069a6d9a5a6e726041e8a09a6831dbc6d6bf9293feb",
   "db.cjs": "ffc3e4fd342781c96ee45b952bcb7a5fb1d0e36a3fd8b668887035078afaed61",
   "preload.cjs": "adede4cff470f7d314b9bcfce242b50a1dc2879f9411a5558bf0d6f03a3d0e51",
-  "backupArchive.cjs": "3cfc946a1820c33d1d1b6d080e67fd9ef2fd25ced968dff9d728ed44ae4159a7",
+  "backupArchive.cjs": "f49cfe121aa2131e0ed19ce8844a60cbb2b2bd2b53ab71d7e0479b8d7e0e3fff",
   "deviceIdentity.cjs": "e60d2a1e8dbdcb8eb515beba24f49405750224e47cdc9abbe049662035ff4c86",
   "hardwareId.cjs": "6fbd60aaf0c1fb1f1f3086c5021df13c138a693258b9a1ff4db3b482a4af4cbc",
   "trialClock.cjs": "c402e21515d2f209554d320e28babe40c0b94c907e5ea5934b924c09162b8c5c",
@@ -53,5 +53,5 @@
   "res:whisper-bin/whisper.dll": "0a29e5824c7495185b833ad07df7ab9cadf130a9be848f967c6b88aeca971566",
   "res:whisper-bin/ggml.dll": "4e77ead4ecc32324f9432acb06ee71444708880ca6780c918baa6903389ba257",
   "res:whisper-bin/ggml-base.dll": "cb1dfa532b8bf14c3cd54d8bd7ef12b8d07d3f7d85dbef01c135c1475e08ed38",
-  "_buildId": "1.7.66-a2f7f1663451"
+  "_buildId": "1.7.67-78fa54bba328"
 }

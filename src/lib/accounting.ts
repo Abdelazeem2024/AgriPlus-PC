@@ -452,15 +452,22 @@ export function getRepresentativeBalance(repId: string, data: AccountingDataSlic
  * (الكومنت القديم كان بيوصف fallback لسعر الشراء؛ الجسم تحته ما بيعملوش من tip25.)
  */
 /**
- * PDF16 (٧): مستند إجماليه غير صفر وبنوده غايبة/فارغة (null أو []) تكلفته
+ * PDF16 (٧) + حسم تعارض 1.7.67: مستند إجماليه غير صفر وبنوده غايبة تكلفته
  * غير معروفة — كان إيراده يدخل الربح المؤكد بتكلفة صفر كأنه ربح كامل.
- * استثناءان مقصودان: بنود كسولة لسه ما اتحمّلتش (`itemsLoaded:false` — دي
- * رؤوس، مش مستند بلا بنود)، ومرتجع تكلفته مختومة برقم مقروء غير صفر
- * (سجل قديم بلا بنود لكن تكلفته مسجّلة — الرقم المختوم دليل، مش صفر).
+ * التمييز الحاكم (نوع المستند + شكل البنود، لا تعميم واحد):
+ *  • فاتورة بنودها غايبة أو []: مجهولة — لا تكلفة مختومة ولا وسم صفر صريح.
+ *  • مرتجع بنوده null/غايبة/مش قائمة: مجهول (حالة PDF16 المقيسة).
+ *  • مرتجع بنوده [] صراحةً: الحكم للوسم والرقم المختوم وحدهما (حكم القارئ
+ *    الموقَّع §٢٠/tip30): قارئ القاعدة يوسم الصفر غير المختوم والرقم الغائب،
+ *    فالوصول هنا بلا وسم يعني صفرًا صريحًا معروفًا أو كائن شاشة مقبولًا —
+ *    تعميم PDF16 عليه كان بيقلب صف عميل مقيس ٥٠٠ إلى ١٠٠٠ وبيكسر ٣ حراس.
+ * استثناءان: بنود كسولة لسه ما اتحمّلتش (`itemsLoaded:false` — رؤوس، مش
+ * مستند بلا بنود)، وتكلفة مختومة برقم مقروء غير صفر (الرقم دليل، مش صفر).
  */
-export function documentItemsMissingUnknown(doc: any): boolean {
+export function documentItemsMissingUnknown(doc: any, kind: 'invoice' | 'return' = 'invoice'): boolean {
   if (!doc || doc.itemsLoaded === false) return false;
   if (Array.isArray(doc.items) && doc.items.length > 0) return false;
+  if (kind === 'return' && Array.isArray(doc.items)) return false;
   if (!(Math.abs(toAmount(doc.total)) > 0.005)) return false;
   const stamped = doc.totalCost;
   if (stamped !== null && stamped !== undefined && !isAmountUnreadable(stamped)
@@ -489,7 +496,7 @@ export function returnCostIsUnknown(ret: Return): boolean {
   // رقم مكتوب، لكن البنود اللي تفسّره مش موجودة — فالقارئ بيقول «مجهول» زي ما العدّاد بيقول،
   // بدل ما سطر واحد ياخد حكمين. (r2: بنود `[]` سليمة ⇒ تفضل معروفة.)
   if ((ret as any).dataDamaged === true) return true;
-  if (documentItemsMissingUnknown(ret)) return true;
+  if (documentItemsMissingUnknown(ret, 'return')) return true;
   return (Array.isArray(ret.items) ? ret.items : []).some((it: any) => it && it.costUnknown === true);
 }
 
@@ -512,9 +519,9 @@ export function returnCostIsUnknown(ret: Return): boolean {
 export function getReturnCost(ret: Return, _products: Product[] = []): { cost: number; unknown: boolean; unknownAmount: number; estimatedAmount: number; estimatedCost: number } {
   const items = Array.isArray(ret.items) ? ret.items : [];
   if (items.length === 0) {
-    // PDF16 (٧): بلا بنود وإجمالي غير صفر وبلا تكلفة مختومة مقروءة = مجهول،
-    // مش صفر معلوم (كان غياب الحقل يرجع تكلفة صفر «معروفة»).
-    if (documentItemsMissingUnknown(ret)) {
+    // PDF16 (٧): بنود غايبة (null/مش قائمة) وإجمالي غير صفر وبلا تكلفة
+    // مختومة مقروءة = مجهول. أما [] الصريحة فحكمها للوسم/المختوم تحت (§٢٠).
+    if (documentItemsMissingUnknown(ret, 'return')) {
       return { cost: 0, unknown: true, unknownAmount: toAmount(ret.total), estimatedAmount: 0, estimatedCost: 0 };
     }
     // بلا بنود: الرقم الوحيد المتاح هو totalCost — ويبقى مجهولاً لو المرتجع موسوم مجهولاً،
@@ -919,7 +926,9 @@ export function getUnknownCostSaleLines(
       addName((ret as any).number || (ret as any).id);
       continue;
     }
-    if (documentItemsMissingUnknown(ret)) {
+    // مرتجع بلا بنود (غايبة أو []) وتكلفته مجهولة بحكم getReturnCost نفسه
+    // (وسم/رقم غائب/بنود غايبة) يُعدّ ويُسمّى زي الملخص — تعريف واحد لا اثنان.
+    if ((!Array.isArray(ret.items) || ret.items.length === 0) && getReturnCost(ret, products).unknown) {
       count += 1;
       value += toAmount((ret as any).total);
       addName((ret as any).number || (ret as any).id);
