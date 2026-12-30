@@ -510,11 +510,21 @@
       "version": "1.7.65",
       "commit": "unknown-not-yet-uploaded",
       "zip": "agri-plus-src-1.7.65-modified-only.zip",
+      "sha256": "2c0a9b59addbc8ab1f904ffad1f3593a0b66ded432d0247a125bae555635dede",
+      "bytes": 765456,
+      "buildId": "1.7.65-4129ab372a72",
+      "status": "delivered-uploaded-ci-failed-typecheck-settlement-invoice-fields",
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.62 في المستودع (تشمل 1.7.63 و1.7.64 كاملتين، ولا تُرفع أيٌّ منهما)؛ تصحيحات المراجعة المستقلة لشيت تحقق 1.7.63: قلب علامة الأقواس، تراجع خانات (1500)، حذف حقل خصم المزامنة الميت. رُفعت وفشل CI في typecheck: تعريف CustomerSettlement في المستودع بلا invoiceId/invoiceNumber بينما AppContext يستخدمهما؛ أُصلح في 1.7.66 بإرسال src/types/index.ts كاملًا وحارس دائم."
+    },
+    {
+      "version": "1.7.66",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.66-modified-only.zip",
       "sha256": "unknown-pending-packaging-see-file-list",
       "bytes": "unknown-pending-packaging-see-file-list",
-      "buildId": "1.7.65-4129ab372a72",
+      "buildId": "1.7.66-a2f7f1663451",
       "status": "pending-packaging",
-      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.62 في المستودع (تشمل 1.7.63 و1.7.64 كاملتين، ولا تُرفع أيٌّ منهما)؛ تصحيحات المراجعة المستقلة لشيت تحقق 1.7.63: قلب علامة الأقواس، تراجع خانات (1500)، حذف حقل خصم المزامنة الميت."
+      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.65 المرفوعة على الموقع (فشل CI typecheck)؛ إرسال src/types/index.ts بتعريف CustomerSettlement شاملًا invoiceId/invoiceNumber الاختياريين لربط التسوية بفاتورة، وحارس دائم يمنع غياب الحقلين أو أي حقل تسوية يستخدمه AppContext."
     }
   ]
 }

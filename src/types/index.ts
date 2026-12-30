@@ -142,6 +142,9 @@ export interface CustomerSettlement {
   customerId: string;
   customerName: string;
   amount: number;
+  /** ربط اختياري بفاتورة (يأتي من الموبايل/الاستيراد): ينقص «المتبقي على الفاتورة» ولا يضيع عند الحفظ. */
+  invoiceId?: string;
+  invoiceNumber?: string;
   date: string;
   notes: string;
   createdAt: string;
