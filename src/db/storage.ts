@@ -1070,6 +1070,25 @@ function validateImportedJsonShape(raw: any): { ok: boolean; error?: string } {
   if (!Array.isArray(raw.customers) || !Array.isArray(raw.products) || !Array.isArray(raw.invoices)) {
     return { ok: false, error: 'ملف غير صالح — يجب أن يتضمن قوائم العملاء والأصناف والفواتير' };
   }
+  // PDF16 (٨): بنود نصية = رفض عربي مسمّى قبل أي كتابة، زي المسار المتدفق.
+  const itemsTables: Array<[string, string]> = [
+    ['invoices', 'فواتير'], ['returns', 'مرتجعات'], ['stockReceipts', 'استلامات'],
+    ['representativeReturns', 'مرتجعات مندوبين'], ['openingInventoryDocs', 'بضاعة أول المدة'],
+    ['openingInventoryAdjustments', 'تسويات أول المدة']
+  ];
+  const stringItems: string[] = [];
+  for (const [key, label] of itemsTables) {
+    if (!Array.isArray(raw[key])) continue;
+    for (const row of raw[key]) {
+      if (row && typeof row.items === 'string') {
+        stringItems.push(`${label} ${String(row.number || row.docNumber || row.id || '')}`.trim());
+      }
+    }
+  }
+  if (stringItems.length) {
+    const named = stringItems.slice(0, 8).join('، ') + (stringItems.length > 8 ? ` و${stringItems.length - 8} غيرها` : '');
+    return { ok: false, error: `الاستيراد لم يُنفَّذ: بنود ${stringItems.length} مستند جاية نصاً مش قائمة بنود (${named}) — البنود لازم تكون قائمة داخل المستند. لم يُستبدل شيء ولم تُمس بياناتك. صحّح شكل البنود في الملف ثم استورد من جديد.` };
+  }
   return { ok: true };
 }
 
@@ -1109,15 +1128,29 @@ export function absentTablesInImportJson(json: string): string[] {
  * السطر اللي مش ممكن يتعرف (طبقة مجهولة/بلا مستند) **يفضل مجهولاً ومسمّى بالعدد**، مش صفراً.
  * التصدير ما اتغيّرش — مفيش تكلفة بتتسرّب.
  */
-export function reallocateImportCosts(data: any): { data: any; fixedLines: number; unknownLines: number } {
+export function reallocateImportCosts(
+  data: any,
+  opts?: { rebuildStock?: boolean; rawProducts?: any[]; fullMode?: boolean }
+): { data: any; fixedLines: number; unknownLines: number; rebuiltLayers?: number; warnings: string[] } {
   const invoicesIn = Array.isArray(data.invoices) ? data.invoices : [];
   const pids = Array.from(new Set<string>([
     ...((data.products || []).map((p: any) => String((p && p.id) || ''))),
-    ...invoicesIn.flatMap((inv: any) => (inv.items || []).map((it: any) => String((it && it.productId) || '')))
+    ...invoicesIn.flatMap((inv: any) => (Array.isArray(inv.items) ? inv.items : []).map((it: any) => String((it && it.productId) || '')))
   ].filter(Boolean)));
   let invoices = invoicesIn;
   let fixedLines = 0;
   let unknownLines = 0;
+  // PDF16 (١/٢): نفس مصالحة المسار المتدفق، صنفاً صنفاً — الغايب يُملأ من
+  // طبقاته/مستنداته، والصفر الصريح يُملأ بتحذير (غير الكامل)، والمخالف
+  // الصريح يُسمّى ولا يُكتب فوقه. الغياب يُقرأ من الملف الخام (rawProducts)
+  // لأن التحضير بيحوّله صفراً؛ وrebuildStock القديم معناه «الكل غايب».
+  const rawByPid = new Map<string, any>((opts?.rawProducts || []).map((prod: any) => [String(prod?.id || ''), prod]));
+  const existingLayersAll: any[] = Array.isArray(data.inventoryLayers) ? data.inventoryLayers : [];
+  const rebuiltLayers: any[] = [];
+  const filledStockByPid = new Map<string, number>();
+  const filledAbsent: string[] = [];
+  const filledZero: string[] = [];
+  const mismatches: string[] = [];
   for (const pid of pids) {
     let realloc: any;
     try {
@@ -1129,33 +1162,104 @@ export function reallocateImportCosts(data: any): { data: any; fixedLines: numbe
         returns: liveReturns(data.returns || []),
         adjustments: data.openingInventoryAdjustments || [],
         repReturns: data.representativeReturns || [],
-        layers: data.inventoryLayers || []
+        layers: existingLayersAll
       });
     } catch { continue; }
     if (!realloc || !realloc.lineCosts) continue;
-    invoices = invoices.map((inv: any) => {
-      if (!(inv.items || []).some((it: any) => it && it.productId === pid)) return inv;
-      const items = (inv.items || []).map((it: any, idx: number) => {
-        if (!it || it.productId !== pid) return it;
-        const lc = realloc.lineCosts.get(`${inv.id}#${idx}`);
-        if (!lc) return it;
-        const { stockShortfall: _sh, costEstimated: _ce, unknownQty: _uq, ...rest } = it;
-        const partial = Number(lc.stockShortfall || 0) > 0.000001;
-        const isUnknown = lc.costUnknown === true || partial;
-        if (isUnknown) { unknownLines += 1; } else { fixedLines += 1; }
-        return {
-          ...rest,
-          costAtSale: lc.costAtSale,
-          ...(isUnknown ? { costUnknown: true } : { costUnknown: undefined }),
-          ...(partial ? { costEstimated: true, unknownQty: lc.stockShortfall } : { costEstimated: undefined }),
-          ...(partial ? { stockShortfall: lc.stockShortfall } : {}),
-          consumedLayers: lc.consumedLayers
-        };
+    {
+      const qtyOf = (rows: any[], field = 'quantity') => (rows || []).reduce((sum: number, row: any) => sum
+        + (Array.isArray(row?.items) ? row.items : [])
+          .filter((it: any) => it && String(it.productId || '') === pid)
+          .reduce((x: number, it: any) => x + (Number(it[field]) || 0), 0), 0);
+      const openingQty = (data.openingInventoryDocs || [])
+        .filter((d: any) => !d.status || d.status === 'approved')
+        .reduce((sum: number, d: any) => sum + (Array.isArray(d.items) ? d.items : [])
+          .filter((it: any) => it && String(it.productId || '') === pid)
+          .reduce((x: number, it: any) => x + (Number(it.quantity) || 0), 0), 0);
+      const net = Math.round((openingQty + qtyOf(data.stockReceipts || []) + qtyOf(liveReturns(data.returns || []))
+        + qtyOf(data.openingInventoryAdjustments || [], 'deltaQuantity')
+        - qtyOf(invoicesIn) - qtyOf(data.representativeReturns || [])) * 10000) / 10000;
+      const ownLayers = existingLayersAll.filter((l: any) => String(l?.productId || '') === pid);
+      const layerQty = Math.round(ownLayers.reduce((sum: number, l: any) => sum + (Number(l.quantity) || 0), 0) * 10000) / 10000;
+      // ملاحظة قبل التسليم (٣٠ ديسمبر): بلا مستندات وبلا طبقات، الصافي صفر
+      // مش دليل اختلاف — لا تحذير زيادة على صنف برصيد في ملف منقّح.
+      const hasDocs = [invoicesIn, data.stockReceipts || [], data.openingInventoryDocs || [],
+        liveReturns(data.returns || []), data.openingInventoryAdjustments || [], data.representativeReturns || []]
+        .some((rows: any[]) => rows.some((row: any) => (Array.isArray(row?.items) ? row.items : [])
+          .some((it: any) => it && String(it.productId || '') === pid)));
+      const prod = (data.products || []).find((x: any) => String(x?.id || '') === pid);
+      const rawProd = rawByPid.get(pid);
+      const stockMissing = opts?.rebuildStock === true
+        || (rawProd ? (rawProd.currentStock === undefined || rawProd.currentStock === null || rawProd.currentStock === '')
+          : (!prod || prod.currentStock === undefined || prod.currentStock === null || prod.currentStock === ''));
+      const expected = ownLayers.length ? layerQty : (hasDocs || stockMissing ? net : null);
+      const source = ownLayers.length ? 'طبقاته' : 'صافي مستنداته';
+      const stock = stockMissing ? null : Number((rawProd ?? prod)?.currentStock);
+      const prodName = String(prod?.name || rawProd?.name || pid);
+      let rebuild = false;
+      if (prod && stockMissing && expected !== null) {
+        filledStockByPid.set(pid, expected);
+        filledAbsent.push(`«${prodName}» = ${expected} من ${source}`);
+        rebuild = ownLayers.length === 0;
+      } else if (prod && stock !== null && Number.isFinite(stock) && expected !== null && Math.abs(stock - expected) > 0.005) {
+        if (stock === 0 && !opts?.fullMode) {
+          filledStockByPid.set(pid, expected);
+          filledZero.push(`«${prodName}» كان صفراً صريحاً وبقى ${expected} من ${source}`);
+          rebuild = ownLayers.length === 0;
+        } else {
+          mismatches.push(`«${prodName}» رصيده في الملف ${stock} و${source} ${expected}`);
+        }
+      } else {
+        rebuild = ownLayers.length === 0 && !opts?.fullMode;
+      }
+      if (rebuild && !opts?.fullMode) {
+        for (const layer of realloc.layers || []) rebuiltLayers.push(layer);
+      }
+    }
+    if (!opts?.fullMode) {
+      invoices = invoices.map((inv: any) => {
+        if (!(Array.isArray(inv.items) ? inv.items : []).some((it: any) => it && it.productId === pid)) return inv;
+        const items = inv.items.map((it: any, idx: number) => {
+          if (!it || it.productId !== pid) return it;
+          const lc = realloc.lineCosts.get(`${inv.id}#${idx}`);
+          if (!lc) return it;
+          const { stockShortfall: _sh, costEstimated: _ce, unknownQty: _uq, ...rest } = it;
+          // XLSX33-12: تكلفة وقت البيع المختومة في الملف لا تُعاد كتابتها.
+          const preservedCost = it.costAtSale !== null && it.costAtSale !== undefined
+            && String(it.costAtSale).trim() !== '' && Number.isFinite(Number(it.costAtSale))
+            ? Number(it.costAtSale) : null;
+          const partial = preservedCost === null && Number(lc.stockShortfall || 0) > 0.000001;
+          const isUnknown = preservedCost !== null
+            ? (it.costUnknown === true || !(preservedCost > 0))
+            : (lc.costUnknown === true || partial);
+          if (isUnknown) { unknownLines += 1; } else { fixedLines += 1; }
+          return {
+            ...rest,
+            costAtSale: preservedCost !== null ? preservedCost : lc.costAtSale,
+            ...(isUnknown ? { costUnknown: true } : { costUnknown: undefined }),
+            ...(partial ? { costEstimated: true, unknownQty: lc.stockShortfall } : { costEstimated: undefined }),
+            ...(partial ? { stockShortfall: lc.stockShortfall } : {}),
+            consumedLayers: Array.isArray(it.consumedLayers) && it.consumedLayers.length
+              ? it.consumedLayers : lc.consumedLayers
+          };
+        });
+        return { ...inv, items };
       });
-      return { ...inv, items };
-    });
+    }
   }
-  return { data: { ...data, invoices }, fixedLines, unknownLines };
+  const namedList = (rows: string[]) => rows.slice(0, 8).join('، ') + (rows.length > 8 ? ` و${rows.length - 8} غيرها` : '');
+  const warnings: string[] = [];
+  if (filledAbsent.length) warnings.push(`أرصدة أصناف كانت غايبة من الملف واتملت (${filledAbsent.length}): ${namedList(filledAbsent)}.`);
+  if (filledZero.length) warnings.push(`أرصدة أصناف كانت صفراً صريحاً ومستنداتها/طبقاتها تقول غير صفر، فاتملت (${filledZero.length}): ${namedList(filledZero)}. راجعها لو الصفر كان مقصوداً.`);
+  if (mismatches.length) warnings.push(`أرصدة أصناف صريحة في الملف تخالف طبقاتها/مستنداتها ولم تُكتب فوقها (${mismatches.length}): ${namedList(mismatches)}. الرصيد الصريح فضل كما هو — راجع الفرق قبل الاعتماد على تقييم المخزون.`);
+  if (rebuiltLayers.length || filledStockByPid.size) {
+    const maxSeq = existingLayersAll.reduce((m: number, l: any) => Math.max(m, Number(l.seq) || 0), 0);
+    const layers = [...existingLayersAll, ...rebuiltLayers.map((layer: any, idx: number) => ({ ...layer, seq: maxSeq + idx + 1 }))];
+    const products = (data.products || []).map((prod: any) => filledStockByPid.has(String(prod?.id || ''))
+      ? { ...prod, currentStock: filledStockByPid.get(String(prod.id)) } : prod);
+    return { data: { ...data, invoices, inventoryLayers: layers, products }, fixedLines, unknownLines, rebuiltLayers: rebuiltLayers.length, warnings };
+  }
+  return { data: { ...data, invoices }, fixedLines, unknownLines, warnings };
 }
 
 export async function importFromJSONAsync(json: string): Promise<{ success: boolean; message: string; warnings?: string[]; summary?: any }> {
@@ -1235,10 +1339,12 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
             payloadJson = json;
             payload = prep.data;
           } else {
-            const re = reallocateImportCosts(reallocInput);
+            const re = reallocateImportCosts(reallocInput, { rawProducts: Array.isArray(raw?.products) ? raw.products : [] });
             // اللي بيتحسب هو **سطور الفواتير** بس — الجداول اللي جت من القاعدة الحية للحساب
             // ما بترجعش للحمولة، فما تتكتبش على القرص من مسار الاستيراد.
-            re.data = { ...prep.data, invoices: re.data.invoices };
+            // استثناء EC: طبقات/أرصدة اتبنت من مستندات الملف نفسه ترجع للحمولة.
+            re.data = { ...prep.data, invoices: re.data.invoices,
+              ...(re.rebuiltLayers !== undefined ? { inventoryLayers: re.data.inventoryLayers, products: re.data.products } : {}) };
             payload = re.data;
             // الحمولة المعاد بناؤها داخلية: الملف الأصلي صودق على بصمته في التحضير،
             // فلا تُعاد مصادقتها كبصمة ملف (إعادة التخصيص غيّرت سطورها قصدًا).
@@ -1250,6 +1356,7 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
           costNote = re.fixedLines + re.unknownLines > 0
             ? `اتحسبت التكلفة من طبقات المخزون (الملف مش نسخة احتياطية كاملة): ${re.fixedLines} سطر`
               + (re.unknownLines > 0 ? ` · و${re.unknownLines} سطر فضل «تكلفة غير معروفة» (مستبعد من الربح المؤكد)` : '')
+              + (re.rebuiltLayers !== undefined ? ` · والمخزون اتبنى من مستندات الملف (${re.rebuiltLayers} طبقة متبقية) بدل صفر` : '')
             : null;
         }
       }
@@ -1293,11 +1400,38 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
         summary: res?.summary || summary
       };
     }
-    memoryCache = incoming;
+    // PDF16 (١/٢/٧): مسار المتصفح بنفس مصالحة الرصيد وتحذيرات البنود الفارغة،
+    // مش استيراد صامت بمخزون صفر.
+    const webRe = reallocateImportCosts(
+      { ...raw, settings: incoming.settings },
+      { rawProducts: Array.isArray(raw?.products) ? raw.products : [], fullMode: raw?.exportMeta?.mode === 'full' }
+    );
+    const webData = normalizeData(webRe.data);
+    const emptyItemsWarnings: string[] = [];
+    {
+      const tables: Array<[string, string]> = [
+        ['invoices', 'فواتير'], ['returns', 'مرتجعات'], ['stockReceipts', 'استلامات'],
+        ['representativeReturns', 'مرتجعات مندوبين'], ['openingInventoryDocs', 'بضاعة أول المدة']
+      ];
+      const hits: string[] = [];
+      for (const [key, label] of tables) {
+        if (!Array.isArray(raw[key])) continue;
+        for (const row of raw[key]) {
+          const total = Number(row?.total ?? row?.totalValue ?? row?.totalValuedAmount);
+          if ((!Array.isArray(row?.items) || row.items.length === 0) && Number.isFinite(total) && Math.abs(total) > 0.005) {
+            hits.push(`${label} ${String(row.number || row.docNumber || row.id || '')} بإجمالي ${total}`);
+          }
+        }
+      }
+      if (hits.length) {
+        emptyItemsWarnings.push(`الملف فيه ${hits.length} مستند إجماليه غير صفر وبنوده غايبة أو فارغة — ${hits.slice(0, 8).join('، ')}${hits.length > 8 ? ` و${hits.length - 8} غيرها` : ''}. هتتستورد بإجماليها، لكن تكلفتها وربحها «غير معروف» ومستبعدة من الربح المؤكد لحد ما بنودها تتسجل.`);
+      }
+    }
+    memoryCache = webData;
     try {
-      writeLocalMirror(incoming);
+      writeLocalMirror(webData);
     } catch { /* ignore quota */ }
-    return { success: true, message: 'تم الاستيراد بنجاح', summary };
+    return { success: true, message: 'تم الاستيراد بنجاح', warnings: [...webRe.warnings, ...emptyItemsWarnings], summary };
   } catch (e: any) {
     return { success: false, message: e.message || 'خطأ في قراءة الملف' };
   }

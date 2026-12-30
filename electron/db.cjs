@@ -222,6 +222,8 @@ function ensureBaseTables(database) {
       customer_id TEXT NOT NULL,
       customer_name TEXT NOT NULL,
       amount REAL NOT NULL,
+      invoice_id TEXT DEFAULT '',
+      invoice_number TEXT DEFAULT '',
       date TEXT NOT NULL,
       notes TEXT DEFAULT '',
       created_at TEXT NOT NULL,
@@ -817,6 +819,10 @@ function applySchemaAndMigrations(database) {
 
     addColumnIfMissing(database, 'payments', 'stock_receipt_id', 'TEXT DEFAULT ""');
     addColumnIfMissing(database, 'collections', 'invoice_id', 'TEXT DEFAULT ""');
+    // EC-20..25 (محاكاة الحالات الحدّية 2026-12-30): تسوية مربوطة بفاتورة
+    // (ملف الموبايل/الاستيراد) كان ربطها بيضيع صامتًا عند الحفظ — مفيش عمود.
+    addColumnIfMissing(database, 'customer_settlements', 'invoice_id', 'TEXT DEFAULT ""');
+    addColumnIfMissing(database, 'customer_settlements', 'invoice_number', 'TEXT DEFAULT ""');
 
     // AG-P1-12: ترقية أي كلمة مرور أرباح نصية إلى scrypt hash
     const sRow = database.prepare('SELECT profit_password FROM settings WHERE id = 1').get();
@@ -1115,6 +1121,28 @@ function roundRate4(value) {
   return Math.round((n + Number.EPSILON) * 10000) / 10000;
 }
 
+/**
+ * XLSX33-29: المعدَّل المدخل أربع خانات بقرار المالك، لكن تقريب معدَّل
+ * أدقّ (مستورد/مشتق من قسمة، مثل ١٠٠÷٣) إلى أربع خانات عند كمية كبيرة
+ * يكسر إجمالي السطر بالقرش: ٣٠٠٠٠ × 33.3333 = 999999 والإجمالي
+ * الموثوق 1000000. القاعدة: الإجمالي يحكم بالقرش — لو تقريب المعدَّل
+ * غيّر round(الكمية × المعدَّل) عن الإجمالي الموثوق (أو عن حاصل
+ * المعدَّل الدقيق عند غياب إجمالي، كتكلفة البيع) تُحفظ دقة أعلى
+ * (١٠ خانات) لهذا السطر وحده؛ غير ذلك أربع خانات كما هي.
+ */
+function roundRateForLine(value, quantity, authoritativeTotal) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return n;
+  const r4 = roundRate4(n);
+  const qty = Number(quantity);
+  if (!(qty > 0) || r4 === n) return r4;
+  const exactTotal = Number.isFinite(Number(authoritativeTotal)) && authoritativeTotal !== null
+    && authoritativeTotal !== undefined && authoritativeTotal !== ''
+    ? Number(authoritativeTotal) : qty * n;
+  if (Math.abs(roundMoney2(qty * r4) - roundMoney2(exactTotal)) < 0.005) return r4;
+  return Math.round((n + Number.EPSILON) * 1e10) / 1e10;
+}
+
 function roundMoney2(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return n;
@@ -1152,7 +1180,9 @@ function roundMoneyRows(rows) {
         if (typeof row[field] !== 'number' && (moneyReadingStrict(row[field]).ambiguous || isUnreadableMoneyText(row[field]))) continue;
         const numeric = typeof row[field] === 'number' ? row[field] : moneyReadingStrict(row[field]).value;
         const isRate = (RATE_ROW_FIELDS[table] || []).includes(field);
-        const rounded = isRate ? roundRate4(numeric) : roundMoney2(numeric);
+        const rounded = isRate
+          ? (table === 'inventoryLayers' ? roundRateForLine(numeric, row.quantity) : roundRate4(numeric))
+          : roundMoney2(numeric);
         row[field] = Number.isFinite(rounded) ? rounded : 0;
       }
       if (Array.isArray(row.items)) {
@@ -1162,7 +1192,10 @@ function roundMoneyRows(rows) {
             if (item[field] === null || item[field] === undefined || item[field] === '') continue;
             if (typeof item[field] !== 'number' && (moneyReadingStrict(item[field]).ambiguous || isUnreadableMoneyText(item[field]))) continue;
             const numeric = typeof item[field] === 'number' ? item[field] : moneyReadingStrict(item[field]).value;
-            const rounded = RATE_ITEM_FIELDS.includes(field) ? roundRate4(numeric) : roundMoney2(numeric);
+            const rounded = RATE_ITEM_FIELDS.includes(field)
+              ? roundRateForLine(numeric, item.quantity,
+                field === 'unitPrice' || field === 'unitCost' ? item.total : undefined)
+              : roundMoney2(numeric);
             item[field] = Number.isFinite(rounded) ? rounded : 0;
           }
         }
@@ -1175,7 +1208,10 @@ function roundMoneyRows(rows) {
         if (item[field] === null || item[field] === undefined || item[field] === '') continue;
         if (typeof item[field] !== 'number' && moneyReadingStrict(item[field]).ambiguous) continue;
         const numeric = typeof item[field] === 'number' ? item[field] : moneyReadingStrict(item[field]).value;
-        const rounded = RATE_ITEM_FIELDS.includes(field) ? roundRate4(numeric) : roundMoney2(numeric);
+        const rounded = RATE_ITEM_FIELDS.includes(field)
+          ? roundRateForLine(numeric, item.quantity,
+            field === 'unitPrice' || field === 'unitCost' ? item.total : undefined)
+          : roundMoney2(numeric);
         item[field] = Number.isFinite(rounded) ? rounded : 0;
       }
     }
@@ -2624,6 +2660,8 @@ function loadAllDataInner(options = {}) {
 
   const customerSettlements = database.prepare('SELECT * FROM customer_settlements ORDER BY date DESC').all().map(r => ({
     id: r.id, customerId: r.customer_id, customerName: r.customer_name, amount: r.amount,
+    ...(r.invoice_id ? { invoiceId: r.invoice_id } : {}),
+    ...(r.invoice_number ? { invoiceNumber: r.invoice_number } : {}),
     date: r.date, notes: r.notes || '', createdAt: r.created_at,
     ...(r.updated_at ? { updatedAt: r.updated_at } : {})
   }));
@@ -3771,6 +3809,75 @@ function safeModeAtWrite() {
     return { count: n, wall: cap.wall, limit: cap.limit };
   } catch { return null; }
 }
+
+/**
+ * XLSX33-27 (تحقق 1.7.63): ترتيب طبقات المخزون (seq) — القيم الصالحة
+ * الفريدة تُحفظ حرفيًا، ولا يُعاد ترقيم إلا الغائب/غير الصالح/المكرر
+ * (اللاحق)، وبأقل تغيير ممكن: البديل يقع بين جاريه في ترتيب المصفوفة
+ * كلما أمكن (عدد صحيح حر في الفجوة، وإلا كسر بينهما) فلا يتغيّر ترتيب
+ * FIFO ولا قيم المالك. إعادة ترقيم الكل كانت تضيّع أرقامًا صالحة
+ * (10,20,20,40 ← 1,2,3,4) لمجرد مكرر واحد.
+ */
+function resolveLayerSeqs(values) {
+  const vals = (values || []).map((v) => Number(v));
+  const out = new Array(vals.length).fill(null);
+  const used = new Set();
+  vals.forEach((v, i) => {
+    if (Number.isFinite(v) && v > 0 && !used.has(v)) { out[i] = v; used.add(v); }
+  });
+  let maxUsed = used.size ? Math.max(...used) : 0;
+  let i = 0;
+  while (i < vals.length) {
+    if (out[i] !== null) { i += 1; continue; }
+    let j = i;
+    while (j < vals.length && out[j] === null) j += 1;
+    const k = j - i;
+    const left = i > 0 ? out[i - 1] : null;
+    const right = j < vals.length ? out[j] : null;
+    const assignAfterAll = () => {
+      for (let t = 0; t < k; t += 1) {
+        maxUsed = Math.max(maxUsed, left || 0) + 1;
+        while (used.has(maxUsed)) maxUsed += 1;
+        out[i + t] = maxUsed; used.add(maxUsed);
+      }
+    };
+    if (left === null && right === null) {
+      for (let t = 0; t < k; t += 1) { out[i + t] = t + 1; used.add(t + 1); }
+      maxUsed = Math.max(maxUsed, k);
+    } else if (right !== null && (left === null || right > left)) {
+      const lo = left === null ? 0 : left;
+      // أعداد صحيحة حرة داخل (lo, right) أولاً — أقل تغيير في الشكل.
+      const ints = [];
+      for (let c = Math.floor(lo) + 1; c < right && ints.length < k; c += 1) {
+        if (!used.has(c)) ints.push(c);
+      }
+      if (ints.length === k) {
+        ints.forEach((c, t) => { out[i + t] = c; used.add(c); });
+      } else {
+        // فجوة ضيقة: كسور متباعدة بين الجارين تحفظ الترتيب بلا مساس بقيمهما.
+        let prev = lo;
+        let ok = true;
+        const fracs = [];
+        for (let t = 0; t < k; t += 1) {
+          let c = lo + ((right - lo) * (t + 1)) / (k + 1);
+          let guard = 0;
+          while ((used.has(c) || c <= prev) && guard < 1000) { c += (right - lo) / 1e6; guard += 1; }
+          if (!(c > prev && c < right)) { ok = false; break; }
+          fracs.push(c); prev = c;
+        }
+        if (ok) fracs.forEach((c, t) => { out[i + t] = c; used.add(c); });
+        else assignAfterAll();
+      }
+    } else {
+      // ترتيب المصفوفة يناقض قيم الجارين (right <= left): لا يمكن حفظ
+      // الاثنين، فالقيم الصالحة تحكم والبديل بعد أكبر قيمة مستخدمة.
+      assignAfterAll();
+    }
+    i = j;
+  }
+  return out;
+}
+
 function saveAllData(data, options = {}) {
   if (data && data.__delta && options.deltaSave !== true) return saveDeltaData(data, options);
   if (options.streamImportChunk === true || sealCoalesceDepth > 0) return saveAllDataInner(data, options);
@@ -3939,7 +4046,34 @@ function saveAllDataInner(data, options = {}) {
   // ينتج طبقة بلا صنف أو بمعرّف مكرر فيُرفض الحفظ كله. الدليل الوحيد فقط.
   let layerRepairWarnings = [];
   if (Array.isArray(data.inventoryLayers) && data.inventoryLayers.length) {
-    const repairedSave = repairLayerData(data);
+    let repairedSave = repairLayerData(data);
+    // ملاحظة محتجزة (٣٠ ديسمبر): الحفظ التفاضلي يحمل الطبقات وحدها بلا
+    // أصناف/استلامات، فالترميم بلا أدلة كان يكتب اليتيمة بلا صنف موسومة
+    // مجهولة ويمسح صنفها المعروف في القاعدة. الأدلة تُقرأ من القاعدة
+    // (صفوفها باقية في التفاضلي) وتُدمج خلف الوارد، ثم يُعاد الترميم.
+    if (deltaSave && repairedSave.report.unresolved > 0) {
+      try {
+        const database0 = initDatabase();
+        const rows0 = (sql) => { try { return database0.prepare(sql).all(); } catch { return []; } };
+        const parseItems0 = (r) => { try { const v = JSON.parse(r.items_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
+        const mergeEvidence = (incoming, stored) => {
+          const ids = new Set((Array.isArray(incoming) ? incoming : []).map((r) => String(r && r.id)));
+          return [...(Array.isArray(incoming) ? incoming : []), ...stored.filter((r) => !ids.has(String(r && r.id)))];
+        };
+        const enriched = {
+          ...data,
+          products: mergeEvidence(data.products, rows0('SELECT id FROM products')),
+          stockReceipts: mergeEvidence(data.stockReceipts, rows0('SELECT id, items_json FROM stock_receipts').map((r) => ({ id: r.id, items: parseItems0(r) }))),
+          openingInventoryDocs: mergeEvidence(data.openingInventoryDocs, rows0('SELECT id, items_json FROM opening_inventory_docs').map((r) => ({ id: r.id, items: parseItems0(r) }))),
+          representativeReturns: mergeEvidence(data.representativeReturns, rows0('SELECT id, items_json FROM representative_returns').map((r) => ({ id: r.id, items: parseItems0(r) }))),
+          returns: mergeEvidence(data.returns, rows0('SELECT id, items_json FROM returns').map((r) => ({ id: r.id, items: parseItems0(r) })))
+        };
+        const retry = repairLayerData(enriched);
+        // لا نأخذ من المحاولة الثانية إلا الطبقات المرمّمة؛ أقسام الأدلة
+        // المقروءة من القاعدة لا تدخل حمولة الحفظ التفاضلي.
+        repairedSave = { data: { ...data, inventoryLayers: retry.data.inventoryLayers }, report: retry.report };
+      } catch { /* الأدلة تعذّرت: يبقى الترميم الأول بتحذيره المسمّى */ }
+    }
     if (repairedSave.report.warnings.length) { data = repairedSave.data; layerRepairWarnings = repairedSave.report.warnings; }
   }
   const validation = validateSavePayload(data, { replaceTables: validationReplaceTables, keepTables, storedRows, restoreMode: replaceAll || fullRestore || streamChunk });
@@ -4309,10 +4443,11 @@ function saveAllDataInner(data, options = {}) {
       });
     }
 
-    const insSett = database.prepare(`INSERT INTO customer_settlements (id,customer_id,customer_name,amount,date,notes,created_at,updated_at) VALUES (@id,@customerId,@customerName,@amount,@date,@notes,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id, customer_name=excluded.customer_name, amount=excluded.amount, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at`);
+    const insSett = database.prepare(`INSERT INTO customer_settlements (id,customer_id,customer_name,amount,invoice_id,invoice_number,date,notes,created_at,updated_at) VALUES (@id,@customerId,@customerName,@amount,@invoiceId,@invoiceNumber,@date,@notes,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id, customer_name=excluded.customer_name, amount=excluded.amount, invoice_id=excluded.invoice_id, invoice_number=excluded.invoice_number, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at`);
     for (const st of rows.customerSettlements) {
       insSett.run({
         id: st.id, customerId: st.customerId || '', customerName: st.customerName || '', amount: st.amount,
+        invoiceId: st.invoiceId || '', invoiceNumber: st.invoiceNumber || '',
         date: st.date || saveDate, notes: st.notes || '', createdAt: st.createdAt || saveNow, updatedAt: st.updatedAt || ''
       });
     }
@@ -4565,9 +4700,12 @@ function saveAllDataInner(data, options = {}) {
 
     const insLayer = database.prepare(`INSERT OR REPLACE INTO inventory_layers (id,product_id,quantity,unit_cost,cost_unknown,receipt_id,date,available_from,seq,created_at)
       VALUES (@id,@productId,@quantity,@unitCost,@costUnknown,@receiptId,@date,@availableFrom,@seq,@createdAt)`);
-    let fallbackSeq = 0;
+    // XLSX33-27: الصالح الفريد يُحفظ حرفيًا، والغائب/المكرر وحده يُرقَّم
+    // بين جاريه (resolveLayerSeqs) — لا إعادة ترقيم للكل.
+    const resolvedLayerSeqs = resolveLayerSeqs(rows.inventoryLayers.map((l) => l && l.seq));
+    let layerSeqIdx = 0;
     for (const l of rows.inventoryLayers) {
-      fallbackSeq++;
+      const resolvedSeq = resolvedLayerSeqs[layerSeqIdx++];
       insLayer.run({
         id: l.id, productId: l.productId, quantity: l.quantity,
         // التكلفة غير المعروفة تُوسم، مش تُقرأ صفراً: الوسم الصريح، أو غياب تكلفة مقروءة
@@ -4578,7 +4716,7 @@ function saveAllDataInner(data, options = {}) {
         costUnknown: layerCostIsUnknown(l) ? 1 : null,
         receiptId: l.receiptId, date: l.date,
         availableFrom: (typeof l.availableFrom === 'string' && l.availableFrom.trim()) ? l.availableFrom.trim().slice(0, 10) : null,
-        seq: Number.isFinite(Number(l.seq)) && Number(l.seq) > 0 ? Number(l.seq) : fallbackSeq,
+        seq: resolvedSeq,
         createdAt: l.createdAt || saveNow
       });
     }
@@ -6421,6 +6559,8 @@ function* exportSectionRows(database, ctx, section) {
       for (const r of iterate('SELECT * FROM customer_settlements ORDER BY date DESC')) {
         yield finish({
           id: r.id, customerId: r.customer_id, customerName: r.customer_name, amount: r.amount,
+          ...(r.invoice_id ? { invoiceId: r.invoice_id } : {}),
+          ...(r.invoice_number ? { invoiceNumber: r.invoice_number } : {}),
           date: r.date, notes: r.notes || '', createdAt: r.created_at,
           ...(r.updated_at ? { updatedAt: r.updated_at } : {})
         });
@@ -6983,7 +7123,7 @@ function stageJsonFile(filePath) {
             strOrNull(r.representativeId), strOrNull(r.productId), strOrNull(r.stockReceiptId),
             section === 'invoices' ? String(r.number === undefined || r.number === null ? '' : r.number).trim() : null,
             strOrNull(r.date !== undefined ? r.date : r.openingDate),
-            Number.isFinite(Number(r.total)) && r.total !== undefined && r.total !== null && r.total !== '' ? Number(r.total) : null,
+            stagedRowTotalValue(r),
             strOrNull(r.syncOpId));
           let items = Array.isArray(r.items) ? r.items : null;
           if (!items && typeof r.items === 'string') {
@@ -7189,6 +7329,18 @@ function* stagedRows(stage, section) {
   }
 }
 
+// BigSim: إجمالي المستند المرحلي من حقل القسم نفسه — الاستلامات ومرتجعات المناديب
+// إجماليها totalValue لا total، فكانت معاينة الاستيراد تعرض مشتريات صفرًا
+// (379,030,732.20 في ملف 20 ألف فاتورة) وكل مستهلك لـtotal_value يقرأ فراغًا.
+function stagedRowTotalValue(row) {
+  if (!row || typeof row !== 'object') return null;
+  for (const field of ['total', 'totalValue', 'totalValuedAmount']) {
+    const v = row[field];
+    if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v))) return Number(v);
+  }
+  return null;
+}
+
 function updateStagedRow(stage, section, idx, row) {
   stage.db.prepare('UPDATE stage_rows SET row_json = ?, id = ?, customer_id = ?, invoice_id = ?, rep_id = ?, product_id = ?, receipt_id = ?, number_key = ?, date_value = ?, total_value = ?, sync_op_id = ? WHERE section = ? AND idx = ?')
     .run(JSON.stringify(row),
@@ -7200,7 +7352,7 @@ function updateStagedRow(stage, section, idx, row) {
       row && row.stockReceiptId != null ? String(row.stockReceiptId) : null,
       section === 'invoices' ? String(row && row.number != null ? row.number : '').trim() : null,
       row && (row.date !== undefined ? row.date : row.openingDate) != null ? String(row.date !== undefined ? row.date : row.openingDate) : null,
-      row && Number.isFinite(Number(row.total)) && row.total !== undefined && row.total !== null && row.total !== '' ? Number(row.total) : null,
+      stagedRowTotalValue(row),
       row && row.syncOpId != null ? String(row.syncOpId) : null,
       section, idx);
 }
@@ -7289,6 +7441,59 @@ function repairStagedLayers(stage) {
   return result.report.warnings;
 }
 
+
+/**
+ * ملاحظة قبل التسليم (٣٠ ديسمبر، ret-008): مرتجع سطوره **صافية** بعد حصة
+ * خصم فاتورته (سطر 110 بخصم 10% جاي إجماليه 99 وإجمالي المرتجع 99) كان
+ * بيطلع رسالتي اختلاف (باب الاستيراد + أسطح العرض) وهو سليم حسابياً.
+ * الشكل القانوني في البرنامج: سطر إجمالي + خصم مختوم وحصصه. الدالة دي
+ * بتثبت التفسير بالأرقام بس: كل سطر ناقص أو مساوٍ لكمية×سعر، مجموع
+ * الصافي = الإجمالي المخزَّن، والنقص بنفس نسبة خصم الفاتورة ولا يتجاوزه.
+ * أي نقص برّه الشروط دي يفضل اختلافاً مسمّى زي ما هو.
+ */
+function explainedNetReturn(r, invoice) {
+  if (!r || !invoice || !Array.isArray(r.items) || !r.items.length) return null;
+  const invDiscount = Number(invoice.discount) || 0;
+  if (!(invDiscount > 0) || (Number(r.discount) || 0) > 0) return null;
+  const storedPi = Math.round(Number(r.total) * 100);
+  if (!Number.isFinite(storedPi)) return null;
+  let grossPi = 0; let netPi = 0; const sharesPi = [];
+  for (const it of r.items) {
+    const q = Number(it && it.quantity); const u = Number(it && it.unitPrice); const t = Number(it && it.total);
+    if (!Number.isFinite(q) || !(q > 0) || !Number.isFinite(u) || !Number.isFinite(t)) return null;
+    const g = Math.round(q * u * 100); const n = Math.round(t * 100);
+    if (n > g + 5) return null;
+    grossPi += g; netPi += n; sharesPi.push(Math.max(0, g - n));
+  }
+  const diffPi = grossPi - netPi;
+  if (diffPi <= 5 || Math.abs(netPi - storedPi) > 5) return null;
+  if (diffPi > Math.round(invDiscount * 100) + 5) return null;
+  let basePi = Math.round((Number(invoice.subtotal) || 0) * 100);
+  if (!(basePi > 0)) {
+    basePi = (Array.isArray(invoice.items) ? invoice.items : []).reduce((sum, it) => {
+      const q = Number(it && it.quantity); const u = Number(it && it.unitPrice);
+      return sum + (Number.isFinite(q) && Number.isFinite(u) ? Math.round(q * u * 100) : 0);
+    }, 0);
+  }
+  if (!(basePi > 0)) return null;
+  const expectedDiffPi = Math.round(grossPi * (Math.round(invDiscount * 100) / basePi));
+  if (Math.abs(diffPi - expectedDiffPi) > 5 + r.items.length) return null;
+  return { diffPi, sharesPi };
+}
+function normalizeExplainedNetReturn(r, invoice) {
+  const ex = explainedNetReturn(r, invoice);
+  if (!ex) return null;
+  return {
+    ...r,
+    discount: ex.diffPi / 100,
+    items: r.items.map((it, i) => ({
+      ...it,
+      total: Math.round(Number(it.quantity) * Number(it.unitPrice) * 100) / 100,
+      discountSharePi: ex.sharesPi[i]
+    }))
+  };
+}
+
 function validateStagedImport(stage, options = {}) {
   const warnings = [...stage.warnings];
   const sdb = stage.db;
@@ -7312,28 +7517,56 @@ function validateStagedImport(stage, options = {}) {
   // بنود ممزوقة / بنود نص JSON قديم
   const itemsTables = [
     ['invoices', 'فواتير'], ['returns', 'مرتجعات'], ['stockReceipts', 'استلامات'],
-    ['representativeReturns', 'مرتجعات مندوبين'], ['openingInventoryDocs', 'بضاعة أول المدة']
+    ['representativeReturns', 'مرتجعات مندوبين'], ['openingInventoryDocs', 'بضاعة أول المدة'],
+    ['openingInventoryAdjustments', 'تسويات أول المدة']
   ];
   const torn = [];
+  const stringItems = [];
+  const emptyItemsDocs = [];
   for (const [key, label] of itemsTables) {
     if (stage.sectionKinds[key] !== 'array') continue;
     for (const { idx, row } of stagedRows(stage, key)) {
-      if (!row || typeof row !== 'object' || !('items' in row)) continue;
+      if (!row || typeof row !== 'object') continue;
       const items = row.items;
-      if (items === null || items === undefined || Array.isArray(items)) continue;
+      const docName = String(row.number || row.docNumber || row.id || '#' + (idx + 1));
+      // PDF16 (٨): البنود النصية تُرفض بالعربي وباسم المستند — حتى لو النص
+      // JSON صالح. قبولها وتحويلها صامتاً كان بيخفي ملفاً مبنياً غلط، وباقي
+      // القرّاء بيتعاملوا مع النص كقائمة فاضية أو بيوقعوا.
       if (typeof items === 'string') {
-        try {
-          const parsedItems = JSON.parse(items);
-          if (Array.isArray(parsedItems)) { row.items = parsedItems; updateStagedRow(stage, key, idx, row); continue; }
-        } catch { /* torn */ }
+        stringItems.push({ table: key, label, name: docName });
+        continue;
       }
-      torn.push({ table: key, label, id: String(row.id == null ? '' : row.id), number: String(row.number || row.docNumber || ''), index: idx });
+      if (items !== null && items !== undefined && !Array.isArray(items)) {
+        torn.push({ table: key, label, id: String(row.id == null ? '' : row.id), number: String(row.number || row.docNumber || ''), index: idx });
+        continue;
+      }
+      // PDF16 (٧): مستند إجماليه غير صفر وبنوده غايبة/فارغة — تحذير مسمّى
+      // قبل الكتابة، وربحه «غير معروف» في القرّاء مش ربح كامل بتكلفة صفر.
+      if (!Array.isArray(items) || items.length === 0) {
+        const total = Number(row.total ?? row.totalValue ?? row.totalValuedAmount);
+        if (Number.isFinite(total) && Math.abs(total) > 0.005) {
+          emptyItemsDocs.push({ label, name: docName, total });
+        }
+      }
     }
+  }
+  if (stringItems.length > 0) {
+    const named = stringItems.slice(0, 8).map((t) => `${t.label} ${t.name}`).join('، ');
+    const more = stringItems.length > 8 ? ` و${stringItems.length - 8} غيرها` : '';
+    return { ok: false, error: `الاستيراد لم يُنفَّذ: بنود ${stringItems.length} مستند جاية نصاً مش قائمة بنود (${named}${more}) — البنود لازم تكون قائمة داخل المستند. لم يُستبدل شيء ولم تُمس بياناتك. صحّح شكل البنود في الملف ثم استورد من جديد.` };
   }
   if (torn.length > 0) {
     const named = torn.slice(0, 8).map((t) => `${t.label} ${t.number || t.id || '#' + (t.index + 1)}`).join('، ');
     const more = torn.length > 8 ? ` و${torn.length - 8} غيرها` : '';
     return { ok: false, error: `بنود لا تُقرأ في الملف: ${named}${more}. لم يُستبدل شيء ولم تُمس بياناتك — بنود هذه المستندات تالفة في الملف، وكتابتها كقائمة فارغة ادّعاء أنها بلا بنود.` };
+  }
+  if (emptyItemsDocs.length > 0) {
+    const byLabel = new Map();
+    for (const d of emptyItemsDocs) byLabel.set(d.label, (byLabel.get(d.label) || 0) + 1);
+    const buckets = [...byLabel.entries()].map(([label, n]) => `${label}: ${n}`).join(' · ');
+    const named = emptyItemsDocs.slice(0, 8).map((d) => `${d.label} ${d.name} بإجمالي ${d.total}`).join('، ');
+    const more = emptyItemsDocs.length > 8 ? ` و${emptyItemsDocs.length - 8} غيرها` : '';
+    warnings.push(`الملف فيه ${emptyItemsDocs.length} مستند إجماليه غير صفر وبنوده غايبة أو فارغة (${buckets}) — ${named}${more}. هتتستورد بإجماليها، لكن تكلفتها وربحها «غير معروف» ومستبعدة من الربح المؤكد لحد ما بنودها تتسجل.`);
   }
   warnings.push(...repairStagedLayers(stage));
   // روابط عميل مفقود
@@ -7395,6 +7628,16 @@ function validateStagedImport(stage, options = {}) {
       const more = problems.length > 8 ? ` و${problems.length - 8} غيرها` : '';
       return { ok: false, error: `الاستيراد لم يُنفَّذ: الملف فيه ${problems.length} قيمة سالبة أو إجمالي غير متسق — ${shown}${more}. لم يُستبدل شيء ولم تُمس بياناتك.` };
     }
+  }
+  // XLSX33: نفس بوابة الأرقام على المسار المتدفق (NaN/Infinity/1e400/السقوف).
+  {
+    const problems = [];
+    for (const spec of IMPORT_NUMERIC_SPECS) {
+      if (stage.sectionKinds[spec[0]] !== 'array') continue;
+      for (const { idx, row } of stagedRows(stage, spec[0])) problems.push(...importNumericProblemsForRow(spec, row, idx));
+    }
+    const refusal = importNumericRefusal(problems);
+    if (refusal) return { ok: false, error: refusal };
   }
   // تواريخ وروابط متسقة
   {
@@ -7659,6 +7902,12 @@ function validateStagedImport(stage, options = {}) {
   // اختلاف إجمالي مستند/سطر
   {
     const mismatches = [];
+    const stagedInvoiceById = new Map();
+    if (stage.sectionKinds.invoices === 'array') {
+      for (const { row } of stagedRows(stage, 'invoices')) {
+        if (row && row.id != null) stagedInvoiceById.set(String(row.id), row);
+      }
+    }
     const checkDoc = (section, totalOf, labelOf) => {
       if (stage.sectionKinds[section] !== 'array') return;
       for (const { row: r } of stagedRows(stage, section)) {
@@ -7684,6 +7933,8 @@ function validateStagedImport(stage, options = {}) {
           else bad = true;
         });
         if (bad) continue;
+        // ret-008: سطر صافي مفسَّر بخصم فاتورته مش اختلافاً (هيتطبَّع لاحقاً).
+        if (section === 'returns' && explainedNetReturn(r, stagedInvoiceById.get(String(r.invoiceId || '')))) continue;
         lines = Math.round((lines - (Number(r.discount) || 0)) * 100) / 100;
         const parts = [];
         if (Math.abs(lines - stored) > 0.05) parts.push(`مخزَّن ${stored} وسطوره ${lines}`);
@@ -7741,9 +7992,12 @@ function applyStagedCostRules(stage, database) {
   }
   let fixedLines = 0;
   let unknownLines = 0;
-  if (!stage.fullMode) {
-    // استعارة أقسام غائبة من القاعدة الحية لحساب التكلفة فقط (لا تُكتب)
-    const borrowSections = ['inventoryLayers', 'stockReceipts', 'openingInventoryDocs',
+  {
+    // استعارة أقسام غائبة من القاعدة الحية لحساب التكلفة فقط (لا تُكتب).
+    // PDF16 (١/٢): الحلقة بتشتغل في الكامل كمان لمصالحة الرصيد الغايب/المخالف
+    // بالتحذير المسمّى، لكن بلا استعارة وبلا إعادة تخصيص تكلفة وبلا بناء طبقات:
+    // الملف الكامل حرفي في قيمه الصريحة.
+    const borrowSections = stage.fullMode ? [] : ['inventoryLayers', 'stockReceipts', 'openingInventoryDocs',
       'representativeReturns', 'returns', 'openingInventoryAdjustments']
       .filter((key) => stage.absentTables.includes(key));
     if (borrowSections.length) {
@@ -7792,6 +8046,30 @@ function applyStagedCostRules(stage, database) {
         ORDER BY r.idx`).all(effective, effective, pid)
         .map((r) => ({ idx: r.idx, row: JSON.parse(r.row_json) }));
     };
+    // EC + BigSim + PDF16 (١/٢): مصالحة رصيد كل صنف لوحده، مش قراراً جماعياً
+    // على الملف كله (كان غياب رصيد صنف واحد وسط أصناف لها أرصدة يسيبه صفراً،
+    // والرصيد الصريح المخالف يعدّي بلا كلمة):
+    //  • رصيد غايب: يُملأ من طبقاته إن وُجدت، وإلا من صافي مستنداته، وتُبنى
+    //    طبقاته المتبقية — بتحذير مسمّى بالصنف والرقم ومصدره.
+    //  • رصيد صريح صفر وطبقات/مستندات تقول غير صفر (غير الكامل): يُملأ
+    //    ويُبنى بتحذير مسمّى. في الملف الكامل الصفر الصريح حرفي: تحذير فقط.
+    //  • رصيد صريح غير صفر مخالف للطبقات/صافي المستندات: تحذير مسمّى
+    //    بالرقمين ولا يُكتب فوقه أبداً (تفريغ/تعديل مقصود ممكن)، ولا بناء
+    //    طبقات فوقه.
+    //  • رصيد مطابق لصافي المستندات وبلا طبقات (BigSim): تُبنى الطبقات.
+    const productEntries = stage.sectionKinds.products === 'array' ? [...stagedRows(stage, 'products')] : [];
+    const productByPid = new Map(productEntries.map((entry) => [String((entry.row && entry.row.id) || ''), entry]));
+    const layersSectionPresent = stage.sectionKinds.inventoryLayers === 'array'
+      && !stage.absentTables.includes('inventoryLayers');
+    const docsComplete = stage.fullMode
+      ? !['invoices', 'stockReceipts', 'openingInventoryDocs', 'returns', 'representativeReturns', 'openingInventoryAdjustments']
+        .some((key) => stage.absentTables.includes(key))
+      : true;
+    let rebuiltLayers = 0;
+    let rebuiltStockCount = 0;
+    const filledAbsentStock = [];
+    const filledZeroStock = [];
+    const stockMismatches = [];
     const pids = new Set();
     for (const r of sdb.prepare("SELECT id FROM stage_rows WHERE section = 'products' AND id IS NOT NULL AND id <> ''").all()) pids.add(String(r.id));
     for (const r of sdb.prepare("SELECT DISTINCT product_id AS pid FROM stage_items WHERE section = 'invoices'").all()) {
@@ -7799,22 +8077,83 @@ function applyStagedCostRules(stage, database) {
     }
     for (const pid of pids) {
       const invoiceEntries = rowsForProduct('invoices', pid);
-      if (!invoiceEntries.length) continue;
+      const existingLayers = rowsForProduct('inventoryLayers', pid);
+      const layerCandidate = layersSectionPresent && existingLayers.length === 0;
+      const productEntry = productByPid.get(pid);
+      if (!invoiceEntries.length && !layerCandidate && !productEntry) continue;
+      const receiptRows = rowsForProduct('stockReceipts', pid).map((e) => e.row);
+      const openingRows = rowsForProduct('openingInventoryDocs', pid).map((e) => e.row);
+      const returnRows = fifoMod.liveReturns(rowsForProduct('returns', pid).map((e) => e.row));
+      const adjustmentRows = rowsForProduct('openingInventoryAdjustments', pid).map((e) => e.row);
+      const repReturnRows = rowsForProduct('representativeReturns', pid).map((e) => e.row);
       let realloc;
+      // الكامل حرفي: لا إعادة تخصيص أصلاً — المصالحة تحت بتقرا الكميات بس.
+      if (stage.fullMode) realloc = { lineCosts: new Map(), layers: [] };
       try {
-        realloc = fifoMod.reallocateProductFifo({
+        if (!stage.fullMode) realloc = fifoMod.reallocateProductFifo({
           productId: pid,
           invoices: invoiceEntries.map((e) => e.row),
-          receipts: rowsForProduct('stockReceipts', pid).map((e) => e.row),
-          openingDocs: rowsForProduct('openingInventoryDocs', pid).map((e) => e.row),
-          returns: fifoMod.liveReturns(rowsForProduct('returns', pid).map((e) => e.row)),
-          adjustments: rowsForProduct('openingInventoryAdjustments', pid).map((e) => e.row),
-          repReturns: rowsForProduct('representativeReturns', pid).map((e) => e.row),
-          layers: rowsForProduct('inventoryLayers', pid)
+          receipts: receiptRows,
+          openingDocs: openingRows,
+          returns: returnRows,
+          adjustments: adjustmentRows,
+          repReturns: repReturnRows,
+          layers: existingLayers
         });
       } catch { continue; }
       if (!realloc || !realloc.lineCosts) continue;
-      for (const entry of invoiceEntries) {
+      let rebuildForPid = false;
+      {
+        const qtyOf = (rows, field = 'quantity') => rows.reduce((sum, row) => sum
+          + (Array.isArray(row && row.items) ? row.items : [])
+            .filter((it) => it && String(it.productId || '') === pid)
+            .reduce((x, it) => x + (Number(it[field]) || 0), 0), 0);
+        const openingQty = openingRows
+          .filter((d) => !d.status || d.status === 'approved')
+          .reduce((sum, d) => sum + (Array.isArray(d.items) ? d.items : [])
+            .filter((it) => it && String(it.productId || '') === pid)
+            .reduce((x, it) => x + (Number(it.quantity) || 0), 0), 0);
+        const net = Math.round((openingQty + qtyOf(receiptRows) + qtyOf(returnRows)
+          + qtyOf(adjustmentRows, 'deltaQuantity')
+          - qtyOf(invoiceEntries.map((e) => e.row)) - qtyOf(repReturnRows)) * 10000) / 10000;
+        const layerQty = Math.round(existingLayers.reduce((sum, l) => sum + (Number(l.quantity) || 0), 0) * 10000) / 10000;
+        const hasLayers = existingLayers.length > 0;
+        const prod = productEntry && productEntry.row;
+        const prodName = String((prod && prod.name) || pid);
+        const stockMissing = !prod || prod.currentStock === undefined || prod.currentStock === null || prod.currentStock === '';
+        const stock = stockMissing ? null : Number(prod.currentStock);
+        // ملاحظة قبل التسليم (٣٠ ديسمبر): صنف برصيد وبلا أي مستند وبلا طبقات
+        // (ملف منقّح/قديم) — غياب المستندات مش دليل إن رصيده صفر، فلا تحذير
+        // اختلاف زيادة ولا ملء. المستندات الحاضرة المخالفة تفضل محذَّرة.
+        const hasDocs = invoiceEntries.length > 0 || receiptRows.length > 0 || openingRows.length > 0
+          || returnRows.length > 0 || adjustmentRows.length > 0 || repReturnRows.length > 0;
+        const expected = hasLayers ? layerQty : (docsComplete && (hasDocs || stockMissing) ? net : null);
+        const expectedSource = hasLayers ? 'طبقاته' : 'صافي مستنداته';
+        if (productEntry && stockMissing) {
+          if (expected !== null) {
+            updateStagedRow(stage, 'products', productEntry.idx, { ...prod, currentStock: expected });
+            rebuiltStockCount += 1;
+            filledAbsentStock.push(`«${prodName}» = ${expected} من ${expectedSource}`);
+          }
+          rebuildForPid = layerCandidate && docsComplete;
+        } else if (productEntry && Number.isFinite(stock) && expected !== null
+          && Math.abs(stock - expected) > 0.005) {
+          if (stock === 0 && !stage.fullMode) {
+            updateStagedRow(stage, 'products', productEntry.idx, { ...prod, currentStock: expected });
+            rebuiltStockCount += 1;
+            filledZeroStock.push(`«${prodName}» كان صفراً صريحاً وبقى ${expected} من ${expectedSource}`);
+            rebuildForPid = layerCandidate && docsComplete;
+          } else {
+            // صريح مخالف (أو صفر في ملف كامل حرفي): يُسمّى ولا يُكتب فوقه.
+            stockMismatches.push(`«${prodName}» رصيده في الملف ${stock} و${expectedSource} ${expected}`);
+            rebuildForPid = false;
+          }
+        } else {
+          rebuildForPid = layerCandidate && docsComplete && !stage.fullMode;
+        }
+        if (stage.fullMode) rebuildForPid = false;
+      }
+      for (const entry of stage.fullMode ? [] : invoiceEntries) {
         const inv = entry.row;
         if (!Array.isArray(inv.items)) continue;
         let changed = false;
@@ -7824,13 +8163,21 @@ function applyStagedCostRules(stage, database) {
           if (!lc) return it;
           changed = true;
           const { stockShortfall: _sh, costEstimated: _ce, unknownQty: _uq, ...rest } = it;
-          const partial = Number(lc.stockShortfall || 0) > 0.000001;
-          const isUnknown = lc.costUnknown === true || partial;
+          // XLSX33-12 (قاعدة المالك): تكلفة وقت البيع المختومة في الملف لا
+          // تُعاد كتابتها بإعادة تخصيص FIFO — إعادة الحساب للسطور بلا تكلفة فقط.
+          const preservedCost = it.costAtSale !== null && it.costAtSale !== undefined
+            && String(it.costAtSale).trim() !== '' && Number.isFinite(Number(it.costAtSale))
+            ? Number(it.costAtSale) : null;
+          const partial = preservedCost === null && Number(lc.stockShortfall || 0) > 0.000001;
+          const isUnknown = preservedCost !== null
+            ? (it.costUnknown === true || !(preservedCost > 0))
+            : (lc.costUnknown === true || partial);
           if (isUnknown) unknownLines += 1; else fixedLines += 1;
           const next = {
             ...rest,
-            costAtSale: lc.costAtSale,
-            consumedLayers: lc.consumedLayers
+            costAtSale: preservedCost !== null ? preservedCost : lc.costAtSale,
+            consumedLayers: Array.isArray(it.consumedLayers) && it.consumedLayers.length
+              ? it.consumedLayers : lc.consumedLayers
           };
           if (isUnknown) next.costUnknown = true; else delete next.costUnknown;
           if (partial) {
@@ -7842,6 +8189,38 @@ function applyStagedCostRules(stage, database) {
         });
         if (changed) updateStagedRow(stage, 'invoices', entry.idx, inv);
       }
+      if (rebuildForPid && Array.isArray(realloc.layers) && realloc.layers.length) {
+        let nextIdx = Number(sdb.prepare(
+          "SELECT COALESCE(MAX(idx), -1) + 1 AS n FROM stage_rows WHERE section = 'inventoryLayers'").get().n);
+        const insLayer = sdb.prepare(`INSERT INTO stage_rows
+          (section, idx, id, row_json, customer_id, invoice_id, rep_id, product_id, receipt_id, number_key, date_value, total_value, sync_op_id)
+          VALUES ('inventoryLayers', ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?, NULL, NULL)`);
+        for (const layer of realloc.layers) {
+          // seq فريد متزايد بترتيب الإدخال (EC كان يرقّم من 1 لما القسم فارغ
+          // كله، وBigSim كان يبقي seq الصنف وحده فيتكرر بين الأصناف).
+          const row = { ...layer, seq: nextIdx + 1 };
+          insLayer.run(nextIdx, row.id != null ? String(row.id) : null, JSON.stringify(row),
+            pid,
+            row.receiptId != null ? String(row.receiptId) : null,
+            row.date != null ? String(row.date) : null);
+          nextIdx += 1; rebuiltLayers += 1;
+        }
+        stage.counts.inventoryLayers = (stage.counts.inventoryLayers || 0) + realloc.layers.length;
+      }
+    }
+    if (rebuiltLayers > 0 || rebuiltStockCount > 0) {
+      warnings.push(`المخزون اتبنى من مستنداته (استلامات/بيع/مرتجعات بنفس ترتيب FIFO): اتبنت ${rebuiltLayers} طبقة متبقية${rebuiltStockCount > 0 ? ` وأرصدة ${rebuiltStockCount} صنف` : ''}، عشان تقييم المخزون وبيع الغد يقرأوا من طبقة حقيقية لا من صفر.`);
+    }
+    // PDF16 (١/٢): كل ملء/اختلاف مسمّى بالصنف والرقمين — لا رقم يتغيّر صامتاً.
+    const namedList = (rows) => rows.slice(0, 8).join('، ') + (rows.length > 8 ? ` و${rows.length - 8} غيرها` : '');
+    if (filledAbsentStock.length) {
+      warnings.push(`أرصدة أصناف كانت غايبة من الملف واتملت (${filledAbsentStock.length}): ${namedList(filledAbsentStock)}.`);
+    }
+    if (filledZeroStock.length) {
+      warnings.push(`أرصدة أصناف كانت صفراً صريحاً ومستنداتها/طبقاتها تقول غير صفر، فاتملت (${filledZeroStock.length}): ${namedList(filledZeroStock)}. راجعها لو الصفر كان مقصوداً.`);
+    }
+    if (stockMismatches.length) {
+      warnings.push(`أرصدة أصناف صريحة في الملف تخالف طبقاتها/مستنداتها ولم تُكتب فوقها (${stockMismatches.length}): ${namedList(stockMismatches)}. الرصيد الصريح فضل كما هو — راجع الفرق قبل الاعتماد على تقييم المخزون.`);
     }
     if (fixedLines + unknownLines > 0) {
       warnings.push(`اتحسبت التكلفة من طبقات المخزون (الملف مش نسخة احتياطية كاملة): ${fixedLines} سطر`
@@ -8196,6 +8575,33 @@ function createPreImportSafetyCopy(database) {
 }
 
 /** اشتقاق إجمالي المرتجعات من سطورها على المرحلي (نفس قاعدة importJson). */
+/**
+ * PDF16 (١٢): قاعدة السطر الإجمالي — `item.total` قبل خصم المرتجع. لما فرق
+ * مجموع السطور عن الإجمالي المخزَّن الصافي يفسّره خصم الفاتورة المرتبطة،
+ * يُختم الخصم على المستند وتتوزع حصصه على السطور بالقرش (أكبر باقي) —
+ * كان الإجمالي الصافي يفضل بلا خصم مختوم فالسطور لا تساوي الإجمالي+الخصم.
+ */
+function stampReturnDiscountShares(items, discountPi) {
+  const lineGrossPi = items.map((it) => {
+    const lineTotal = Number(it && it.total);
+    if (Number.isFinite(lineTotal)) return Math.round(lineTotal * 100);
+    const q = Number(it && it.quantity); const u = Number(it && it.unitPrice);
+    return Math.round((Number.isFinite(q) ? q : 0) * (Number.isFinite(u) ? u : 0) * 100);
+  });
+  const grossPi = lineGrossPi.reduce((a, b) => a + b, 0);
+  if (!(grossPi > 0) || !(discountPi > 0)) return items;
+  const exact = lineGrossPi.map((g) => (discountPi * g) / grossPi);
+  const shares = exact.map((x) => Math.floor(x));
+  let remainder = discountPi - shares.reduce((a, b) => a + b, 0);
+  const order = exact.map((x, i) => ({ i, frac: x - Math.floor(x) }))
+    .sort((a, b) => b.frac - a.frac || a.i - b.i);
+  for (const { i } of order) {
+    if (remainder <= 0) break;
+    shares[i] += 1; remainder -= 1;
+  }
+  return items.map((it, i) => ({ ...it, discountSharePi: shares[i] }));
+}
+
 function deriveStagedReturnTotals(stage) {
   const fixes = [];
   if (stage.sectionKinds.returns !== 'array') return fixes;
@@ -8221,7 +8627,27 @@ function deriveStagedReturnTotals(stage) {
     const docDiscount = Math.max(0, Number(r.discount) || 0);
     const derived = Math.round(Math.max(0, sum - docDiscount) * 100) / 100;
     const stored = Number(r.total);
-    if (invoiceDiscount > 0 && !(docDiscount > 0)) continue;
+    // ret-008: سطور صافية مفسَّرة بخصم الفاتورة ⇒ شكل قانوني (سطر إجمالي
+    // + خصم مختوم وحصصه) والصافي زي ما هو، بدل رسالتي اختلاف.
+    if (invoiceDiscount > 0 && !(docDiscount > 0) && r.invoiceId) {
+      const invRow2 = sdb.prepare("SELECT row_json FROM stage_rows WHERE section = 'invoices' AND id = ?").get(String(r.invoiceId));
+      const normalized = invRow2 ? normalizeExplainedNetReturn(r, JSON.parse(invRow2.row_json)) : null;
+      if (normalized) {
+        updateStagedRow(stage, 'returns', idx, normalized);
+        fixes.push({ id: r.id, invoiceId: r.invoiceId || '', stored, derived: stored, discountStamped: normalized.discount });
+        continue;
+      }
+    }
+    if (invoiceDiscount > 0 && !(docDiscount > 0)) {
+      const diffPi = Math.round((sum - stored) * 100);
+      if (Number.isFinite(stored) && diffPi > 5 && diffPi <= Math.round(invoiceDiscount * 100) + 5) {
+        r.discount = diffPi / 100;
+        r.items = stampReturnDiscountShares(items, diffPi);
+        updateStagedRow(stage, 'returns', idx, r);
+        fixes.push({ id: r.id, invoiceId: r.invoiceId || '', stored, derived: stored, discountStamped: diffPi / 100 });
+      }
+      continue;
+    }
     if (!Number.isFinite(stored) || Math.abs(derived - stored) <= 0.05) continue;
     fixes.push({ id: r.id, invoiceId: r.invoiceId || '', stored, derived });
     r.total = derived;
@@ -8230,12 +8656,39 @@ function deriveStagedReturnTotals(stage) {
   return fixes;
 }
 
+/**
+ * PDF16 (١٠): تحذير سعة قبل تطبيق الاستيراد المرحلي، من الأعداد وحدها وبنفس
+ * دالة حارس الفتح القائمة (`assessOpenCapacity`) بلا أي إعادة كتابة لمنطق
+ * السعة: عدد فواتير ما بعد الاستيراد (قسم الملف إن حضر، وإلا العدد الحالي)
+ * ضد حد التحذير/جدار الوضع الآمن على ذاكرة هذا الجهاز. التحذير يدخل بوابة
+ * التأكيد قبل أي كتابة ويبقى في تحذيرات النتيجة.
+ */
+function stagedCapacityWarning(stage, database) {
+  try {
+    let resulting = null;
+    if (stage.sectionKinds.invoices === 'array') resulting = Number(stage.counts.invoices || 0);
+    else {
+      const row = database.prepare('SELECT COUNT(*) AS n FROM invoices').get();
+      resulting = Number(row && row.n) || 0;
+    }
+    const cap = assessOpenCapacity(resulting, os.totalmem(), currentHeapLimitBytes());
+    if (cap.state === 'normal') return null;
+    const fmt = (n) => Number(n).toLocaleString('en-US');
+    return cap.state === 'safe'
+      ? `تحذير سعة قبل الاستيراد: بعد الاستيراد هيبقى عندك ${fmt(resulting)} فاتورة، وده عند/فوق جدار ذاكرة هذا الجهاز (${fmt(cap.wall)} فاتورة؛ حد التحذير ${fmt(cap.limit)}). البرنامج هيفتح بعدها في الوضع الآمن (قراءة وتصدير، بلا بيع جديد) لحد الأرشفة أو جهاز بذاكرة أكبر. أكّد بس لو ده مقصود.`
+      : `تحذير سعة قبل الاستيراد: بعد الاستيراد هيبقى عندك ${fmt(resulting)} فاتورة، فوق حد تحذير ذاكرة هذا الجهاز (${fmt(cap.limit)} فاتورة؛ الجدار ${fmt(cap.wall)}). الفتح والبيع هيبطأوا والوضع الآمن قرّب — فكّر في الأرشفة قبل ما تكمل.`;
+  } catch { return null; }
+}
+
 function stagedFutureDateNote(stage) {
   const today = new Date();
   const local = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  // PDF16 (٩): كل أنواع المستندات المؤرخة في التحذير — المصروفات وأول المدة
+  // كانوا برّه العدّ فالتحذير يقول رقماً ناقصاً.
   const buckets = [
     ['فواتير', 'invoices'], ['تحصيلات', 'collections'], ['تسويات عملاء', 'customerSettlements'], ['مرتجعات', 'returns'],
-    ['استلامات', 'stockReceipts'], ['دفعات مناديب', 'payments'], ['مرتجعات مناديب', 'representativeReturns']
+    ['استلامات', 'stockReceipts'], ['دفعات مناديب', 'payments'], ['مرتجعات مناديب', 'representativeReturns'],
+    ['مصروفات', 'expenses'], ['مستندات أول مدة', 'openingInventoryDocs'], ['تسويات أول مدة', 'openingInventoryAdjustments']
   ];
   const hits = [];
   let total = 0;
@@ -8311,7 +8764,25 @@ function applyStagedImport(stage, database, checked, options) {
       }
       if (stage.sectionKinds.auditLogs === 'array') database.exec('DELETE FROM audit_logs');
     }
-    // قطع بترتيب الأقسام؛ طبقات بلا seq تأخذ ترتيبها العام في الملف
+    // XLSX33-27: seq الطبقات يُحسم على الملف كله قبل القطع — الحسم داخل
+    // كل قطعة وحدها كان يفوّت مكررًا عبر القطع ويصطدم بقيم قطع أخرى.
+    // الصالح الفريد يفضل حرفيًا والغائب/المكرر وحده يُرقَّم بين جاريه.
+    const stagedLayerSeqByIdx = new Map();
+    if (stage.sectionKinds.inventoryLayers === 'array') {
+      let seqRows = null;
+      try {
+        seqRows = database.prepare(`SELECT idx, json_extract(row_json, '$.seq') AS seq
+          FROM stage.stage_rows WHERE section = 'inventoryLayers' ORDER BY idx`).all();
+      } catch { seqRows = null; }
+      if (!seqRows) {
+        seqRows = database.prepare(`SELECT idx, row_json FROM stage.stage_rows
+          WHERE section = 'inventoryLayers' ORDER BY idx`).all()
+          .map((r) => { try { return { idx: r.idx, seq: JSON.parse(r.row_json)?.seq }; } catch { return { idx: r.idx, seq: null }; } });
+      }
+      const resolved = resolveLayerSeqs(seqRows.map((r) => r.seq));
+      seqRows.forEach((r, i) => stagedLayerSeqByIdx.set(r.idx, resolved[i]));
+    }
+    // قطع بترتيب الأقسام
     const order = ['customers', 'representatives', 'products', 'invoices', 'collections', 'customerSettlements', 'returns',
       'stockReceipts', 'representativeReturns', 'payments', 'expenses', 'inventoryLayers',
       'openingInventoryDocs', 'openingInventoryAdjustments', 'stockMovements', 'auditLogs'];
@@ -8330,8 +8801,8 @@ function applyStagedImport(stage, database, checked, options) {
           .map((r) => {
             const row = JSON.parse(r.row_json);
             if (section === 'inventoryLayers' && row && typeof row === 'object'
-              && !(Number.isFinite(Number(row.seq)) && Number(row.seq) > 0)) {
-              row.seq = r.idx + 1;
+              && stagedLayerSeqByIdx.has(r.idx)) {
+              row.seq = stagedLayerSeqByIdx.get(r.idx);
             }
             return row;
           });
@@ -8429,9 +8900,18 @@ function applyStagedImport(stage, database, checked, options) {
   return { warnings, invoiceNumberCorrections, stockLedgerMovements, fullExtrasNotes, ...applied };
 }
 
-const DEVICE_META_KEYS = new Set(['trial_start', 'first_seen_at', 'write_revision', 'write_revision_writer',
-  'seal_anchor', 'profit_pw_failed_attempts', 'profit_pw_locked_until', 'damaged_json_cells',
-  'damaged_items_index', 'db_seal', 'seal']);
+// مفاتيح حالة الجهاز لا بيانات المحل: الاستيراد الكامل لا يمسّها ولا يقبلها من
+// الملف — عدّادات/أقفال كلمة سر الأرباح والاسترداد والمطوّر (تصفيرها بالاستيراد
+// يفتح التخمين)، علامة أعلى ساعة للتجربة، ختم القاعدة، نسخة/بصمة مخطط هذه
+// القاعدة، وإعداد مزامنة هذا الجهاز. هاش كود الاسترداد نفسه بيانات محل
+// (يقترن بكلمة سر الملف) فيسافر مع الملف ولا يدخل هنا.
+const DEVICE_META_KEYS = new Set(['trial_start', 'first_seen_at', 'trial_high_water',
+  'write_revision', 'write_revision_writer',
+  'seal_anchor', 'profit_pw_fail_count', 'profit_pw_locked_until',
+  'profit_recovery_fail_count', 'profit_recovery_locked_until',
+  'profit_dev_code_used_dates', 'profit_dev_token_used_nonces',
+  'schema_version', 'schema_fingerprint_v1', 'sync_enabled', 'sync_port',
+  'damaged_json_cells', 'damaged_items_index', 'db_seal', 'seal']);
 
 /** علامة دفع قديم من ملف كامل: تُحفظ فقط لو بصمتها لهذا الجهاز — لا اختراع تفعيل. */
 function existingActivationPresent(database) {
@@ -8527,8 +9007,9 @@ function applyStagedFullExtrasDb(stage, database, options = {}) {
     if (appliedAny) notes.push('الجداول الخام (مزامنة/سجل) رجعت من الملف الكامل؛ حالة تجربة/ختم هذا الجهاز لم تُمسّ.');
   }
   if (!metaReplaced) {
-    // ملف كامل بلا قسم meta: مفاتيح استرداد/مطوّر الهدف لا تقترن بكلمة سر الملف
-    database.exec(`DELETE FROM meta WHERE key LIKE 'profit_recovery_%' OR key LIKE 'profit_dev_%'`);
+    // ملف كامل بلا قسم meta: هاش استرداد الهدف لا يقترن بكلمة سر الملف —
+    // والعدّادات/الأقفال/منع إعادة الاستخدام حالة جهاز تفضل كما هي
+    database.exec(`DELETE FROM meta WHERE key IN ('profit_recovery_hash', 'profit_recovery_created_at')`);
     notes.push('الملف الكامل بلا قسم meta — مفاتيح استرداد الهدف القديمة اتشالت حتى لا تقترن بكلمة سر الملف.');
   }
   return notes;
@@ -8566,7 +9047,7 @@ function inspectJsonFileStreaming(filePath) {
     const license = stage.values.get('license');
     const financial = {
       invoicesTotal: 0, collectionsTotal: 0, settlementsTotal: 0, returnsTotal: 0, paymentsTotal: 0, expensesTotal: 0,
-      productsStock: 0, customersOpeningBalance: 0, stockReceiptsTotal: 0
+      productsStock: 0, customersOpeningBalance: 0, stockReceiptsTotal: 0, representativeReturnsTotal: 0
     };
     const sumSection = (section) => Number(stage.db.prepare(
       'SELECT COALESCE(SUM(total_value), 0) AS s FROM stage_rows WHERE section = ?').get(section).s) || 0;
@@ -8579,7 +9060,8 @@ function inspectJsonFileStreaming(filePath) {
       }
       financial[key] = Math.round(total * 100) / 100;
     }
-    financial.stockReceiptsTotal = sumSection('stockReceipts');
+    financial.stockReceiptsTotal = Math.round(sumSection('stockReceipts') * 100) / 100;
+    financial.representativeReturnsTotal = Math.round(sumSection('representativeReturns') * 100) / 100;
     for (const [key, section, field] of [
       ['productsStock', 'products', 'currentStock'],
       ['customersOpeningBalance', 'customers', 'openingBalance']
@@ -8713,6 +9195,7 @@ function importJsonFromFile(filePath, options = {}) {
     }
     const returnFixes = deriveStagedReturnTotals(stage);
     const futureDateNote = stagedFutureDateNote(stage);
+    const capacityWarning = stagedCapacityWarning(stage, database);
     attachStage(database, stage);
     const dangling = stagedDanglingRefs(stage, database);
     if (dangling.problems.length > 0) {
@@ -8740,7 +9223,10 @@ function importJsonFromFile(filePath, options = {}) {
       };
     }
     const preDifferences = [
-      ...returnFixes.map((f) => `مرتجع ${f.id}: إجماليه في الملف ${f.stored.toFixed(2)} وهيبقى ${f.derived.toFixed(2)} (مشتق من سطوره ناقص الخصم) — فرق ${Math.round((f.derived - f.stored) * 100) / 100} في رصيد العميل والربح`),
+      ...(capacityWarning ? [capacityWarning] : []),
+      ...returnFixes.map((f) => f.discountStamped
+        ? `مرتجع ${f.id}: سطوره الإجمالية أعلى من إجماليه الصافي ${f.stored.toFixed(2)} بفرق يفسّره خصم فاتورته — هيتختم خصم مرتجع ${f.discountStamped.toFixed(2)} وحصصه على السطور، والإجمالي الصافي زي ما هو`
+        : `مرتجع ${f.id}: إجماليه في الملف ${f.stored.toFixed(2)} وهيبقى ${f.derived.toFixed(2)} (مشتق من سطوره ناقص الخصم) — فرق ${Math.round((f.derived - f.stored) * 100) / 100} في رصيد العميل والربح`),
       ...((stage.legacyPaidMigrations || []).map((m) => `«مدفوع عند الاستلام» هيتحوّل لصف دفعة: ${m} — رصيد المندوب هيتغيّر بمبلغ التحويل`))
     ];
     if (!options.prepareOnly) {
@@ -8798,11 +9284,18 @@ function importJsonFromFile(filePath, options = {}) {
     let unknownNote = null;
     try { unknownNote = unknownDocumentValuesWarning(inspectDatabaseIntegrityAndStats(database), database); } catch { unknownNote = null; }
     try { writeDbSeal(database); } catch { /* الختم هيتجدد في الحفظ الجاي */ }
-    const returnFixNote = returnFixes.length
-      ? `${returnFixes.length} مرتجع إجماليه المخزَّن مش مطابق لسطوره — الإجمالي اتشتق من السطور: `
-        + returnFixes.slice(0, 3).map((f) => `${f.invoiceId || f.id}: ${f.stored.toFixed(2)} ← ${f.derived.toFixed(2)}`).join(' · ')
-        + (returnFixes.length > 3 ? ` · و${returnFixes.length - 3} غيرهم` : '')
-      : null;
+    const returnFixNote = (() => {
+      const derivedFixes = returnFixes.filter((f) => !f.discountStamped);
+      const stampedFixes = returnFixes.filter((f) => f.discountStamped);
+      const parts = [];
+      if (derivedFixes.length) parts.push(`${derivedFixes.length} مرتجع إجماليه المخزَّن مش مطابق لسطوره — الإجمالي اتشتق من السطور: `
+        + derivedFixes.slice(0, 3).map((f) => `${f.invoiceId || f.id}: ${f.stored.toFixed(2)} ← ${f.derived.toFixed(2)}`).join(' · ')
+        + (derivedFixes.length > 3 ? ` · و${derivedFixes.length - 3} غيرهم` : ''));
+      if (stampedFixes.length) parts.push(`${stampedFixes.length} مرتجع اتختم خصمه وحصصه من فرق سطوره الإجمالية عن صافي إجماليه (يفسّره خصم فاتورته، والإجمالي الصافي زي ما هو): `
+        + stampedFixes.slice(0, 3).map((f) => `${f.invoiceId || f.id}: خصم ${f.discountStamped.toFixed(2)}`).join(' · ')
+        + (stampedFixes.length > 3 ? ` · و${stampedFixes.length - 3} غيرهم` : ''));
+      return parts.length ? parts.join(' · ') : null;
+    })();
     const uiPreferences = stage.fullMode ? stage.values.get('uiPreferences') : undefined;
     const backupConfig = stage.fullMode ? stage.values.get('backupConfig') : undefined;
     return {
@@ -8827,6 +9320,7 @@ function importJsonFromFile(filePath, options = {}) {
           : stage.fullMode ? 'استيراد كامل: كل البيانات اتستبدلت من الملف، وكود التفعيل الحالي فضل كما هو إن كان موجودًا.' : 'استيراد: الأقسام الحاضرة تستبدل، وحركات المخزون وسجل التدقيق اتحاد — صفوفك غير الموجودة في الملف تبقى، وعند نفس المعرّف الملف يكسب.',
         ...fullApplyNotes,
         ...(returnFixNote ? [returnFixNote] : []),
+        ...(capacityWarning ? [capacityWarning] : []),
         ...(futureDateNote ? [futureDateNote] : []),
         ...restoreLinkWarnings(applied.linkReport),
         ...(moneyBackfillWarning(applied.backfill) ? [moneyBackfillWarning(applied.backfill)] : []),
@@ -9377,6 +9871,85 @@ function numericOrNull(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+
+/**
+ * XLSX33 (٢،٥،١٠،١١): بوابة أرقام الاستيراد الواحدة للمسارين (النصي والمتدفق).
+ * NaN/Infinity (رقمًا أو نصًا أو 1e400 يتحول Infinity) لا تُكتب صفرًا بصمت،
+ * والسقوف هي سقوف مسار الحفظ نفسها (src/lib/limits.ts): كمية سطر ١٠ ملايين،
+ * سعر وحدة ١٠٠ مليون، مستند/مبلغ مليار — سخية لقيم حقيقية كبيرة (سعر
+ * ٩٬٩٩٩٬٩٩٩٫٩٩ وتكلفة ٥ ملايين وكمية استلام ١٥٠ ألفًا في ملف EC) وترفض
+ * العبثي (1e308/Infinity). النص غير المقروء في مبلغ له مسار التسمية/
+ * المراجعة القائم فلا يُرفض هنا؛ الكمية غير المقروءة لا معنى لها فتُرفض.
+ */
+const IMPORT_NUMERIC_SPECS = [
+  ['customers', 'عميل', [['openingBalance', 1000000000, true]], null],
+  ['representatives', 'مندوب', [['openingBalance', 1000000000, true]], null],
+  ['products', 'صنف', [['purchasePrice', 100000000], ['salePrice', 100000000], ['minStock', 1000000000], ['currentStock', 1000000000, true]], null],
+  ['invoices', 'فاتورة', [['subtotal', 1000000000], ['discount', 1000000000], ['total', 1000000000], ['paidAmount', 1000000000]],
+    [['quantity', 10000000], ['unitPrice', 100000000], ['total', 1000000000], ['costAtSale', 100000000], ['unitPriceAfterDiscount', 100000000]]],
+  ['returns', 'مرتجع', [['total', 1000000000], ['totalCost', 1000000000], ['refundAmount', 1000000000], ['discount', 1000000000]],
+    [['quantity', 10000000], ['unitPrice', 100000000], ['total', 1000000000], ['costAtSale', 100000000]]],
+  ['collections', 'تحصيل', [['amount', 1000000000]], null],
+  ['customerSettlements', 'تسوية عميل', [['amount', 1000000000]], null],
+  ['stockReceipts', 'استلام', [['totalValue', 1000000000], ['paidAmount', 1000000000]],
+    [['quantity', 10000000], ['unitCost', 100000000], ['unitPrice', 100000000], ['total', 1000000000]]],
+  ['representativeReturns', 'مرتجع مندوب', [['totalValue', 1000000000], ['paidAmount', 1000000000]],
+    [['quantity', 10000000], ['unitPrice', 100000000], ['unitCost', 100000000], ['total', 1000000000]]],
+  ['payments', 'دفعة', [['amount', 1000000000]], null],
+  ['expenses', 'مصروف', [['amount', 1000000000]], null],
+  ['inventoryLayers', 'طبقة مخزون', [['quantity', 1000000000], ['unitCost', 100000000]], null],
+  ['stockMovements', 'حركة مخزون', [['quantity', 1000000000, true]], null],
+  ['openingInventoryDocs', 'مستند أول مدة', [['totalValuedAmount', 1000000000], ['totalQuantity', 1000000000]],
+    [['quantity', 10000000], ['unitCost', 100000000], ['total', 1000000000]]],
+  ['openingInventoryAdjustments', 'تسوية أول مدة', [],
+    [['quantity', 10000000], ['deltaQuantity', 10000000, true], ['previousStock', 1000000000, true], ['newStock', 1000000000, true], ['unitCost', 100000000]]]
+];
+function importNumericValue(raw) {
+  if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) return { absent: true };
+  if (typeof raw === 'number') return Number.isFinite(raw) ? { value: raw } : { bad: String(raw) };
+  if (typeof raw !== 'string') return { bad: 'قيمة غير رقمية' };
+  const text = raw.trim();
+  if (/^[+-]?(nan|infinity|inf)$/i.test(text)) return { bad: text };
+  const read = moneyReadingStrict(text);
+  if (read.ambiguous) return { ambiguous: true };
+  if (read.ok && Number.isFinite(read.value)) return { value: read.value };
+  if (/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(text)) {
+    const n = Number(text);
+    return Number.isFinite(n) ? { value: n } : { bad: text };
+  }
+  return { unreadable: text };
+}
+function importNumericProblemsForRow(spec, row, index) {
+  const [, label, fields, itemFields] = spec;
+  const problems = [];
+  if (!row || typeof row !== 'object') return problems;
+  const name = String(row.number || row.docNumber || row.receiptNumber || row.name || row.id || '#' + (index + 1));
+  const check = (raw, field, cap, where) => {
+    const r = importNumericValue(raw);
+    if (r.absent || r.ambiguous) return;
+    if (r.bad !== undefined) { problems.push(`${label} ${name}${where}: ${field} = ${r.bad} (قيمة غير محدودة)`); return; }
+    if (r.unreadable !== undefined) {
+      if (field === 'quantity' || field === 'deltaQuantity') problems.push(`${label} ${name}${where}: ${field} = «${r.unreadable}» (كمية غير مقروءة)`);
+      return;
+    }
+    if (Math.abs(r.value) > cap) problems.push(`${label} ${name}${where}: ${field} = ${r.value} أكبر من الحد المسموح ${cap}`);
+  };
+  for (const [field, cap] of fields || []) if (field in row) check(row[field], field, cap, '');
+  if (itemFields && Array.isArray(row.items)) {
+    row.items.forEach((it, i) => {
+      if (!it || typeof it !== 'object') return;
+      for (const [field, cap] of itemFields) if (field in it) check(it[field], field, cap, ` — بند ${i + 1}`);
+    });
+  }
+  return problems;
+}
+function importNumericRefusal(problems) {
+  if (!problems.length) return '';
+  const shown = problems.slice(0, 8).join(' · ');
+  const more = problems.length > 8 ? ` و${problems.length - 8} غيرها` : '';
+  return `الاستيراد لم يُنفَّذ: الملف فيه ${problems.length} قيمة رقمية غير صالحة أو أكبر من الحد المسموح — ${shown}${more}. لم يُستبدل شيء ولم تُمس بياناتك. صحّح القيم دي في الملف ثم استورد من جديد.`;
+}
+
 function negativeAndTotalRefusals(raw) {
   const problems = [];
   const docName = (row, fallback) => String((row && (row.number || row.docNumber || row.receiptNumber || row.name)) || (row && row.id) || fallback);
@@ -9531,6 +10104,29 @@ function validateAndSanitizeImportPayload(raw) {
   const negativeRefusal = negativeAndTotalRefusals(raw);
   if (negativeRefusal) {
     return { ok: false, error: negativeRefusal };
+  }
+  // XLSX33 (٢،٥،١٠،١١،٢٥): أرقام غير محدودة/فوق السقف ومعرّفات مكررة
+  // تُرفض في التحقق نفسه قبل أي كتابة، لا عند اصطدامها بقاعدة البيانات.
+  {
+    const problems = [];
+    for (const spec of IMPORT_NUMERIC_SPECS) {
+      (Array.isArray(raw[spec[0]]) ? raw[spec[0]] : []).forEach((row, i) => problems.push(...importNumericProblemsForRow(spec, row, i)));
+    }
+    const refusal = importNumericRefusal(problems);
+    if (refusal) return { ok: false, error: refusal };
+    const dupProblems = [];
+    for (const key of [...requiredArrays, ...optionalArrays]) {
+      const seen = new Set();
+      for (const row of Array.isArray(raw[key]) ? raw[key] : []) {
+        const id = row && row.id !== undefined && row.id !== null ? String(row.id) : '';
+        if (!id) continue;
+        if (seen.has(id)) dupProblems.push(`${importSectionLabel(key)}: معرّف مكرر «${id}»`);
+        seen.add(id);
+      }
+    }
+    if (dupProblems.length) {
+      return { ok: false, error: `الاستيراد لم يُنفَّذ: الملف فيه معرّفات مكررة (${dupProblems.slice(0, 8).join('، ')}${dupProblems.length > 8 ? ` و${dupProblems.length - 8} غيرها` : ''}) — لكل سجل معرّف واحد. لم يُستبدل شيء ولم تُمس بياناتك.` };
+    }
   }
 
   // R-031: عقد تحقق واحد قبل الكتابة — تواريخ صالحة، روابط موجودة ومتسقة، إجمالي = بنود.
@@ -9795,6 +10391,8 @@ function validateAndSanitizeImportPayload(raw) {
           else bad = true;
         });
         if (bad) continue;
+        if (kind === 'return' && explainedNetReturn(r,
+          (sanitized.invoices || []).find((inv) => inv && String(inv.id) === String(r.invoiceId || '')))) continue;
         lines = Math.round((lines - (Number(r.discount) || 0)) * 100) / 100;
         const parts = [];
         if (Math.abs(lines - stored) > 0.05) parts.push(`مخزَّن ${stored} وسطوره ${lines}`);
@@ -9989,14 +10587,14 @@ function collectAmbiguousMoneyRows(data) {
     for (const row of data[table] || []) {
       if (!row || typeof row !== 'object') continue;
       for (const f of fields) if (f in row) push(table, row.id, f, moneyReadingStrict(row[f]));
-      (row.items || []).forEach((item, itemIndex) => {
+      (Array.isArray(row.items) ? row.items : []).forEach((item, itemIndex) => {
         if (!item || typeof item !== 'object') return;
         for (const f of AMBIGUOUS_ITEM_FIELDS) if (f in item) push(table, row.id, `items[${itemIndex}].${f}`, moneyReadingStrict(item[f]));
       });
     }
   }
   for (const adj of data.openingInventoryAdjustments || []) {
-    ((adj && adj.items) || []).forEach((item, itemIndex) => {
+    (adj && Array.isArray(adj.items) ? adj.items : []).forEach((item, itemIndex) => {
       for (const f of AMBIGUOUS_ITEM_FIELDS) if (f in item) push('openingInventoryAdjustments', adj.id, `items[${itemIndex}].${f}`, moneyReadingStrict(item[f]));
     });
   }
@@ -10043,6 +10641,8 @@ function importJson(jsonStr, absentFromFile, opts) {
     }
   } else if (!parsed || !parsed.exportMeta) {
     legacyNoDigestWarning = 'ملف قديم بلا بصمة محتوى — اتستورد كملف قديم، راجع أرقامه بعد الاستيراد.';
+  } else if (!namedModeFile) {
+    legacyNoDigestWarning = `وضع تصدير غير معروف في الملف («${String((parsed.exportMeta && parsed.exportMeta.mode) || 'بلا وضع')}») — لم يُعامل كملف كامل، ولم تُطبَّق منه أسرار أو جداول خام. راجع أرقامه بعد الاستيراد.`;
   }
   let licenseRowInFile = false;
   let importedLicense = null;
@@ -10250,12 +10850,25 @@ function importJson(jsonStr, absentFromFile, opts) {
       // ٥٬٧٣٨٫٥٢). القاعدة: **الرقم المخزَّن الصالح ما يتكتبش فوقه رقم محسوب** — فلو الفاتورة
       // عليها خصم، الاستيراد ما بيلمسش إجمالي المرتجع (الحفظ هو اللي بيحسبه بـ`addReturn`).
       const hasDiscount = invoiceOfReturn && Number(invoiceOfReturn.discount) > 0;
+      const normalizedNet = hasDiscount ? normalizeExplainedNetReturn(r, invoiceOfReturn) : null;
+      if (normalizedNet) {
+        returnFixes.push({ id: r.id, invoiceId: r.invoiceId || '', stored: Number(r.total), derived: Number(r.total), discountStamped: normalizedNet.discount });
+        return normalizedNet;
+      }
       // خصم المستند نفسه (مرتجع غير مرتبط بخصم مخزَّن) يُطرح من الاشتقاق دائمًا:
       // سطور 250 وخصم 9.75 وإجمالي 240.25 لا يرجع 250 عند الاستيراد.
       const docDiscount = Math.max(0, Number(r.discount) || 0);
       const derived = Math.round(Math.max(0, sum - docDiscount) * 100) / 100;
       const stored = Number(r.total);
-      if (hasDiscount && !(docDiscount > 0)) return r;
+      if (hasDiscount && !(docDiscount > 0)) {
+        const diffPi = Math.round((sum - stored) * 100);
+        const invDiscount = Number(invoiceOfReturn.discount) || 0;
+        if (Number.isFinite(stored) && diffPi > 5 && diffPi <= Math.round(invDiscount * 100) + 5) {
+          returnFixes.push({ id: r.id, invoiceId: r.invoiceId || '', stored, derived: stored, discountStamped: diffPi / 100 });
+          return { ...r, discount: diffPi / 100, items: stampReturnDiscountShares(items, diffPi) };
+        }
+        return r;
+      }
       if (!Number.isFinite(stored) || Math.abs(derived - stored) <= 0.05) return r;
       returnFixes.push({ id: r.id, invoiceId: r.invoiceId || '', stored, derived });
       return { ...r, total: derived };
@@ -10263,11 +10876,18 @@ function importJson(jsonStr, absentFromFile, opts) {
   } catch (e) {
     console.error('[import] تعذّر اشتقاق إجمالي المرتجعات من سطورها:', e && e.message ? e.message : e);
   }
-  const returnFixNote = returnFixes.length
-    ? `${returnFixes.length} مرتجع إجماليه المخزَّن مش مطابق لسطوره — الإجمالي اتشتق من السطور: `
-      + returnFixes.slice(0, 3).map((f) => `${f.invoiceId || f.id}: ${f.stored.toFixed(2)} ← ${f.derived.toFixed(2)}`).join(' · ')
-      + (returnFixes.length > 3 ? ` · و${returnFixes.length - 3} غيرهم` : '')
-    : null;
+  const returnFixNote = (() => {
+    const derivedFixes = returnFixes.filter((f) => !f.discountStamped);
+    const stampedFixes = returnFixes.filter((f) => f.discountStamped);
+    const parts = [];
+    if (derivedFixes.length) parts.push(`${derivedFixes.length} مرتجع إجماليه المخزَّن مش مطابق لسطوره — الإجمالي اتشتق من السطور: `
+      + derivedFixes.slice(0, 3).map((f) => `${f.invoiceId || f.id}: ${f.stored.toFixed(2)} ← ${f.derived.toFixed(2)}`).join(' · ')
+      + (derivedFixes.length > 3 ? ` · و${derivedFixes.length - 3} غيرهم` : ''));
+    if (stampedFixes.length) parts.push(`${stampedFixes.length} مرتجع اتختم خصمه وحصصه من فرق سطوره الإجمالية عن صافي إجماليه (يفسّره خصم فاتورته، والإجمالي الصافي زي ما هو): `
+      + stampedFixes.slice(0, 3).map((f) => `${f.invoiceId || f.id}: خصم ${f.discountStamped.toFixed(2)}`).join(' · ')
+      + (stampedFixes.length > 3 ? ` · و${stampedFixes.length - 3} غيرهم` : ''));
+    return parts.length ? parts.join(' · ') : null;
+  })();
 
   const saveRes = saveAllData(checked.data, { replaceAll: true, keepTables: fullModeFile ? [] : checked.absentTables, internal: true, preserveSecrets: true, applyImportedSecrets: fullModeFile, importFileWins: true, fullImportReplace: fullModeFile, preserveExistingActivation: fullModeFile });
   if (saveRes && saveRes.success === false) {
@@ -10297,7 +10917,9 @@ function importJson(jsonStr, absentFromFile, opts) {
       const isFuture = (d) => /^\d{4}-\d{2}-\d{2}/.test(String(d || '')) && String(d).slice(0, 10) > local;
       const buckets = [
         ['فواتير', parsed.invoices], ['تحصيلات', parsed.collections], ['تسويات عملاء', parsed.customerSettlements], ['مرتجعات', parsed.returns],
-        ['استلامات', parsed.stockReceipts], ['دفعات مناديب', parsed.payments], ['مرتجعات مناديب', parsed.representativeReturns]
+        ['استلامات', parsed.stockReceipts], ['دفعات مناديب', parsed.payments], ['مرتجعات مناديب', parsed.representativeReturns],
+        ['مصروفات', parsed.expenses], ['مستندات أول مدة', (parsed.openingInventoryDocs || []).map((d) => ({ ...d, date: d && d.openingDate }))],
+        ['تسويات أول مدة', parsed.openingInventoryAdjustments]
       ];
       const hits = [];
       let total = 0;
@@ -10362,7 +10984,7 @@ function importJson(jsonStr, absentFromFile, opts) {
       }
       fullApplyNotes.push('الجداول الخام (مزامنة/سجل) رجعت من الملف الكامل؛ حالة تجربة/ختم هذا الجهاز لم تُمسّ.');
     } else {
-      try { database.exec(`DELETE FROM meta WHERE key LIKE 'profit_recovery_%' OR key LIKE 'profit_dev_%'`); } catch { /* */ }
+      try { database.exec(`DELETE FROM meta WHERE key IN ('profit_recovery_hash', 'profit_recovery_created_at')`); } catch { /* */ }
       fullApplyNotes.push('الملف الكامل بلا جداول خام — مفاتيح استرداد الهدف القديمة اتشالت حتى لا تقترن بكلمة سر الملف.');
     }
   }
@@ -11641,6 +12263,7 @@ module.exports = {
   withSealCoalesced,
   schemaFingerprint,
   saveAllData,
+  resolveLayerSeqs,
   saveDeltaData,
   resolveMoneyMark,
   readMoneyMarks,

@@ -192,12 +192,27 @@ function sanitizeKdfParams(raw) {
 
 function deriveAesKey(password, saltBuffer, params = KDF_PARAMS) {
   const safe = sanitizeKdfParams(params);
-  return crypto.scryptSync(
-    String(password),
-    saltBuffer,
-    safe.keyLen,
-    { N: safe.N, r: safe.r, p: safe.p }
-  );
+  // XLSX33-20: maxmem محسوب من المعاملات نفسها (الافتراضي ٣٢MB يفشل عند
+  // حدود مسموحة زي N=65536,r=32) وبسقف، والفشل رسالة عربية لا نص خام.
+  const maxmem = Math.min(512 * 1024 * 1024, 128 * safe.r * (safe.N + safe.p + 2) + 16 * 1024 * 1024);
+  try {
+    return crypto.scryptSync(
+      String(password),
+      saltBuffer,
+      safe.keyLen,
+      { N: safe.N, r: safe.r, p: safe.p, maxmem }
+    );
+  } catch (e) {
+    const raw = String((e && e.message) || '');
+    if ((e && e.code === 'ENOMEM') || /Deriving bits failed|Cannot allocate|out of memory/i.test(raw)) {
+      const err = new Error('الجهاز ده مش فيه ذاكرة كافية لفتح النسخة الآن. اقفل البرامج التانية وأعد المحاولة. لم تُمس أي بيانات.');
+      err.code = 'MEMORY';
+      throw err;
+    }
+    const err = new Error('تعذّر اشتقاق مفتاح تشفير النسخة — إعدادات التشفير في الملف غير صالحة ولم يُفكّ شيء.');
+    err.code = 'KDF_FAILED';
+    throw err;
+  }
 }
 
 function encryptPayloadBuffer(plainBuffer, password) {
@@ -1224,6 +1239,11 @@ async function createBackupArchive(ctx, options = {}) {
   } = options;
 
   if (!destFilePath) throw new Error('لم يتم تحديد مسار حفظ النسخة الاحتياطية');
+  // XLSX33-15: نسخة أمان داخلية (قبل مسح/استعادة/إقرار ختم) بلا مفتاح لا
+  // تُكتب خامًا أبدًا — العملية كلها تقف برسالة عربية والبيانات لا تُمس.
+  if ((/^(pre_|.*safety)/.test(String(reason || ''))) && !(password && String(password).length > 0)) {
+    throw new Error('تعذّر تجهيز مفتاح تشفير نسخة الأمان — لم تُكتب نسخة غير مشفرة ولم تُمس بياناتك. أعد المحاولة، ولو تكرر الخطأ خد نسخة مشفرة بكلمة سر من شاشة النسخ الاحتياطي.');
+  }
   if (appInstallDir && isPathInsideDir(destFilePath, appInstallDir)) {
     throw new Error('غير مسموح بحفظ النسخ الاحتياطية داخل مجلد تثبيت البرنامج لتجنب فقدانها عند التحديث أو الحذف');
   }
@@ -3053,7 +3073,7 @@ function cleanupStaleStageDirs(tmpRoot = os.tmpdir(), minAgeMs = 2 * 60 * 60 * 1
 
 // `compareSummaryStats` مُصدَّرة للحارس (`guard-restore-json-after-activity`): القاعدة اللي
 // بتفرّق بين جدول بيزيد لوحده وجدول فيه شغل المستخدم لازم تتقاس على الدالة نفسها.
-module.exports = { compareSummaryStats, mergeLicenseRows, rowLooksCurrentlyActivated, licenseRowStrength, licenseMergeNotice, licenseRowLabel, readLicenseRow, manifestDigestOf, verifyManifestDigest,
+module.exports = { deriveAesKey, sanitizeKdfParams, compareSummaryStats, mergeLicenseRows, rowLooksCurrentlyActivated, licenseRowStrength, licenseMergeNotice, licenseRowLabel, readLicenseRow, manifestDigestOf, verifyManifestDigest,
   integrityRefusalMessage,
   orphanRowsWarning,
   validateBackupInputFilePath,

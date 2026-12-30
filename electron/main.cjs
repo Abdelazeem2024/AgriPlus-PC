@@ -770,6 +770,31 @@ ipcMain.on('show-confirm-sync', (event, payload) => {
  * PDF/الطباعة، النسخة الاحتياطية) والحكم الواحد هو `canBackupExport` من آلة الحالة.
  * قفل الاستخدام (`locked`/`canWrite`) حكم مستقل ولسه شغال على الكتابة والمساعد.
  */
+
+/** XLSX33-23: رسالة الخطأ للمحل عربية دائمًا — النص الخام (إنجليزي/تقني/مسارات)
+ * يروح للسجل بس. الرسائل العربية المقصودة من طبقة البيانات تمر كما هي. */
+function safeErrorMessage(err, fallback) {
+  const raw = String((err && err.message) || err || '').trim();
+  try { if (raw) console.error('[ipc]', raw, (err && err.code) || ''); } catch { /* */ }
+  if (raw && /[\u0600-\u06FF]/.test(raw)) {
+    // XLSX33-23: رسالة عربية حاملة رمزًا تقنيًا (ERR_OSSL_BAD_DECRYPT
+    // وأخواته) أو مسار ملف — الرمز/المسار يتشال والرسالة العربية تفضل،
+    // والتفاصيل الكاملة في السجل وحده.
+    const cleaned = raw
+      .replace(/\bERR_[A-Z0-9_]+\b/g, '')
+      .replace(/\bSQLITE_[A-Z0-9_]+\b/g, '')
+      .replace(/\bE(?:NOENT|ACCES|PERM|NOSPC|INVAL|ISDIR|NOTDIR|PIPE|CONNREFUSED|CONNRESET|TIMEDOUT|AGAIN|BUSY|EXIST|FBIG|IO|LOOP|NAMETOOLONG|NOMEM|ROFS|SRCH|TXTBSY|XDEV)\b/g, '')
+      .replace(/[A-Za-z]:\\[^\s'"]*/g, '')
+      .replace(/\/(?:home|Users|tmp|var|etc)\/[^\s'"]*/g, '')
+      .replace(/\(\s*\)/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/\s+([،.:؛])/g, '$1')
+      .trim();
+    if (cleaned && /[\u0600-\u06FF]/.test(cleaned)) return cleaned;
+  }
+  return fallback || 'حصل خطأ غير متوقع — لم يُنفَّذ الطلب ولم تُمس بياناتك. أعد المحاولة.';
+}
+
 function licenseExportRefusal() {
   let gate = null;
   try { gate = getDb().licenseGate ? getDb().licenseGate() : null; } catch (e) { gate = null; }
@@ -863,7 +888,7 @@ handle('print-to-pdf', async (_event, pageSpec) => {
     fs.writeFileSync(filePath, pdf);
     return { success: true, path: filePath };
   } catch (e) {
-    return { success: false, error: e.message };
+    return { success: false, error: safeErrorMessage(e) };
   }
 });
 
@@ -1000,7 +1025,7 @@ handle('read-clipboard-text', () => {
     const { clipboard } = require('electron');
     return { ok: true, text: String(clipboard.readText() || '') };
   } catch (e) {
-    return { ok: false, text: '', error: String(e && e.message || e) };
+    return { ok: false, text: '', error: safeErrorMessage(e) };
   }
 });
 
@@ -1014,7 +1039,7 @@ handle('write-clipboard-text', (_event, text) => {
     clipboard.writeText(value);
     return { ok: clipboard.readText() === value };
   } catch (e) {
-    return { ok: false, error: String(e && e.message || e) };
+    return { ok: false, error: safeErrorMessage(e) };
   }
 });
 
@@ -1266,7 +1291,7 @@ handle('open-external', async (_, rawUrl) => {
     await shell.openExternal(verdict.url);
     return { success: true };
   } catch (e) {
-    return { success: false, error: e?.message || 'رابط غير صالح' };
+    return { success: false, error: safeErrorMessage(e, 'رابط غير صالح') };
   }
 });
 
@@ -1307,7 +1332,7 @@ handle('db-recovery-options', () => {
     const mod = require('./db.cjs');
     return { success: true, ...mod.listRecoveryCandidates() };
   } catch (err) {
-    return { success: false, error: err?.message || 'تعذّر قراءة قائمة النسخ' };
+    return { success: false, error: safeErrorMessage(err, 'تعذّر قراءة قائمة النسخ') };
   }
 });
 
@@ -1329,7 +1354,7 @@ handle('db-recover-from-file', (_, filePath) => {
     if (res.success) closeRecoveryWindowsAndOpenMain();
     return res;
   } catch (err) {
-    return { success: false, error: err?.message || 'تعذّرت الاستعادة' };
+    return { success: false, error: safeErrorMessage(err, 'تعذّرت الاستعادة') };
   }
 });
 
@@ -1349,7 +1374,7 @@ handle('db-recovery-pick-file', async () => {
     if (result.canceled || !result.filePaths || result.filePaths.length === 0) return { canceled: true };
     return { canceled: false, filePath: result.filePaths[0] };
   } catch (err) {
-    return { canceled: true, error: err?.message || 'تعذّر فتح نافذة اختيار الملف' };
+    return { canceled: true, error: safeErrorMessage(err, 'تعذّر فتح نافذة اختيار الملف') };
   }
 });
 
@@ -1363,7 +1388,7 @@ handle('db-recovery-inspect-file', async (_, filePath, password) => {
       : mod.inspectRecoveryFile(target, { kind: 'chosen', label: 'النسخة المختارة' });
     return { success: true, candidate };
   } catch (err) {
-    return { success: false, error: err?.message || 'تعذّر فحص الملف' };
+    return { success: false, error: safeErrorMessage(err, 'تعذّر فحص الملف') };
   }
 });
 
@@ -1379,7 +1404,7 @@ handle('db-recover-from-archive', async (_, filePath, password) => {
     if (res.success) closeRecoveryWindowsAndOpenMain();
     return res;
   } catch (err) {
-    return { success: false, error: err?.message || 'تعذّرت الاستعادة' };
+    return { success: false, error: safeErrorMessage(err, 'تعذّرت الاستعادة') };
   }
 });
 
@@ -1401,11 +1426,11 @@ handle('db-invoice-items', (_, ids) => {
     const r = getDb().getInvoiceItemsDetailed(ids);
     return { success: true, items: r.items, missing: r.missing, damaged: r.damaged };
   }
-  catch (err) { return { success: false, error: err?.message || 'تعذّرت قراءة بنود الفواتير' }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err, 'تعذّرت قراءة بنود الفواتير') }; }
 });
 handle('db-resolve-money-mark', (_, table, id, field, value) => {
   try { return require('./db.cjs').resolveMoneyMark(table, id, field, value); }
-  catch (e) { return { success: false, error: String(e && e.message ? e.message : e) }; }
+  catch (e) { return { success: false, error: safeErrorMessage(e) }; }
 });
 
 // AG-P2-ص9ب: فحص العلاقات المرجعية كما تراه القاعدة الآن (يتامى مستندات أول المدة مثلًا)،
@@ -1426,7 +1451,7 @@ handle('db-integrity-report', () => {
       startupTimingsMs: startupTimings
     };
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });
 
@@ -1470,7 +1495,7 @@ function dbSaveInner(event, data, options) {
     return result;
   } catch (err) {
     console.error(err);
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 }
 
@@ -1478,7 +1503,7 @@ handle('db-next-invoice-number', () => {
   try {
     return { success: true, number: getDb().allocateNextInvoiceNumber() };
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });
 
@@ -1486,7 +1511,7 @@ handle('auth-verify-profit-password', (_, password) => {
   try {
     return { success: true, ...getDb().verifyProfitPassword(String(password || '')) };
   } catch (err) {
-    return { success: false, valid: false, hasPassword: false, error: err.message };
+    return { success: false, valid: false, hasPassword: false, error: safeErrorMessage(err) };
   }
 });
 
@@ -1513,31 +1538,31 @@ handle('auth-set-profit-password', (_, oldPassword, newPassword) => {
   try {
     return syncAutoBackupPasswordAfterProfitChange(getDb().setProfitPassword(String(oldPassword || ''), String(newPassword || '')), newPassword);
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });
 
 handle('auth-regenerate-profit-recovery', (_, password) => {
   try { return getDb().regenerateProfitRecoveryCode(String(password || '')); }
-  catch (err) { return { success: false, error: err.message }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 handle('auth-reset-profit-recovery-code', (_, code, newPassword) => {
   try { return syncAutoBackupPasswordAfterProfitChange(getDb().resetProfitPasswordWithRecoveryCode(String(code || ''), String(newPassword || '')), newPassword); }
-  catch (err) { return { success: false, error: err.message }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 handle('auth-reset-profit-developer-token', (_, token, newPassword) => {
   try { return syncAutoBackupPasswordAfterProfitChange(getDb().resetProfitPasswordWithDeveloperCode(String(token || ''), String(newPassword || '')), newPassword); }
-  catch (err) { return { success: false, error: err.message }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 handle('auth-profit-recovery-device', () => {
   try { return { success: true, ...getDb().getProfitRecoveryDeviceCode() }; }
-  catch (err) { return { success: false, error: err.message }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 handle('auth-clear-all-data', (_, password, opts) => {
   try {
     return getDb().clearAllDataVerified(String(password || ''), opts || {});
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });
 
@@ -1546,7 +1571,7 @@ handle('db-acknowledge-pending-seal', async (_, password) => {
   try {
     return await getDb().acknowledgePendingSeal(String(password || ''));
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });
 
@@ -1556,7 +1581,7 @@ handle('db-export-json', (_, opts) => {
   try {
     return { success: true, data: getDb().exportJson({ mode: opts && opts.mode === 'sanitized' ? 'sanitized' : 'full', uiPreferences: opts && opts.uiPreferences, backupConfig: (() => { try { return backupMod.loadConfig(app.getPath('userData')); } catch { return undefined; } })() }) };
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });
 
@@ -1580,16 +1605,16 @@ handle('db-export-json-file', async (_, opts) => {
       backupConfig: (() => { try { return backupMod.loadConfig(app.getPath('userData')); } catch { return undefined; } })()
     });
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });
 
 handle('db-archive-preview', async (_, year) => {
-  try { return getDb().archivePreview(year); } catch (err) { return { success: false, error: err.message }; }
+  try { return getDb().archivePreview(year); } catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 handle('db-archive-old-years', async (_, opts) => {
   try { return getDb().archiveOldYears(opts && opts.cutoffYear, { confirmed: !!(opts && opts.confirmed) }); }
-  catch (err) { return { success: false, error: err.message }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 handle('db-import-json-file', async (_, opts) => {
   try {
@@ -1612,7 +1637,7 @@ handle('db-import-json-file', async (_, opts) => {
       onProgress: (info) => sendBackupProgress(info)
     });
   } catch (err) {
-    return { success: false, error: err.message, message: err.message };
+    return { success: false, error: safeErrorMessage(err), message: safeErrorMessage(err) };
   }
 });
 
@@ -1633,7 +1658,7 @@ handle('db-import-json', (_, jsonStr, absentFromFile, opts) => {
       differencesConfirmed: !!(opts && opts.differencesConfirmed)
     });
   } catch (err) {
-    return { success: false, message: err.message };
+    return { success: false, message: safeErrorMessage(err) };
   }
 });
 
@@ -1646,7 +1671,7 @@ handle('db-prepare-import-json', (_, jsonStr, absentFromFile) => {
     }
     return getDb().importJson(jsonStr, absentFromFile, { prepareOnly: true });
   } catch (err) {
-    return { success: false, message: err.message };
+    return { success: false, message: safeErrorMessage(err) };
   }
 });
 
@@ -1685,7 +1710,7 @@ handle('backup-set-auto-password', (_, password, enableEncryption) => {
     }
     return { success: true, config: buildBackupConfigResponse() };
   } catch (e) {
-    return { success: false, error: e.message, config: buildBackupConfigResponse() };
+    return { success: false, error: safeErrorMessage(e), config: buildBackupConfigResponse() };
   }
 });
 
@@ -1758,7 +1783,7 @@ handle('backup-run-now', async (_, uiPreferences) => {
     });
     return { ...result, config: buildBackupConfigResponse() };
   } catch (e) {
-    return { success: false, error: e.message, config: buildBackupConfigResponse() };
+    return { success: false, error: safeErrorMessage(e), config: buildBackupConfigResponse() };
   }
 });
 
@@ -1803,7 +1828,7 @@ handle('backup-export-archive', async (_, options = {}) => {
     });
     return res;
   } catch (e) {
-    return { success: false, error: e.message };
+    return { success: false, error: safeErrorMessage(e) };
   }
 });
 
@@ -1839,7 +1864,7 @@ handle('backup-inspect-archive', async (_, filePath, password, ownArchiveConfirm
     const own = (() => { try { return backupArchive.isOwnSafetyBackupFile(app.getPath('userData'), filePath); } catch { return false; } })();
     return await backupArchive.inspectBackupArchive(getBackupContext(), filePath, passwordForArchive(filePath, password), own);
   } catch (e) {
-    return { success: false, error: e.message };
+    return { success: false, error: safeErrorMessage(e) };
   }
 });
 
@@ -1865,13 +1890,13 @@ handle('backup-restore-archive', async (_, options = {}) => {
     }
     return res;
   } catch (e) {
-    return { success: false, error: e.message };
+    return { success: false, error: safeErrorMessage(e) };
   }
 });
 
 // AG-P1-2: الإشعار يُمحى بعد أن يُعرض في الشريط، لا عند قراءته.
 handle('db-ack-invoice-seq-warning', () => {
-  try { return getDb().ackInvoiceSeqWarning(); } catch (e) { return { ok: false, error: e.message }; }
+  try { return getDb().ackInvoiceSeqWarning(); } catch (e) { return { ok: false, error: safeErrorMessage(e) }; }
 });
 
 handle('db-path', () => {
@@ -1886,68 +1911,70 @@ handle('db-path', () => {
 // ── ربط الموبايل (IPC) ──
 handle('sync-status', () => {
   try { return { success: true, ...getSyncManager().status() }; }
-  catch (err) { return { success: false, error: err?.message || String(err) }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 
 handle('sync-enable', async (_event, value) => {
   try { return await getSyncManager().enable(value === true); }
-  catch (err) { return { success: false, ok: false, error: err?.message || String(err) }; }
+  catch (err) { return { success: false, ok: false, error: safeErrorMessage(err) }; }
 });
 
 handle('sync-pairing-code', () => {
   try { return getSyncManager().pairing(); }
-  catch (err) { return { ok: false, error: err?.message || String(err) }; }
+  catch (err) { return { ok: false, error: safeErrorMessage(err) }; }
 });
 
 handle('sync-revoke-device', (_event, deviceId) => {
   try { return { success: true, ...getSyncManager().revoke(String(deviceId || '')) }; }
-  catch (err) { return { success: false, error: err?.message || String(err) }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 
 handle('sync-pending-ops', () => {
   try { return { success: true, ...getSyncManager().pending(100) }; }
-  catch (err) { return { success: false, ops: [], error: err?.message || String(err) }; }
+  catch (err) { return { success: false, ops: [], error: safeErrorMessage(err) }; }
 });
 
 handle('sync-mark-applied', (_event, ids, failure) => {
   try { return { success: true, ...getSyncManager().markApplied(ids, failure || null) }; }
-  catch (err) { return { success: false, error: err?.message || String(err) }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 
 handle('sync-failed-ops', () => {
   try { return { success: true, ...getSyncManager().failed(100) }; }
-  catch (err) { return { success: false, ops: [], error: err?.message || String(err) }; }
+  catch (err) { return { success: false, ops: [], error: safeErrorMessage(err) }; }
 });
 
 handle('sync-retry-failed', (_event, ids) => {
   try { return { success: true, ...getSyncManager().retryFailed(ids) }; }
-  catch (err) { return { success: false, error: err?.message || String(err) }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 
 handle('sync-conflicts', () => {
   try { return { success: true, conflicts: getSyncManager().conflicts() }; }
-  catch (err) { return { success: false, conflicts: [], error: err?.message || String(err) }; }
+  catch (err) { return { success: false, conflicts: [], error: safeErrorMessage(err) }; }
 });
 
 handle('sync-review-conflict', (_event, id) => {
   try { return { success: true, ...getSyncManager().reviewConflict(String(id || '')) }; }
-  catch (err) { return { success: false, error: err?.message || String(err) }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 
 handle('sync-ledger-consistency', () => {
   try { return { success: true, ...getDb().stockLedgerConsistency() }; }
-  catch (err) { return { success: false, error: err?.message || String(err) }; }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 
 handle('ai-voice-status', () => {
   try {
     return aiVoiceMod.getStatus();
   } catch (e) {
-    return { modelReady: false, binaryReady: false, voiceDir: '', modelSizeApprox: 0, error: e.message };
+    return { modelReady: false, binaryReady: false, voiceDir: '', modelSizeApprox: 0, error: safeErrorMessage(e) };
   }
 });
 
 handle('ai-voice-download-model', async () => {
+  const refusal = licenseUseRefusal();
+  if (refusal) return refusal;
   try {
     const result = await aiVoiceMod.downloadModel((received, total) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1956,11 +1983,13 @@ handle('ai-voice-download-model', async () => {
     });
     return result;
   } catch (e) {
-    return { success: false, error: e.message };
+    return { success: false, error: safeErrorMessage(e) };
   }
 });
 
 handle('ai-transcribe-audio', async (_event, wavBase64) => {
+  const refusal = licenseUseRefusal();
+  if (refusal) return refusal;
   try {
     if (typeof wavBase64 !== 'string' || !wavBase64.trim()) {
       throw new Error('لم يتم استلام بيانات صوتية صالحة');
@@ -1970,7 +1999,7 @@ handle('ai-transcribe-audio', async (_event, wavBase64) => {
     }
     return await aiVoiceMod.transcribeAudio(wavBase64);
   } catch (err) {
-    throw new Error(err?.message || 'تعذّر تحويل الصوت إلى نص');
+    throw new Error(safeErrorMessage(err, 'تعذّر تحويل الصوت إلى نص'));
   }
 });
 
@@ -1992,7 +2021,7 @@ handle('ai-query-stock-movements', (_event, params) => {
     const result = getDb().queryStockMovementsReadOnly(params);
     return { success: true, ...result };
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });
 
@@ -2006,7 +2035,7 @@ handle('ai-query-audit-logs', (_event, params) => {
     const result = getDb().queryAuditLogsReadOnly(params);
     return { success: true, ...result };
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });
 
@@ -2014,6 +2043,6 @@ handle('db-dismiss-migration-notice', () => {
   try {
     return getDb().dismissMigrationNotice();
   } catch (err) {
-    return { success: false, error: err.message };
+    return { success: false, error: safeErrorMessage(err) };
   }
 });

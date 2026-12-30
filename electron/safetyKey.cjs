@@ -192,7 +192,7 @@ function readSafetyKey(userDataDir) {
 
 /**
  * يرجّع { key, protectedByOs, warning }.
- * `key` فاضي = مفيش تشفير متاح خالص ⇒ النسخة تتكتب خام وتتقال الحقيقة للمحل.
+ * `key` فاضي = مفيش تشفير متاح ⇒ نسخة الأمان تُرفض (XLSX33-15) ولا تُكتب خامًا.
  */
 function ensureSafetyKey(userDataDir) {
   const existing = readSafetyKey(userDataDir);
@@ -227,7 +227,7 @@ function ensureSafetyKey(userDataDir) {
     return {
       key: '',
       protectedByOs: false,
-      warning: staleWarning + (staleWarning ? ' ' : '') + 'تعذّر تجهيز مفتاح تشفير لنسخة الأمان — النسخة اتحفظت غير مشفّرة. '
+      warning: staleWarning + (staleWarning ? ' ' : '') + 'تعذّر تجهيز مفتاح تشفير لنسخة الأمان — العملية هتقف ومش هتتكتب نسخة غير مشفّرة. '
         + 'الملف مقروء لأي حد يوصل لمجلد النسخ؛ انقل نسخة مشفّرة بكلمة سر من شاشة النسخ الاحتياطي.'
     };
   }

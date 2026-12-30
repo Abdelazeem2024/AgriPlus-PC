@@ -34,13 +34,16 @@ await test('الإجمالي بيتحسب من البنود مش من رقم ا�
   assert.equal(input.invoice.total, 37.5);
 });
 
-await test('الخصم بيتقيّد بالإجمالي', () => {
+await test('الخصم الأكبر من البنود لا يُقصّ صامتاً (PDF16-٦)', () => {
   const input = syncInvoiceInput({
     opId: 'x', kind: 'invoice.create', at: '2026-12-11T10:00:00.000Z',
     payload: { customerId: 'c1', items: [{ productId: 'p1', quantity: 1, unitPrice: 10 }], discount: 50 }
   });
-  assert.equal(input.invoice.discount, 10);
+  // يوصل المتجر كما أُرسل، وبوابة المتجر بتأكد قبل تقييده بإجمالي البنود.
+  assert.equal(input.invoice.discount, 50);
   assert.equal(input.invoice.total, 0);
+  // لا حقل تحذير ميت: تأكيد المتجر (appConfirm بالرقمين) هو البوابة الحية.
+  assert.equal('discountWarning' in input, false);
 });
 
 await test('التاريخ بيتقرأ من العملية ويفضل يوم محلي', () => {

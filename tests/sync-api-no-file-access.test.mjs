@@ -58,4 +58,20 @@ await test('عملية بحقل غير مسموح: مرفوضة بالاسم', a
   assert.equal(database.prepare("SELECT current_stock FROM products WHERE id='p1'").get().current_stock, 10, 'المخزون اتغيّر من عملية مرفوضة');
 });
 
+await test('تعديل صنف حامل currentStock مختلف مع سعر بيع: يتقبل والسعر بس اللي يدخل الطابور', async () => {
+  // ملاحظة قبل التسليم (٣٠ ديسمبر): الموبايل بيبعت الصف كله أحياناً؛ رفض
+  // العملية كلها كان بيعلّقها في الطابور. الرصيد ما يتكتبش أبداً.
+  const res = await post(url + '/v1/ops', session.token, {
+    ops: [{ id: 'op-echo-stock-1', seq: 2, kind: 'product.update', at: new Date().toISOString(), payload: { productId: 'p1', fields: { currentStock: 999, salePrice: 175 }, baseUpdatedAt: '2026-11-02T09:15:00.000Z' } }]
+  });
+  const body = await res.json();
+  assert.equal((body.rejected || []).length, 0, 'اترفضت: ' + JSON.stringify(body));
+  assert.equal(database.prepare("SELECT current_stock FROM products WHERE id='p1'").get().current_stock, 10, 'المخزون اتغيّر من حقل صدى');
+  const queued = database.prepare("SELECT payload_json FROM sync_ops WHERE op_id='op-echo-stock-1'").get();
+  assert.ok(queued, 'العملية مش في الطابور');
+  const fields = JSON.parse(queued.payload_json).fields;
+  assert.equal(fields.salePrice, 175, 'سعر البيع المشروع ما وصلش الطابور');
+  assert.equal('currentStock' in fields, false, 'currentStock دخل الطابور');
+});
+
 finish('حدود الـAPI');

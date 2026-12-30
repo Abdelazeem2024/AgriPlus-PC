@@ -20,7 +20,7 @@ import type {
   OpeningInventoryDocument, OpeningInventoryAdjustment, InvoiceInputRaws, Expense,
   InvoiceUpdateRaws, ReturnInputRaws, CustomerSettlement
 } from '../types';
-import { generateId, generateInvoiceNumber, todayLocalDate, formatCurrency } from '../lib/utils';
+import { generateId, nextLocalInvoiceNumber, todayLocalDate, formatCurrency } from '../lib/utils';
 import { syncInvoiceInput, syncReturnInput, syncCollectionInput, syncFailureMessage } from '../lib/syncApply';
 import { listFieldIssues, fieldIssuesMessage } from '../lib/fieldTexts';
 import { customerUsageCounts, customerRefusalMessage, customerDeleteConfirmMessage } from '../lib/customerDelete';
@@ -33,7 +33,7 @@ import { storedTotalDiffNotice } from '../lib/arabicCount';
 import { productAuditDetails, zeroPurchaseWarning, purchasePriceBecameZero } from '../lib/productAudit';
 import { cancellationNotes, isCancelledReturn, liveReturns, cashKeptMarker } from '../lib/returnCancel';
 import { renameCustomerInDocs, renameRepresentativeInDocs, renameProductInDocs } from '../lib/renameInDocs';
-import { invoiceLimitViolation, paymentLimitViolation } from '../lib/limits';
+import { invoiceLimitViolation, paymentLimitViolation, stockDocumentLimitViolation } from '../lib/limits';
 import { priceRepReturnByFifo, repKnownLayers } from '../lib/repReturnPricing';
 
 /**
@@ -350,14 +350,8 @@ function belowCostWarningText(lines: any[]): string | null {
 }
 
 function allocateUniqueLocalInvoiceNumber(existingInvoices: Invoice[]): string {
-  const existingSet = new Set(existingInvoices.map(i => i.number));
-  let candidate = generateInvoiceNumber();
-  while (existingSet.has(candidate)) {
-    const suffix = Math.floor(Math.random() * 9000 + 1000);
-    const base = generateInvoiceNumber().split('-').slice(0, 2).join('-');
-    candidate = `${base}-${suffix}`;
-  }
-  return candidate;
+  // PDF16 (١٦): متسلسل من أعلى رقم مخزَّن + ١ — لا عشوائي في الاحتياطي المحلي.
+  return nextLocalInvoiceNumber(existingInvoices);
 }
 
 // منشئ واحد على مستوى الوحدة: منشئ Intl لكل نداء بيكلّف parse+locale lookup لكل صف/خلية.
@@ -513,7 +507,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // AG-P2-N2: العلامة تُقرأ من ملف البرنامج (تكتبه القاعدة عند الإغلاق) أو من وسيط الجهاز،
         // وتُعرض مرة واحدة ثم تُمحى، فلا تبقى شارة دائمة.
         const layerNotice = (d as any).layerRepairNotice;
-        if (layerNotice) setSaveError(String(layerNotice));
+        // تنبيه ترميم لا فشل حفظ: قناة الإشعارات، لا شريط «تعذّر حفظ آخر تعديل».
+        if (layerNotice) setSaveNotice(String(layerNotice));
         const pendingUnsaved = (d as any).pendingUnsavedNotice;
         if (pendingUnsaved) {
           setSaveError(String(pendingUnsaved));
@@ -1261,6 +1256,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Products
   const addProduct = async (p: Omit<Product, 'id' | 'createdAt' | 'updatedAt' | 'currentStock'>): Promise<boolean> => {
+    if ((p as any).minStock !== undefined && !(Number((p as any).minStock) >= 0)) {
+      appAlert(`الحد الأدنى من المخزون (${(p as any).minStock}) لا يمكن أن يكون سالباً أو غير مقروء — لم يُحفظ الصنف.`);
+      return false;
+    }
     if (guardUnitRates([{ label: 'سعر الشراء', raw: (p as any).purchasePrice }, { label: 'سعر البيع', raw: (p as any).salePrice }])) return false;
     if (isEmptyMoney((p as any).purchasePrice) || isEmptyMoney((p as any).salePrice)) {
       appAlert('سعر الشراء وسعر البيع مطلوبان — اكتب 0 إذا كان مجانياً. الفراغ لا يُحفظ صفراً.');
@@ -1295,6 +1294,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const updateProduct = async (id: string, updates: Partial<Product>): Promise<boolean> => {
     const cur = dataRef.current;
     const storedProduct = cur.products.find(p => p.id === id);
+    // PDF16 (٥): قائمة بيضاء — تعديل الصنف كان بينشر `...updates` كله، فحمولة
+    // فيها currentStock/id/createdAt مختلفة كانت بتكتب رصيداً وهوية وتاريخاً
+    // من باب التعديل بلا مستند ولا حركة. المختلف يُرفض بالاسم؛ والمطابق
+    // للمخزَّن يعدّي (شاشة بتبعت الصف كله ما تتكسرش). وحقل برّه القائمة يُرفض.
+    {
+      const allowed = new Set(['name', 'tradeName', 'activeIngredient', 'concentration', 'company', 'unit',
+        'purchasePrice', 'salePrice', 'minStock', 'category', 'notes', 'syncOpId']);
+      const protectedFields: Array<[string, string]> = [
+        ['currentStock', 'رصيد المخزون'], ['id', 'معرّف الصنف'], ['createdAt', 'تاريخ إنشاء الصنف']
+      ];
+      for (const [field, label] of protectedFields) {
+        if (field in (updates as any) && storedProduct
+          && String((updates as any)[field] ?? '') !== String((storedProduct as any)[field] ?? '')) {
+          appAlert(`${label} لا يتغيّر من تعديل الصنف (المخزَّن: ${(storedProduct as any)[field]} — المرسل: ${(updates as any)[field]}) — لم يُحفظ التعديل. الرصيد يتغيّر بمستند (استلام/بيع/مرتجع/تسوية أول مدة) بس.`);
+          return false;
+        }
+      }
+      const unknownFields = Object.keys(updates as any).filter((k) => !allowed.has(k)
+        && !protectedFields.some(([f]) => f === k) && k !== 'updatedAt');
+      if (unknownFields.length) {
+        appAlert(`حقل غير مسموح في تعديل الصنف: ${unknownFields.join('، ')} — لم يُحفظ التعديل.`);
+        return false;
+      }
+      if ('minStock' in (updates as any) && !(Number((updates as any).minStock) >= 0)) {
+        appAlert(`الحد الأدنى من المخزون (${(updates as any).minStock}) لا يمكن أن يكون سالباً أو غير مقروء — لم يُحفظ التعديل.`);
+        return false;
+      }
+      // الحقول المحمية المطابقة لا تُنشر أصلاً — المخزَّن هو الحكم.
+      const { currentStock: _cs, id: _pid, createdAt: _ca, updatedAt: _ua, ...safeUpdates } = updates as any;
+      updates = safeUpdates;
+    }
     const storedRaw = (key: 'purchasePrice' | 'salePrice') => (storedProduct ? (storedProduct as any)[key] : undefined);
     // نص مخزَّن يُعاد كما هو يمرّ؛ نص جديد أو مختلف غير مقروء يُرفض
     if (guardUnitRates([
@@ -1678,7 +1708,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const wantedDiscount = Math.max(0, discountRead.value);
     const discount = Math.min(wantedDiscount, subtotal);
     if (wantedDiscount > subtotal) {
-      appAlert(`الخصم ${wantedDiscount} أكبر من إجمالي البنود ${subtotal} — قُيِّد الخصم إلى ${discount} ولن يُخزَّن إجمالي سالب.`);
+      // PDF16 (٦): تأكيد قبل القصّ — إلغاء = لا حفظ، مش تنبيه بعد ما اتقصّ.
+      if (!appConfirm(`الخصم ${wantedDiscount} أكبر من إجمالي البنود ${subtotal}.\nهيتقيّد الخصم إلى ${discount} والإجمالي هيبقى صفر — أكمّل الحفظ كده؟ إلغاء = لا حفظ، عدّل الخصم أو البنود.`)) return false;
     }
     const total = Math.max(0, roundMoney(subtotal - discount));
     // AG-P2-D: الخصم يوزَّع على السطور مرة واحدة وقت إنشاء الفاتورة، والنصيب يُختم على السطر
@@ -2111,7 +2142,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // (لا مرتجع على هذه الفاتورة — وجود مرتجع يقفل الخصم أعلاه)
       const nextDiscount = Math.min(wanted, oldInv.subtotal);
       if (wanted > oldInv.subtotal) {
-        appAlert(`الخصم ${wanted} أكبر من إجمالي البنود ${oldInv.subtotal} — قُيِّد إلى ${nextDiscount}.`);
+        if (!appConfirm(`الخصم ${wanted} أكبر من إجمالي البنود ${oldInv.subtotal}.\nهيتقيّد الخصم إلى ${nextDiscount} والإجمالي هيبقى صفر — أكمّل الحفظ كده؟ إلغاء = لا حفظ، عدّل الخصم أو البنود.`)) return false;
       }
       const restamp = allocateDiscountByLine(oldInv.items, nextDiscount);
       const itemsRestamped = normalizeCostFlagsOnItems(oldInv.items.map((it, i) => ({
@@ -2406,7 +2437,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!clampedRead.ok) { appAlert(clampedRead.message); return false; }
     const clampedDiscount = Math.min(Math.max(0, clampedRead.value), subtotal);
     if (clampedDiscount < Number(nextDiscount)) {
-      appAlert(`الخصم ${Number(nextDiscount)} أكبر من إجمالي البنود ${subtotal} — قُيِّد إلى ${clampedDiscount}.`);
+      if (!appConfirm(`الخصم ${Number(nextDiscount)} أكبر من إجمالي البنود ${subtotal}.\nهيتقيّد الخصم إلى ${clampedDiscount} والإجمالي هيبقى صفر — أكمّل الحفظ كده؟ إلغاء = لا حفظ، عدّل الخصم أو البنود.`)) return false;
     }
     const restampItems = allocateDiscountByLine(newItems, clampedDiscount);
     const itemsWithShare = normalizeCostFlagsOnItems(newItems.map((it, i) => ({ ...it, discountSharePi: restampItems[i].sharePi })));
@@ -2524,8 +2555,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         type: 'in',
         quantity: item.quantity,
         reference: invoice.number,
-        date: today,
-        notes: 'إلغاء فاتورة - إعادة مخزون'
+        // PDF16 (١٣): الحركة العكسية بتاريخ المستند عشان تنعكس في فترته،
+        // ويوم تنفيذ الحذف مكتوب في الملاحظة فمفيش حاجة مستخبية.
+        date: invoice.date || today,
+        notes: `إلغاء فاتورة - إعادة مخزون (مستند ${invoice.date || today}، اتنفذ الحذف ${today})`
       });
     }
 
@@ -2586,7 +2619,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // AGP-063 (مقاس المشرف ١٥ ديسمبر): خانة ربط التحصيل في الشاشة بتعرض الفواتير اللي عليها
       // متبقي بس، لكن الستور كان بيقبل ربط **أي** فاتورة للعميل — ومن مسار المزامنة تحديداً.
       // ربط تحصيل بفاتورة مسددة بالكامل بيعمل دفعة مزدوجة على نفس الفاتورة والرصيد بيقلّ مرتين.
-      const remainingOnLinked = invoiceRemaining(linked, cur.collections || [], cur.returns || []).remaining;
+      const remainingOnLinked = invoiceRemaining(linked, cur.collections || [], cur.returns || [], cur.customerSettlements || []).remaining;
       if (remainingOnLinked <= 0.005) {
         appAlert(`الفاتورة ${linked.number} مسددة بالكامل (المتبقي ${remainingOnLinked.toFixed(2)}) — التحصيل ما اتحفظش. سجّله دفعة على الحساب من غير ربط، أو اربطه بفاتورة عليها متبقي.`);
         return false;
@@ -2667,7 +2700,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return;
       }
     }
-    if (!appConfirm('⚠️ حذف التحصيل\n\nسيُعاد احتساب رصيد العميل.\nهل أنت متأكد؟')) return;
+    // XLSX33-6: تحصيل مربوط بفاتورة — الحذف يعيد فتحها بمتبقيها، ويُقال ذلك
+    // برقم الفاتورة والمتبقي قبل الحذف لا بعده.
+    const linkedInv = target && (target as any).invoiceId
+      ? (cur.invoices || []).find((i: any) => String(i.id) === String((target as any).invoiceId)) : null;
+    const reopenNote = linkedInv
+      ? `\nالتحصيل ده مربوط بالفاتورة ${linkedInv.number}: حذفُه هيرجّع الفاتورة مفتوحة بمتبقي ${roundMoney(invoiceRemaining(linkedInv, (cur.collections || []).filter((c: any) => c.id !== id), cur.returns || [], cur.customerSettlements || []).remaining)} بعد ما كانت مسددة/مغطاة بيه.`
+      : '';
+    if (!appConfirm(`⚠️ حذف التحصيل\n\nسيُعاد احتساب رصيد العميل.${reopenNote}\nهل أنت متأكد؟`)) return;
     await persist({ ...cur, collections: cur.collections.filter(c => c.id !== id) }, { action: 'delete', entity: 'collection', entityId: id, details: target ? `العميل: ${target.customerName} | معرّف العميل: ${target.customerId} | المبلغ: ${target.amount}` : '' });
 
   };
@@ -2685,8 +2725,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   ): { amount: number; balanceBefore: number; balanceAfter: number } | null => {
     const dateCheck = checkDocumentDate(date, 'تاريخ التسوية');
     if (!dateCheck.ok) { appAlert(dateCheck.message); return null; }
-    const futureWarn = futureDateWarning(date, 'تاريخ التسوية');
-    if (futureWarn && !appConfirm(futureWarn)) return null;
+    // XLSX33-8: قاعدة تاريخ واحدة للتحصيل والتسوية — التسوية تخصم من الرصيد
+    // فورًا زي التحصيل، فتاريخها المستقبلي مرفوض زي تاريخ التحصيل بالحرف.
+    const settlementDateRead = readPaymentDate(date);
+    if (!settlementDateRead.ok) {
+      appAlert(settlementDateRead.message.replace('تاريخ الدفع', 'تاريخ التسوية'));
+      return null;
+    }
     if (guardAmbiguousMoney([{ label: 'مبلغ التسوية', raw: amountRaw }])) return null;
     const limit = paymentLimitViolation('مبلغ التسوية', amountRaw);
     if (limit) { appAlert(limit.message); return null; }
@@ -2717,7 +2762,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const settlement: CustomerSettlement = {
       id: generateId(), customerId: customer.id, customerName: customer.name,
-      amount: gate.amount, date: input.date, notes: String(input.notes || ''),
+      amount: gate.amount,
+      ...(input.invoiceId ? { invoiceId: input.invoiceId } : {}),
+      ...(input.invoiceNumber ? { invoiceNumber: input.invoiceNumber } : {}),
+      date: input.date, notes: String(input.notes || ''),
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
     };
     const res = await persist(
@@ -2747,7 +2795,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const next: CustomerSettlement = {
       ...old, customerId: customer.id, customerName: customer.name,
-      amount: gate.amount, date: nextDate,
+      amount: gate.amount,
+      ...(input.invoiceId !== undefined ? { invoiceId: input.invoiceId || undefined } : {}),
+      ...(input.invoiceNumber !== undefined ? { invoiceNumber: input.invoiceNumber || undefined } : {}),
+      date: nextDate,
       notes: input.notes !== undefined ? String(input.notes || '') : old.notes,
       updatedAt: new Date().toISOString()
     };
@@ -2811,6 +2862,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       { label: 'إجمالي المرتجع', raw: (r as any).total },
       { label: 'المسترد', raw: raws?.refundAmount ?? (r as any).refundAmount }
     ])) return false;
+    // قاعدة المالك: مرتجع بلا فاتورة قيمته يدوية مؤكدة — صفر/فراغ لا يُحفظ.
+    if (!r.invoiceId) {
+      const zeroUnlinked = (((r as any).items || []) as any[]).findIndex((it) => {
+        const pr = readUnitRate(it.unitPrice);
+        return isEmptyMoney(it.unitPrice) || (pr.ok && !(Number(pr.value) > 0));
+      });
+      if (zeroUnlinked >= 0) {
+        appAlert(`قيمة بند «${(((r as any).items || [])[zeroUnlinked].productName) || zeroUnlinked + 1}» في مرتجع بلا فاتورة لازم صاحب المحل يدخلها يدويًا ويؤكدها بنفسه — الصفر أو الفراغ ما بيتحفظش.`);
+        return false;
+      }
+    }
     const emptyReturnPrice = (((r as any).items || []) as any[]).findIndex((it) => isEmptyMoney(it.unitPrice));
     if (emptyReturnPrice >= 0) {
       appAlert(`سعر بند «${((r as any).items || [])[emptyReturnPrice].productName || emptyReturnPrice + 1}» مطلوب — اكتب 0 إذا كان مجانياً. الفراغ لا يُحفظ صفراً.`);
@@ -3257,21 +3319,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const freeCollected = roundMoney((cur.collections || [])
         .filter((c: any) => c && String(c.customerId) === String(invoice.customerId) && !c.invoiceId)
         .reduce((sum: number, c: any) => sum + (Number(c.amount) || 0), 0));
-      const collected = roundMoney(collectedInfo.total + freeCollected);
-      // ١٥ ديسمبر (قياس المشرف على b2a42b2cb97b): السقف كان بيتقارن **لكل مرتجع لوحده**، فمرتجعين
-      // ١٠٠+١٠٠ على محصَّل ١٠٠ عدّوا الاتنين ⇒ ٢٠٠ كاش خارج. المتبقي = المحصَّل ناقص اللي اترجّع
-      // كاش قبل كده على نفس الفاتورة. المرتجع الملغي ما يتحسبش (B-NEW-1: الكاش رجع للفاتورة).
-      const priorCashRefunds = roundMoney(
-        (cur.returns || [])
-          .filter((ret: any) => ret && String(ret.invoiceId || '') === String(invoice.id) && ret.id !== replacing?.id)
-          .reduce((sum: number, ret: any) => sum
-            + (isCancelledReturn(ret) ? cashKeptOf(ret) : (Number(ret.refundAmount) || 0)), 0)
-      );
-      const remainingCash = roundMoney(collected - priorCashRefunds);
+      // XLSX33-1: التحصيل الحر تجميع واحد مشترك بين فواتير العميل كلها.
+      // السقف القديم جمع الحر كله لكل فاتورة وخصم مرتجعاتها هي بس، فكاش
+      // اتصرف من الحر على فاتورة تانية (أو مرتجع بلا فاتورة) كان بيتصرف
+      // تاني هنا. التخصيص زمنيًا: كل رد نقدي سابق يستهلك محصَّل فاتورته
+      // المربوط أولًا ثم الحر، والمتبقي هنا = مربوط الفاتورة الباقي + الحر الباقي.
+      const linkedByInvoice = new Map<string, number>();
+      for (const c of (cur.collections || []) as any[]) {
+        if (!c || String(c.customerId) !== String(invoice.customerId) || !c.invoiceId) continue;
+        const k = String(c.invoiceId);
+        linkedByInvoice.set(k, roundMoney((linkedByInvoice.get(k) || 0) + (Number(c.amount) || 0)));
+      }
+      let freeRemaining = freeCollected;
+      const priorReturnsChrono = [...(cur.returns || [])]
+        .filter((ret: any) => ret && String(ret.customerId) === String(invoice.customerId) && ret.id !== replacing?.id)
+        .sort((a: any, b: any) => String(a.date || '').localeCompare(String(b.date || ''))
+          || String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+      let priorCashRefunds = 0;
+      for (const ret of priorReturnsChrono) {
+        let cash = isCancelledReturn(ret) ? cashKeptOf(ret) : (Number(ret.refundAmount) || 0);
+        if (!(cash > 0)) continue;
+        if (String(ret.invoiceId || '') === String(invoice.id)) priorCashRefunds = roundMoney(priorCashRefunds + cash);
+        const invKey = String(ret.invoiceId || '');
+        if (invKey) {
+          const linkedLeft = Math.max(0, linkedByInvoice.get(invKey) || 0);
+          const fromLinked = Math.min(linkedLeft, cash);
+          linkedByInvoice.set(invKey, roundMoney(linkedLeft - fromLinked));
+          cash = roundMoney(cash - fromLinked);
+        }
+        if (cash > 0) freeRemaining = roundMoney(freeRemaining - cash);
+      }
+      const linkedLeft = roundMoney(Math.max(0, linkedByInvoice.get(String(invoice.id)) || 0));
+      const freeLeft = roundMoney(Math.max(0, freeRemaining));
+      const remainingCash = roundMoney(linkedLeft + freeLeft);
       if (refundVal > remainingCash + 0.005) {
         appAlert(
-          `المبلغ المسترد نقداً (${refundVal}) أكبر من المحصَّل المتبقي على الفاتورة (${remainingCash}).\n`
-          + `المحصَّل على الفاتورة ${collected}${priorCashRefunds > 0 ? `، واترجّع منه كاش ${priorCashRefunds} قبل كده` : ''}.\n`
+          `المبلغ المسترد نقداً (${refundVal}) أكبر من النقدية المتبقية المتاحة للرد (${remainingCash}).\n`
+          + `المتاح = المتبقي من تحصيلات الفاتورة المربوطة بها (${linkedLeft}) + المتبقي من التحصيلات الحرة غير المربوطة بفاتورة (${freeLeft}). `
+          + 'التحصيلات الحرة مشتركة بين فواتير العميل كلها، فاللي اتصرف منها كاش على مرتجعات سابقة مش متاح تاني.\n'
+          + `المحصَّل المربوط بالفاتورة ${roundMoney(collectedInfo.total)} والتحصيلات الحرة ${freeCollected}${priorCashRefunds > 0 ? `، واترجّع من الفاتورة دي كاش ${priorCashRefunds} قبل كده` : ''}.\n`
           + 'الفرق يتحوّل رصيداً دائناً للعميل — ما ينفعش يطلع كاش من الدرج.'
           + (collectedInfo.unreadable > 0
             ? `\nفيه ${collectedInfo.unreadable} تحصيل على الفاتورة مبلغه غير مقروء ومش داخل الحساب — راجعه من شاشة التحصيلات.`
@@ -3808,6 +3894,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       };
     });
     const totalValue = roundMoney(itemsWithCost.reduce((sum, i) => sum + roundMoney(i.quantity * i.unitCost), 0));
+    // PDF16 (٤): سقوف الاستلام زي البيع — كمية/تكلفة/قيمة سطر/إجمالي.
+    {
+      const receiptLimit = stockDocumentLimitViolation({ items: itemsWithCost, totalValue }, 'فاتورة الاستلام');
+      if (receiptLimit) { appAlert(receiptLimit.message); return false; }
+      const paidLimit = paymentLimitViolation('المبلغ المسدد في الاستلام', (s as any).paidAmount);
+      if (paidLimit) { appAlert(paidLimit.message); return false; }
+    }
     // ١٥ ديسمبر (مقاس المراجع): استلام بـ`unitCost: 0` كان بيتخزن **بلا وسم** — القارئ يقول
     // «غير معروف» والسطر يطبع صفراً، يعني قارئين لحقل واحد بقاعدتين. الصفر = غير معروف (C-14)،
     // والوسم بيتحفظ على المستند وعلى السطر وقت الحفظ، مش يتستنتج وقت القراءة.
@@ -4312,8 +4405,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         type: 'out',
         quantity: item.quantity,
         reference: receipt.id,
-        date: today,
-        notes: 'إلغاء استلام من مندوب'
+        date: receipt.date || today,
+        notes: `إلغاء استلام من مندوب (مستند ${receipt.date || today}، اتنفذ الحذف ${today})`
       });
     }
 
@@ -4470,6 +4563,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // التحذير بيندمج في معاينة قبل الحفظ تحت — تأكيد واحد للأثر كله، مش تأكيدين.
 
     const totalValue = roundMoney(itemsWithCost.reduce((sum, i) => sum + i.quantity * i.unitCost, 0));
+    // PDF16 (٤): نفس سقوف الإضافة على التعديل — التعديل ما يبقاش باب خلفي.
+    {
+      const receiptLimit = stockDocumentLimitViolation({ items: itemsWithCost, totalValue }, 'فاتورة الاستلام');
+      if (receiptLimit) { appAlert(receiptLimit.message); return false; }
+      const paidLimit = paymentLimitViolation('المبلغ المسدد في الاستلام', (s as any).paidAmount);
+      if (paidLimit) { appAlert(paidLimit.message); return false; }
+    }
     const nextPaidAmount = Math.max(0, roundMoney(Number((s as any).paidAmount != null ? (s as any).paidAmount : (old.paidAmount || 0))));
     if (nextPaidAmount > totalValue + 0.005) {
       if (!appConfirm(`المدفوع ${nextPaidAmount} أكبر من إجمالي الاستلام ${totalValue} — الزيادة ${roundMoney(nextPaidAmount - totalValue)} هتبقى للمندوب عندك. تحب تحفظ؟`)) return false;
@@ -5225,8 +5325,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         type: 'in',
         quantity: item.quantity,
         reference: ret.id,
-        date: today,
-        notes: 'إلغاء مرتجع مندوب - إعادة مخزون'
+        date: ret.date || today,
+        notes: `إلغاء مرتجع مندوب - إعادة مخزون (مستند ${ret.date || today}، اتنفذ الحذف ${today})`
       });
     }
 
@@ -5481,6 +5581,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // بينما تعديل الاستلام وأول المدة بيرفضوا. البوابة واحدة على الثلاثة.
     const adjDateCheck = documentDateCheckIfProvided(String((input as any).date ?? ''), 'تاريخ التسوية');
     if (!adjDateCheck.ok) return { ok: false, error: adjDateCheck.message };
+    // PDF16 (٣): تسوية أول المدة بنفس سقوف المستند — فرق كمية/تكلفة فوق السقف يُرفض.
+    {
+      const adjLimit = stockDocumentLimitViolation({
+        items: (((input as any).lines || []) as any[]).map((l: any) => ({
+          productName: l.productName || l.productId, quantity: l.deltaQuantity, unitCost: l.unitCost
+        }))
+      }, 'تسوية بضاعة أول المدة');
+      if (adjLimit) return { ok: false, error: adjLimit.message };
+    }
     openingCommitLockRef.current = true;
     const prevSnapshot = loadData();
     try {
@@ -5841,11 +5950,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (kind === 'collection.create') return withMutationLock(() => addCollection(tag(syncCollectionInput(op)) as any));
     if (kind === 'product.update') {
       const p = (op && op.payload) || {};
-      return serialized(updateProduct)(String(p.productId || ''), { ...(p.fields || {}), ...(opId ? { syncOpId: opId } : {}) } as any);
+      // ملاحظة قبل التسليم (٣٠ ديسمبر): عملية قديمة في الطابور حاملة
+      // currentStock مختلف مع حقل مشروع كانت بتترفض كلها وتفضل في
+      // الطابور. حقول الصدى المحمية تُنزع هنا كمان (الرصيد ما يتكتبش
+      // من تعديل أبداً) والمشروع يتطبق. تعديل الشاشة المباشر لسه مرفوض.
+      const { currentStock: _cs, id: _pid, createdAt: _ca, updatedAt: _ua, ...fields } = (p.fields || {}) as any;
+      return serialized(updateProduct)(String(p.productId || ''), { ...fields, ...(opId ? { syncOpId: opId } : {}) } as any);
     }
     if (kind === 'customer.update') {
       const p = (op && op.payload) || {};
-      return serialized(updateCustomer)(String(p.customerId || ''), { ...(p.fields || {}), ...(opId ? { syncOpId: opId } : {}) } as any);
+      const { id: _cid, createdAt: _cca, updatedAt: _cua, ...fields } = (p.fields || {}) as any;
+      return serialized(updateCustomer)(String(p.customerId || ''), { ...fields, ...(opId ? { syncOpId: opId } : {}) } as any);
     }
     return false;
   };

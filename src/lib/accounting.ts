@@ -94,22 +94,24 @@ export function orphanCustomerWarning(o: { count: number; invoices: number; retu
 
 export function getCustomerBalance(customer: Customer, data: AccountingDataSlice): number {
   const opening = toAmount(customer.openingBalance);
+  // XLSX33-26: معرّف العميل يُقارن نصيًا في كل قارئ (رقمي 7 = نصي "7").
+  const cid = String(customer.id);
   // AG-P2: صف فيه مبلغ غير مقروء لا يدخل الرصيد بصفر — يُستبعد ويُسمّى على شاشة الرصيد
   // بيانات ناقصة (نسخة قديمة/كائن مبني) ما توقعش الرصيد ولا الطبع: المصفوفة الغايبة = فاضية.
   const invoicesTotal = sumAmounts(
-    (data.invoices || []).filter(i => i.customerId === customer.id && !invoiceHasUnreadableAmount(i)),
+    (data.invoices || []).filter(i => String(i.customerId) === cid && !invoiceHasUnreadableAmount(i)),
     i => i.total
   );
   const collectionsTotal = sumAmounts(
-    (data.collections || []).filter(c => c.customerId === customer.id && !collectionHasUnreadableAmount(c)),
+    (data.collections || []).filter(c => String(c.customerId) === cid && !collectionHasUnreadableAmount(c)),
     c => c.amount
   );
   // تسوية العميل (2026-12-29): خصم من المديونية فقط — لا كاش ولا مخزون ولا ربح.
   const settlementsTotal = sumAmounts(
-    (data.customerSettlements || []).filter(s => s.customerId === customer.id && !settlementHasUnreadableAmount(s)),
+    (data.customerSettlements || []).filter(s => String(s.customerId) === cid && !settlementHasUnreadableAmount(s)),
     s => s.amount
   );
-  const customerReturns = liveReturns(data.returns).filter(r => r.customerId === customer.id && !returnHasUnreadableAmount(r));
+  const customerReturns = liveReturns(data.returns).filter(r => String(r.customerId) === cid && !returnHasUnreadableAmount(r));
   const returnsTotal = sumAmounts(customerReturns, r => r.total);
   const refundsTotal = sumAmounts(customerReturns, r => r.refundAmount);
   // بند ٣: كاش اتدفع للعميل وقت مرتجع اتلغى وما رجعش ⇒ مديونية عليه (مش بيتحسب في المرتجع الساري).
@@ -139,10 +141,10 @@ export function getCustomerBalanceMap(customers: Customer[], data: AccountingDat
 export function collectCustomerUnreadableAmounts(customer: Customer, data: AccountingDataSlice) {
   // بيانات ناقصة (نسخة قديمة/كائن مبني في اختبار) ما توقعش الطبع: المصفوفة الغايبة = فاضية.
   // كانت `data.returns.filter` بترمي على أي `data` بلا `returns`، فالفاتورة ما تتطبعش خالص.
-  const invoices = (data.invoices || []).filter(i => i.customerId === customer.id && invoiceHasUnreadableAmount(i));
-  const collections = (data.collections || []).filter(c => c.customerId === customer.id && collectionHasUnreadableAmount(c));
-  const settlements = (data.customerSettlements || []).filter(s => s.customerId === customer.id && settlementHasUnreadableAmount(s));
-  const returns = liveReturns(data.returns).filter(r => r.customerId === customer.id && returnHasUnreadableAmount(r));
+  const invoices = (data.invoices || []).filter(i => String(i.customerId) === String(customer.id) && invoiceHasUnreadableAmount(i));
+  const collections = (data.collections || []).filter(c => String(c.customerId) === String(customer.id) && collectionHasUnreadableAmount(c));
+  const settlements = (data.customerSettlements || []).filter(s => String(s.customerId) === String(customer.id) && settlementHasUnreadableAmount(s));
+  const returns = liveReturns(data.returns).filter(r => String(r.customerId) === String(customer.id) && returnHasUnreadableAmount(r));
   // قرار ١١ ديسمبر (HWCSE): الغياب (NULL في القاعدة) مش صفر. كان `db.cjs` بيحوّل `NULL` لصفر عند
   // حدّ القراءة، فرصيد عميل مدين كان يختفي من الشاشة والكشف بلا أي إشارة. دلوقتي الغياب بيوصل
   // `null`، والمكان ده بيسمّيه «رصيد افتتاحي غير معروف» زي النص غير المقروء بالظبط.
@@ -449,6 +451,23 @@ export function getRepresentativeBalance(repId: string, data: AccountingDataSlic
  * الشراء الحالي. التعريف واحد: `isLineCostUnknown` — نفس ما بيعدّ السطور المجهولة ويستبعدها.
  * (الكومنت القديم كان بيوصف fallback لسعر الشراء؛ الجسم تحته ما بيعملوش من tip25.)
  */
+/**
+ * PDF16 (٧): مستند إجماليه غير صفر وبنوده غايبة/فارغة (null أو []) تكلفته
+ * غير معروفة — كان إيراده يدخل الربح المؤكد بتكلفة صفر كأنه ربح كامل.
+ * استثناءان مقصودان: بنود كسولة لسه ما اتحمّلتش (`itemsLoaded:false` — دي
+ * رؤوس، مش مستند بلا بنود)، ومرتجع تكلفته مختومة برقم مقروء غير صفر
+ * (سجل قديم بلا بنود لكن تكلفته مسجّلة — الرقم المختوم دليل، مش صفر).
+ */
+export function documentItemsMissingUnknown(doc: any): boolean {
+  if (!doc || doc.itemsLoaded === false) return false;
+  if (Array.isArray(doc.items) && doc.items.length > 0) return false;
+  if (!(Math.abs(toAmount(doc.total)) > 0.005)) return false;
+  const stamped = doc.totalCost;
+  if (stamped !== null && stamped !== undefined && !isAmountUnreadable(stamped)
+    && Math.abs(toAmount(stamped)) > 0.005) return false;
+  return true;
+}
+
 export function getInvoiceCost(inv: Invoice, products: Product[]): number {
   // tip25 (حكم المالك): سعر شراء اليوم مش تكلفة بيع فات — في أي دالة وعلى أي مسار.
   // بند بلا costAtSale تكلفته مجهولة: ما تُقدَّرش بسعر الشراء الحالي ولا بصفر معلوم،
@@ -457,7 +476,7 @@ export function getInvoiceCost(inv: Invoice, products: Product[]): number {
   // تعريف واحد: نفس isLineCostUnknown الذي يعدّ السطور المجهولة ويستبعدها من الربح المعروف
   // 1.7.49 (A1): الجزء المعروف/المقدَّر من سطر مختلط يدخل التكلفة،
   // والجزء المجهول وحده اللي بيخرج ويتسمّى — مش السطر كله.
-  return (inv.items || []).reduce((sum, item) => sum + splitLineCostParts(item, 'sale').valuedCost, 0);
+  return (Array.isArray(inv.items) ? inv.items : []).reduce((sum, item) => sum + splitLineCostParts(item, 'sale').valuedCost, 0);
 }
 
 /**
@@ -470,7 +489,8 @@ export function returnCostIsUnknown(ret: Return): boolean {
   // رقم مكتوب، لكن البنود اللي تفسّره مش موجودة — فالقارئ بيقول «مجهول» زي ما العدّاد بيقول،
   // بدل ما سطر واحد ياخد حكمين. (r2: بنود `[]` سليمة ⇒ تفضل معروفة.)
   if ((ret as any).dataDamaged === true) return true;
-  return (ret.items || []).some((it: any) => it && it.costUnknown === true);
+  if (documentItemsMissingUnknown(ret)) return true;
+  return (Array.isArray(ret.items) ? ret.items : []).some((it: any) => it && it.costUnknown === true);
 }
 
 /**
@@ -492,6 +512,11 @@ export function returnCostIsUnknown(ret: Return): boolean {
 export function getReturnCost(ret: Return, _products: Product[] = []): { cost: number; unknown: boolean; unknownAmount: number; estimatedAmount: number; estimatedCost: number } {
   const items = Array.isArray(ret.items) ? ret.items : [];
   if (items.length === 0) {
+    // PDF16 (٧): بلا بنود وإجمالي غير صفر وبلا تكلفة مختومة مقروءة = مجهول،
+    // مش صفر معلوم (كان غياب الحقل يرجع تكلفة صفر «معروفة»).
+    if (documentItemsMissingUnknown(ret)) {
+      return { cost: 0, unknown: true, unknownAmount: toAmount(ret.total), estimatedAmount: 0, estimatedCost: 0 };
+    }
     // بلا بنود: الرقم الوحيد المتاح هو totalCost — ويبقى مجهولاً لو المرتجع موسوم مجهولاً،
     // حتى لو الرقم مكتوب (500 مثلاً). الكتابة الموسومة مش دليل على التكلفة.
     if (returnCostIsUnknown(ret)) return { cost: 0, unknown: true, unknownAmount: toAmount(ret.total), estimatedAmount: 0, estimatedCost: 0 };
@@ -534,12 +559,29 @@ export function getReturnCost(ret: Return, _products: Product[] = []): { cost: n
   }
   // tip30: مفيش ولا جزء مقيَّم ⇒ مفيش رقم. الرجوع بـ`{0, false}` بيقول
   // «تكلفتها صفر» بينما الوسم بيقول «مش عارفها» — نفس السطر بحكمين.
-  if (!anyValued) return { cost: 0, unknown: true, unknownAmount: roundMoney(unknownAmount), estimatedAmount: 0, estimatedCost: 0 };
+  // BigSim: بلا تقريب لكل مرتجع — التقريب عند الإجمالي فقط (كان يضيف 0.67 على 1,537 مرتجعًا).
+  if (!anyValued) return { cost: 0, unknown: true, unknownAmount, estimatedAmount: 0, estimatedCost: 0 };
+  // EC-43 (محاكاة الحالات الحدّية 2026-12-30): تكلفة المرتجع المختومة على المستند
+  // (`totalCost`) هي الرقم المحسوب وقت الإنشاء من أجزاء الطبقات، بينما
+  // `costAtSale` على السطر متوسط مقرَّب للوحدة (63.14 × 2 = 126.28 والصح
+  // المختوم 126.29). إعادة الحساب من المتوسط كانت بتضيّع قرشًا من الربح في كل
+  // مرتجع جزئي من طبقات مختلفة التكلفة. المختوم يحكم لما كل الأجزاء مقيّمة
+  // والفرق في حدود تقريب القرش (≤ ٥ قروش)؛ فرق أكبر = مستند متعارض،
+  // فالسطور تحكم ولا يُبتلع تعارض حقيقي.
+  // دمج BigSim+EC: مختومٌ فرقه عن حاصل السطور الدقيق ≤ نصف قرش هو مجرد تقريب
+  // ذلك الحاصل نفسه — فالدقيق يحكم بلا تقريب لكل مرتجع (قاعدة BigSim)، ولا
+  // يحكم المختوم إلا لما فرقه أكبر من نصف قرش (دليل أن المتوسط نفسه مقرَّب،
+  // حالة EC) وفي حدود ٥ قروش. كده الرقمان المقيسان يعيشوا معًا.
+  const stamped = (ret as any).totalCost;
+  const stampedReadable = stamped !== null && stamped !== undefined && !isAmountUnreadable(stamped);
+  const stampedDiff = stampedReadable ? Math.abs(toAmount(stamped) - cost) : Infinity;
+  const useStamped = stampedReadable && unknownAmount <= 0.000001 && estimatedCost <= 0.000001
+    && stampedDiff > 0.005000001 && stampedDiff <= 0.05;
   return {
-    cost: roundMoney(cost), unknown: false,
-    unknownAmount: roundMoney(unknownAmount),
-    estimatedAmount: roundMoney(estimatedAmount),
-    estimatedCost: roundMoney(estimatedCost)
+    cost: useStamped ? roundMoney(toAmount(stamped)) : cost, unknown: false,
+    unknownAmount,
+    estimatedAmount,
+    estimatedCost
   };
 }
 
@@ -761,9 +803,10 @@ export function splitLineCostParts(item: any, kind: 'sale' | 'return'): LineCost
     // أي كمية الأجزاء ما غطّتهاش مجهولة — ما تتخترعش لها تكلفة.
     const accounted = out.knownQty + out.unknownQty + out.estimatedQty;
     if (accounted < qty - EPS) out.unknownQty += qty - accounted;
-    out.knownCost = roundMoney(out.knownCost);
-    out.estimatedCost = roundMoney(out.estimatedCost);
-    out.valuedCost = roundMoney(out.knownCost + out.estimatedCost);
+    // BigSim 20k: لا تقريب لكل سطر — 53,527 سطرًا قرّب كلٌّ منها لقرش فزادت التكلفة
+    // 8.55 جنيه عن الجمع الدقيق. التكلفة تبقى كسرًا دقيقًا هنا، والتقريب مرة واحدة
+    // عند الإجمالي المعروض (getProfitSummary/صف العميل/تنسيق الشاشة).
+    out.valuedCost = out.knownCost + out.estimatedCost;
     out.hasUnknown = out.unknownQty > EPS;
     out.hasEstimated = out.estimatedQty > EPS;
     out.allUnknown = out.hasUnknown && !(out.knownQty > EPS) && !(out.estimatedQty > EPS);
@@ -850,6 +893,13 @@ export function getUnknownCostSaleLines(
       addName((inv as any).number || (inv as any).id);
       continue;
     }
+    // PDF16 (٧): بلا بنود وإجمالي غير صفر = مستبعد مسمّى برقمه زي التالف.
+    if (documentItemsMissingUnknown(inv)) {
+      count += 1;
+      value += toAmount((inv as any).total);
+      addName((inv as any).number || (inv as any).id);
+      continue;
+    }
     for (const item of inv.items || []) {
       const product = products.find(p => p.id === item.productId);
       if (!splitLineCostParts(item, 'sale').hasUnknown) continue;
@@ -864,6 +914,12 @@ export function getUnknownCostSaleLines(
       continue;
     }
     if ((ret as any).dataDamaged === true) {
+      count += 1;
+      value += toAmount((ret as any).total);
+      addName((ret as any).number || (ret as any).id);
+      continue;
+    }
+    if (documentItemsMissingUnknown(ret)) {
       count += 1;
       value += toAmount((ret as any).total);
       addName((ret as any).number || (ret as any).id);
@@ -1038,8 +1094,9 @@ export function collectedOnInvoice(
 export function invoiceRemaining(
   inv: { id?: unknown; total?: unknown },
   collections: Collection[] = [],
-  returns: Return[] = []
-): { remaining: number; credit: number; linkedPaid: number; returnsNet: number; refunds: number; unreadable: number } {
+  returns: Return[] = [],
+  settlements: CustomerSettlement[] = []
+): { remaining: number; credit: number; linkedPaid: number; returnsNet: number; refunds: number; settlementsNet: number; unreadable: number } {
   const id = String((inv as any)?.id || '');
   const linked = collectedOnInvoice(id, collections || []);
   let returnsNet = 0; let refunds = 0; let unreadable = linked.unreadable;
@@ -1049,13 +1106,25 @@ export function invoiceRemaining(
     returnsNet += toAmount((r as any).total);
     refunds += toAmount((r as any).refundAmount);
   }
-  const remaining = roundMoney(toAmount((inv as any)?.total) - linked.total - returnsNet + refunds);
+  // EC-20..25 (محاكاة الحالات الحدّية 2026-12-30): تسوية مربوطة بفاتورة
+  // (ملف الموبايل/الاستيراد بيحمل invoiceId) كانت بتتخصم من رصيد العميل
+  // و«المتبقي على الفاتورة» يفضل كاملًا — شاشة التحصيل تقترح تحصيل فاتورة
+  // اتسوّت بالكامل. التسوية المربوطة تنقص المتبقي زي التحصيل المربوط؛
+  // العامة بلا ربط تفضل على رصيد العميل وحده.
+  let settlementsNet = 0;
+  for (const s of settlements || []) {
+    if (String((s as any)?.invoiceId || '') !== id) continue;
+    if (settlementHasUnreadableAmount(s as any)) { unreadable += 1; continue; }
+    settlementsNet += toAmount((s as any).amount);
+  }
+  const remaining = roundMoney(toAmount((inv as any)?.total) - linked.total - returnsNet + refunds - settlementsNet);
   return {
     remaining,
     credit: remaining < -0.004 ? roundMoney(-remaining) : 0,
     linkedPaid: linked.total,
     returnsNet: roundMoney(returnsNet),
     refunds: roundMoney(refunds),
+    settlementsNet: roundMoney(settlementsNet),
     unreadable
   };
 }
@@ -1283,6 +1352,41 @@ export function documentTotalMismatches(data: any): DocumentTotalMismatch[] {
 }
 function computeDocumentTotalMismatches(data: any): DocumentTotalMismatch[] {
   const out: DocumentTotalMismatch[] = [];
+  // ملاحظة قبل التسليم (٣٠ ديسمبر، ret-008): مرتجع سطوره صافية بعد حصة
+  // خصم فاتورته (110 بخصم 10% = 99) سليم، مش اختلافاً — نفس إثبات باب
+  // الاستيراد بالأرقام: نقص كل سطر بنفس نسبة خصم الفاتورة ومجموع الصافي
+  // يساوي الإجمالي المخزَّن. أي نقص غير مفسَّر يفضل اختلافاً مسمّى.
+  const invoiceById = new Map<string, any>((Array.isArray(data?.invoices) ? data.invoices : [])
+    .filter((inv: any) => inv && inv.id != null).map((inv: any) => [String(inv.id), inv]));
+  const explainedNetReturn = (r: any): boolean => {
+    const invoice = invoiceById.get(String(r?.invoiceId || ''));
+    if (!invoice || !Array.isArray(r?.items) || !r.items.length) return false;
+    const invDiscount = Number(invoice.discount) || 0;
+    if (!(invDiscount > 0) || (Number(r.discount) || 0) > 0) return false;
+    const storedPi = Math.round(Number(r.total) * 100);
+    if (!Number.isFinite(storedPi)) return false;
+    let grossPi = 0; let netPi = 0;
+    for (const it of r.items) {
+      const q = Number(it?.quantity); const u = Number(it?.unitPrice); const t = Number(it?.total);
+      if (!Number.isFinite(q) || !(q > 0) || !Number.isFinite(u) || !Number.isFinite(t)) return false;
+      const g = Math.round(q * u * 100); const n = Math.round(t * 100);
+      if (n > g + 5) return false;
+      grossPi += g; netPi += n;
+    }
+    const diffPi = grossPi - netPi;
+    if (diffPi <= 5 || Math.abs(netPi - storedPi) > 5) return false;
+    if (diffPi > Math.round(invDiscount * 100) + 5) return false;
+    let basePi = Math.round((Number(invoice.subtotal) || 0) * 100);
+    if (!(basePi > 0)) {
+      basePi = (Array.isArray(invoice.items) ? invoice.items : []).reduce((sum: number, it: any) => {
+        const q = Number(it?.quantity); const u = Number(it?.unitPrice);
+        return sum + (Number.isFinite(q) && Number.isFinite(u) ? Math.round(q * u * 100) : 0);
+      }, 0);
+    }
+    if (!(basePi > 0)) return false;
+    const expectedDiffPi = Math.round(grossPi * (Math.round(invDiscount * 100) / basePi));
+    return Math.abs(diffPi - expectedDiffPi) <= 5 + r.items.length;
+  };
   const check = (kind: string, rows: any[], totalOf: (r: any) => any, labelOf: (r: any) => string) => {
     for (const r of rows || []) {
       if (!r || r.itemsLoaded === false || !Array.isArray(r.items) || r.items.length === 0 || r.dataDamaged === true) continue;
@@ -1309,6 +1413,7 @@ function computeDocumentTotalMismatches(data: any): DocumentTotalMismatch[] {
         else bad = true;
       });
       if (bad) continue;
+      if (kind === 'return' && explainedNetReturn(r)) continue;
       lines = Math.round((lines - (Number(r.discount) || 0)) * 100) / 100;
       if (Math.abs(lines - stored) > 0.05 || lineMismatches.length > 0) {
         out.push({ kind, id: String(r.id || ''), label: labelOf(r), stored: roundMoney(stored), lines, ...(lineMismatches.length ? { lineMismatches } : {}) });
@@ -1457,7 +1562,7 @@ export function getProfitSummary(invoices: Invoice[], returns: Return[], product
     if ((ret as any).dataDamaged === true) continue; // بيتحسب مرة واحدة في حلقة التالف تحت (A2)
     // tip30-mب-ج: مرتجع بلا بنود وموسوم مجهولاً — تكلفته المجهولة تُعدّ وتُسمّى، وإجماليه يتضاف
     // لتصحيح الربح المعروف (زي بند مجهول). كان بياخد totalCost كأنه معروف.
-    if ((ret.items || []).length === 0 && getReturnCost(ret, products).unknown) {
+    if ((!Array.isArray(ret.items) || ret.items.length === 0) && getReturnCost(ret, products).unknown) {
       unknownCostLines += 1;
       unknownCostReturns += toAmount(ret.total);
       continue;
@@ -1466,7 +1571,7 @@ export function getProfitSummary(invoices: Invoice[], returns: Return[], product
     // بنسبة كميته — المعروف تكلفته في returnsCost وإيراده في المؤكد.
     // PC-024: المرتجع صافي الخصم زي الفاتورة، فسطوره المجهولة على نفس المقياس.
     const netReturnLines = netLineSales(ret.items || [], ret);
-    (ret.items || []).forEach((item, index) => {
+    (Array.isArray(ret.items) ? ret.items : []).forEach((item, index) => {
       const split = splitLineCostParts(item, 'return');
       if (!split.hasUnknown) return;
       unknownCostLines += 1;
@@ -1502,9 +1607,15 @@ export function getProfitSummary(invoices: Invoice[], returns: Return[], product
 
   for (const inv of profitInvoices) {
     if ((inv as any).dataDamaged === true) continue;
+    // PDF16 (٧): فاتورة بلا بنود وإجماليها غير صفر — إيرادها خارج المؤكد ومعدود.
+    if (documentItemsMissingUnknown(inv)) {
+      unknownCostLines += 1;
+      unknownCostSales += toAmount((inv as any).total);
+      continue;
+    }
     // PC-024: المبيعات المجهولة صافي الخصم — نفس مقياس `sales` فوق.
     const netLines = netLineSales(inv.items || [], inv);
-    (inv.items || []).forEach((item, index) => {
+    (Array.isArray(inv.items) ? inv.items : []).forEach((item, index) => {
       // A1: جزء مجهول في سطر مختلط — إيراده بنسبة كميته بس اللي بيخرج من المؤكد.
       const split = splitLineCostParts(item, 'sale');
       if (split.hasUnknown) {
@@ -1526,7 +1637,7 @@ export function getProfitSummary(invoices: Invoice[], returns: Return[], product
     if ((inv as any).dataDamaged === true) continue;
     // PC-024: السطر المقدَّر كمان صافي الخصم، وإلا مجموعه مع المجهول يعدّي صافي المبيعات.
     const netLines = netLineSales(inv.items || [], inv);
-    (inv.items || []).forEach((item, index) => {
+    (Array.isArray(inv.items) ? inv.items : []).forEach((item, index) => {
       const split = splitLineCostParts(item, 'sale');
       if (!split.hasEstimated) return;
       estimatedCostLines += 1;
@@ -1547,7 +1658,7 @@ export function getProfitSummary(invoices: Invoice[], returns: Return[], product
     if ((ret as any).dataDamaged === true) continue;
     // PC-024: المرتجع بيتخصم صافياً كمان (`returnsTotal` صافي)، فسطوره المقدَّرة صافية بالحرف.
     const netLines = netLineSales(ret.items || [], ret);
-    (ret.items || []).forEach((item, index) => {
+    (Array.isArray(ret.items) ? ret.items : []).forEach((item, index) => {
       const split = splitLineCostParts(item, 'return');
       if (!split.hasEstimated) return;
       estimatedCostReturnLines += 1;
@@ -1567,6 +1678,22 @@ export function getProfitSummary(invoices: Invoice[], returns: Return[], product
   // دلوقتي: `netProfit` = الربح المؤكد، و`netProfitIncludingUnknown` = المعادلة الخام باسمها.
   // `knownNetProfit` فاضل كاسم قديم لنفس القيمة (مافيش رقمين تحت اسمين).
   // A-01: المصروفات تُخصم من صافي الربح (المؤكد والشامل) — نفس الرقم في كل سطح.
+  // BigSim (ملف منقّح، الكل مجهول): تقريب صافي كل سطر لقرش جعل المبيعات
+  // المجهولة أكبر من كل المبيعات بـ1.18 جنيه والربح المؤكد تحت المصروفات وحدها.
+  // المستبعد لا يتجاوز الكل أبدًا — سقف عند الإجمالي، بلا تغيير أي رقم طبيعي
+  // (مرجع 20 ألف فاتورة: مجهول 9,615,772.52 يبقى كما هو).
+  {
+    const excludedSales = unknownCostSales + estimatedCostSales;
+    if (excludedSales > sales && excludedSales > 0) {
+      const k = sales / excludedSales;
+      unknownCostSales *= k; estimatedCostSales *= k;
+    }
+    const excludedReturns = unknownCostReturns + estimatedCostReturnsAmount;
+    if (excludedReturns > returnsTotal && excludedReturns > 0) {
+      const k = returnsTotal / excludedReturns;
+      unknownCostReturns *= k; estimatedCostReturnsAmount *= k;
+    }
+  }
   const expenses = roundMoney(Math.max(0, toAmount(expensesTotal)));
   const confirmedNetProfit = roundMoney(
     netProfit - expenses
@@ -1808,10 +1935,16 @@ export function getCustomerProfitRows(
       row.unknownCostSales += toAmount((inv as any).total);
       continue;
     }
+    // PDF16 (٧): نفس حكم البطاقة — فاتورة بلا بنود مجهولة التكلفة على صف عميلها.
+    if (documentItemsMissingUnknown(inv)) {
+      row.unknownCostLines += 1;
+      row.unknownCostSales += toAmount((inv as any).total);
+      continue;
+    }
     row.cost += getInvoiceCost(inv, products);
     // PC-024: مبيعات السطر على صف العميل صافي الخصم — نفس مقياس البطاقة فوق.
     const netLines = netLineSales(inv.items || [], inv);
-    (inv.items || []).forEach((item, index) => {
+    (Array.isArray(inv.items) ? inv.items : []).forEach((item, index) => {
       // A1/A2: نفس تقسيم الملخص بالحرف — جزء مجهول وجزء مقدَّر في سطر واحد
       // كل واحد يتعدّ باسمه وبنسبة كميته، فمجموع الصفوف = البطاقة.
       const split = splitLineCostParts(item, 'sale');
@@ -1849,7 +1982,7 @@ export function getCustomerProfitRows(
       row.unknownCostReturns += toAmount((ret as any).total);
       continue;
     }
-    if ((ret.items || []).length === 0 && rCostDetail.unknown) {
+    if ((!Array.isArray(ret.items) || ret.items.length === 0) && rCostDetail.unknown) {
       row.unknownCostLines += 1;
       row.unknownCostReturns += toAmount((ret as any).total);
       continue;
@@ -1857,7 +1990,7 @@ export function getCustomerProfitRows(
     // A1/A2: عدّ لكل سطر فيه جزء مجهول (مش عدّ واحد للمرتجع كله) —
     // كان مرتجع بسطرين مجهولين بيطلع ١ في الصف و٢ في الملخص.
     const netReturnLines = netLineSales(ret.items || [], ret);
-    (ret.items || []).forEach((item, index) => {
+    (Array.isArray(ret.items) ? ret.items : []).forEach((item, index) => {
       const split = splitLineCostParts(item, 'return');
       if (split.hasEstimated) {
         // R-055: الجزء المقدَّر من المرتجع لا يدخل ربح العميل المؤكد.
@@ -1877,18 +2010,33 @@ export function getCustomerProfitRows(
 
   const rows = Object.values(map);
   for (const row of rows) {
+    // BigSim: الربح من القيم الدقيقة ثم تقريب العرض — كان يُحسب من حقول مقرّبة
+    // أصلًا فاختلف مجموع الصفوف عن البطاقة بقرش على 260 عميلًا.
+    // نفس سقف الملخص: مستبعد العميل لا يتجاوز مبيعاته/مرتجعاته (تقريب السطور).
+    {
+      const exS = row.unknownCostSales + row.estimatedCostSales;
+      if (exS > row.sales && exS > 0) { const k = row.sales / exS; row.unknownCostSales *= k; row.estimatedCostSales *= k; }
+      const exR = row.unknownCostReturns + row.estimatedReturnAmount;
+      if (exR > row.returns && exR > 0) { const k = row.returns / exR; row.unknownCostReturns *= k; row.estimatedReturnAmount *= k; }
+    }
+    const exactProfit = (row.sales - row.cost) - row.returnsProfit;
+    // نفس معادلة knownNetProfit في الملخص: البيع المجهول يتخصم والمرتجع المجهول يتضاف،
+    // والسطر المقدَّر يتخصم بإيراده وتقديره — الصف والبطاقة من معادلة واحدة.
+    const exactKnown = exactProfit - row.unknownCostSales + row.unknownCostReturns
+      - (row.estimatedCostSales - row.estimatedCostValue)
+      + (row.estimatedReturnAmount - row.estimatedReturnValue);
     row.sales = roundMoney(row.sales);
     row.cost = roundMoney(row.cost);
     row.returns = roundMoney(row.returns);
     row.returnsProfit = roundMoney(row.returnsProfit);
-    row.profit = roundMoney((row.sales - row.cost) - row.returnsProfit);
-    // نفس معادلة knownNetProfit في الملخص: البيع المجهول يتخصم والمرتجع المجهول يتضاف،
-    // والسطر المقدَّر يتخصم بإيراده وتقديره — الصف والبطاقة من معادلة واحدة.
-    row.knownProfit = roundMoney(
-      row.profit - row.unknownCostSales + row.unknownCostReturns
-      - (row.estimatedCostSales - row.estimatedCostValue)
-      + (row.estimatedReturnAmount - row.estimatedReturnValue)
-    );
+    row.profit = roundMoney(exactProfit);
+    row.knownProfit = roundMoney(exactKnown);
+    row.unknownCostSales = roundMoney(row.unknownCostSales);
+    row.unknownCostReturns = roundMoney(row.unknownCostReturns);
+    row.estimatedCostSales = roundMoney(row.estimatedCostSales);
+    row.estimatedCostValue = roundMoney(row.estimatedCostValue);
+    row.estimatedReturnAmount = roundMoney(row.estimatedReturnAmount);
+    row.estimatedReturnValue = roundMoney(row.estimatedReturnValue);
   }
   return rows.sort((a, b) => b.knownProfit - a.knownProfit);
 }
@@ -2146,7 +2294,7 @@ export function settleShortfallParts<T extends { id?: string; date?: string; cre
       return {
         ...others,
         consumedLayers: merged,
-        ...(qty > 0 ? { costAtSale: Math.round(((knownValue + rest * settledAvg) / qty) * 10000) / 10000 } : {}),
+        ...(qty > 0 ? { costAtSale: Math.round(((knownValue + rest * settledAvg) / qty) * 1e10) / 1e10 } : {}),
         ...(rest > 0.000001 ? { stockShortfall: rest } : {}),
         ...(unknownQty > 0.000001 || knownQty < qty - 0.000001
           ? { costUnknown: true, unknownQty: Math.max(unknownQty, roundQty4(qty - knownQty)) }
@@ -2338,7 +2486,7 @@ export function returnSegmentsForLine(line: any, invoiceLineIndex: number, invoi
   let shortfallUnitCost: number | null = null;
   if (shortfall > 0 && lineCost > 0 && line?.costUnknown !== true) {
     const residual = (qty * lineCost - knownConsumedValue) / shortfall;
-    if (residual > 0.000001) shortfallUnitCost = Math.round(residual * 10000) / 10000;
+    if (residual > 0.000001) shortfallUnitCost = Math.round(residual * 1e10) / 1e10; // XLSX33-29: مشتق من باقي قيمة — دقة تحفظ الإجمالي
   }
   const unknownSegments: ReturnCostPart[] = [];
   const knownSegments: ReturnCostPart[] = [];
@@ -2595,7 +2743,7 @@ export function stockShortfallSummary(invoices: any[] = [], returns: any[] = [])
   };
   for (const inv of invoices || []) {
     if (!inv || inv.dataDamaged === true) continue;
-    (inv.items || []).forEach((it: any, idx: number) => {
+    (Array.isArray(inv.items) ? inv.items : []).forEach((it: any, idx: number) => {
       const short = Math.max(0, toAmount(it?.stockShortfall));
       if (!(short > 0)) return;
       const seg = returnSegmentsForLine(it, idx, String(inv.date || '')).find((s) => s.shortfall);
@@ -2989,7 +3137,7 @@ export function reallocateProductFifo(params: {
   const outs: Out[] = [];
   for (const inv of (params.invoices || [])) {
     if (inv?.dataDamaged === true) continue;
-    (inv.items || []).forEach((it: any, idx: number) => {
+    (Array.isArray(inv.items) ? inv.items : []).forEach((it: any, idx: number) => {
       if (String(it?.productId || '') !== pid) return;
       const qty = toAmount(it?.quantity);
       if (!(qty > 0)) return;
@@ -3065,7 +3213,7 @@ export function reallocateProductFifo(params: {
       takeFrom(i, true);
     }
     if (out.invId) {
-      const avg = taken > 0 ? roundMoney(costSum / taken) : 0;
+      const avg = taken > 0 ? Math.round((costSum / taken) * 1e10) / 1e10 : 0; // XLSX33-29: متوسط مشتق — دقة تحفظ الإجمالي بالقرش، لا تقريب قرشين
       lineCosts.set(`${out.invId}#${out.lineIndex}`, {
         costAtSale: avg,
         // R-015: عجز جزئي = تكلفة غير مؤكدة للسطر كله، لا «معروفة» بمتوسط الجزء.

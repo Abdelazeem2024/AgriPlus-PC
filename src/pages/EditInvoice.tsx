@@ -75,7 +75,7 @@ export default function EditInvoice() {
   const paidOnInvoice = (data.collections || [])
     .filter(c => c.invoiceId === invoice.id)
     .reduce((sum, c) => sum + toAmount(c.amount), 0);
-  const remInfo = invoiceRemaining({ ...invoice, total } as any, data.collections || [], data.returns || []);
+  const remInfo = invoiceRemaining({ ...invoice, total } as any, data.collections || [], data.returns || [], data.customerSettlements || []);
   const remainingAfterSave = Math.max(0, Math.round((remInfo.remaining - (paidNow > 0 ? paidNow : 0)) * 100) / 100);
   const creditAfterSave = Math.max(0, Math.round((remInfo.credit + (paidNow > 0 ? Math.max(0, paidNow - remInfo.remaining) : 0)) * 100) / 100);
   const freeCollections = (data.collections || [])
@@ -346,6 +346,11 @@ export default function EditInvoice() {
               <label className="text-sm">الخصم:</label>
               <NumberInput value={discount} min={0} onChange={setDiscount} onRawText={setDiscountRaw} fieldLabel="الخصم"
                 className="w-28 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
+              {discount > subtotal && (
+                <span className="text-xs font-bold text-amber-700 dark:text-amber-300" data-discount-over-subtotal="1">
+                  الخصم {formatCurrency(discount)} أكبر من إجمالي البنود {formatCurrency(subtotal)} — عند الحفظ هيتطلب تأكيد تقييده إلى {formatCurrency(subtotal)} والإجمالي صفر.
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <label className="text-sm">مسدد الآن:</label>

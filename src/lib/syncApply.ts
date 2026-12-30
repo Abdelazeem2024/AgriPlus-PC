@@ -64,6 +64,11 @@ function dateOf(op: SyncOp, value: any): string {
 }
 
 function lines(items: any[]) {
+  // PDF16 (٨): بنود جاية نصاً (مش قائمة) كانت بتتحوّل قائمة فاضية صامتاً —
+  // رفض عربي مسمّى، والعملية تفضل في الطابور بدل فاتورة بلا بنود.
+  if (items !== undefined && items !== null && !Array.isArray(items)) {
+    throw new Error('بنود العملية الجاية من الموبايل مش قائمة (جاية نصاً) — لم تُطبَّق العملية ولم يُحفظ شيء. صحّح البنود في الموبايل وأعد الإرسال.');
+  }
   return (Array.isArray(items) ? items : []).map((it) => {
     const quantity = Number(it && it.quantity) || 0;
     const unitPrice = Number(it && it.unitPrice) || 0;
@@ -81,7 +86,9 @@ export function syncInvoiceInput(op: SyncOp): SyncInvoiceInput {
   const p = op.payload || {};
   const items = lines(p.items);
   const subtotal = roundMoney(items.reduce((sum, it) => sum + it.total, 0));
-  const discount = Math.min(Math.max(0, Number(p.discount) || 0), subtotal);
+  // PDF16 (٦): لا قصّ صامت — الخصم يوصل المتجر كما أُرسل، وبوابة المتجر
+  // بتسأل صاحب المحل قبل تقييده بإجمالي البنود (نفس باب الشاشة).
+  const discount = Number(p.discount) || 0;
   const paidAmount = Math.max(0, Number(p.paidAmount) || 0);
   return {
     invoice: {

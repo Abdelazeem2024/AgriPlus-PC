@@ -571,11 +571,16 @@ export default function OpeningInventoryModal(props: Props) {
       appAlert('الصق البيانات من Excel أو CSV أولاً');
       return;
     }
-    const report = parseCsvOrTsvText(pasteText, data.products, data.representatives);
-    setImportReport(report);
-    applyImport(report);
-    setShowPasteBox(false);
-    setPasteText('');
+    try {
+      const report = parseCsvOrTsvText(pasteText, data.products, data.representatives);
+      setImportReport(report);
+      applyImport(report);
+      setShowPasteBox(false);
+      setPasteText('');
+    } catch (err: any) {
+      // PDF16 (٣): سقف صفوف اللصق يظهر بالاسم بدل ما يوقع الشاشة.
+      appAlert(err?.message || 'تعذر قراءة البيانات الملصقة');
+    }
   };
 
   const handleCreateUnmatchedProductsAndAdd = () => submitWrite('handleCreateUnmatchedProductsAndAdd', async write => {
@@ -617,6 +622,17 @@ export default function OpeningInventoryModal(props: Props) {
 
   const handleMergeDuplicates = () => {
     const merged = mergeDuplicateOpeningRows(draft.items);
+    // PDF16 (٣): دمج يعدّي سقف الكمية/قيمة السطر يُرفض والسطور تفضل منفصلة —
+    // نفس تحقق الاعتماد، قبل ما الدمج يلمس المسودة.
+    const mergedValidation = validateOpeningDocument(
+      { ...draft, items: merged }, data.products,
+      { existingDocs: data.openingInventoryDocs, earliestActivityDate: contextState.existingSummary.earliestActivityDate }
+    );
+    const overLimit = mergedValidation.errors.find(e => e.code === 'OVER_LIMIT');
+    if (overLimit) {
+      appAlert(`الدمج اترفض: ${overLimit.message}\nالسطور فضلت منفصلة كما هي — قلّل الكمية أو سيبهم منفصلين.`);
+      return;
+    }
     updateDraftItems(merged);
     setStatusMessage({ type: 'ok', text: `تم دمج البنود المتطابقة — عدد البنود الآن ${merged.length}.` });
   };

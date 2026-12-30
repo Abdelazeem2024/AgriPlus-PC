@@ -93,6 +93,8 @@ export function parseAmount(input: unknown): ParsedAmount {
   // القوسان «(1500)» يعني سالب في المحاسبة، فبيتشالوا قبل القراءة ويرجعوا إشارة.
   const paren = /^\((.*)\)$/.test(trimmed);
   const body = paren ? trimmed.slice(1, -1).trim() : trimmed;
+  // إشارة صريحة جوه القوسين التباس: «(-150)» مش +150 و«(+150)» مش -150 — غير مقروءة.
+  if (paren && (/^[+-]/.test(body) || body === '')) return { value: null, raw };
   // قارئ القيمة المخزَّنة. الحكم مكتوب فوق بعشرين سطر (د٢): الغموض بيرجع `null`، ما بيخمّنش —
   // فـ`1.500` (نقطة + تلات أرقام) غامضة بين 1.5 و1500 وبترجع null، والرسالة بتعرض القراءتين
   // وتسأل. الفاصلة الآلاف صريحة في المال — readMoney('1,500') = 1500 — عشان المحل يعبّر عن
@@ -322,7 +324,15 @@ export function readRate(raw: unknown): RateRead {
   // الفراغ مش «غير مقروء»: قيمته صفر بحكم المتجر («الفراغ لا يُحفظ صفراً»)، والقرار هناك.
   if (text === '') return { value: 0, raw: text, ok: true, decimals: 0 };
 
-  let s = text
+  // XLSX33-19 (تصحيح المراجعة المستقلة): خانة الإدخال ترفض الأقواس كما تقول
+  // رسالتها («اكتب السالب بعلامة ناقص»)، وقارئ المخزَّن وحده يقرأ «(150)» سالبًا
+  // ويرفض الإشارة الصريحة جواها. قبولها هنا كان تراجعًا كسر 11 اختبار خانات.
+  if (/^\(.*\)$/.test(text)) {
+    return { value: null, raw: text, ok: false, reason: 'garbled', decimals: 0 };
+  }
+  const bodyText = text;
+
+  let s = bodyText
     .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
     .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
     .replace(/\u066B/g, '.')

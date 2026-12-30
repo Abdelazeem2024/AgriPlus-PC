@@ -16,6 +16,7 @@ import { formatCurrency, generateId, normalizeArabic, todayLocalDate, roundMoney
 import { readRate, rateProblemMessage } from './amounts';
 import { readOpeningLineCost, openingLineValue } from './lineCost';
 import { readImportDate } from './importDates';
+import { stockDocumentLimitViolation, MAX_LINE_QUANTITY, MAX_LINE_VALUE } from './limits';
 
 // قارئ واحد للمال: التعريفات نفسها في amounts.ts و lineCost.ts، والمستوردين القدامى بيلاقوها هنا.
 import { formatRateReadings } from './amounts';
@@ -368,16 +369,38 @@ export function validateOpeningDocument(
     }
   });
 
+  // PDF16 (٣): سقوف أول المدة زي البيع/الاستلام — كمية/تكلفة/قيمة سطر/إجمالي
+  // المستند أخطاء تمنع الاعتماد، بالرقم والسقف. السطر المجهول التكلفة كميته
+  // محروسة وقيمته لا تُختلق.
+  {
+    const limitItems = (doc.items || []).map((item) => ({
+      productName: item.productName,
+      quantity: item.quantity,
+      unitCost: openingLineValue(item).value ?? undefined
+    }));
+    const limit = stockDocumentLimitViolation({ items: limitItems }, 'مستند بضاعة أول المدة');
+    if (limit) {
+      errors.push({ severity: 'error', code: 'OVER_LIMIT', message: limit.message });
+    }
+  }
+
   const duplicateGroups = Array.from(dupBuckets.entries())
     .filter(([, g]) => g.rowIndices.length > 1)
     .map(([key, g]) => ({ key, ...g }));
 
   for (const dup of duplicateGroups) {
+    // PDF16 (٣): الدمج نفسه ممكن يعدّي السقف (سطرين كل واحد تحت السقف ومجموعهم
+    // فوقه) — التحذير بيقول المجموع وإن الدمج هيترفض، مش «ادمج براحتك».
+    const mergedValue = dup.unitCost == null ? null : dup.totalQty * dup.unitCost;
+    const mergeOverCap = dup.totalQty > MAX_LINE_QUANTITY
+      || (mergedValue !== null && Math.abs(mergedValue) > MAX_LINE_VALUE);
     warnings.push({
       severity: 'warning',
-      code: 'DUPLICATE_ROW',
+      code: mergeOverCap ? 'DUPLICATE_MERGE_OVER_LIMIT' : 'DUPLICATE_ROW',
       productName: dup.productName,
-      message: `تنبيه تكرار محتمل: الصنف "${dup.productName}" مكرر ${dup.rowIndices.length} مرات بنفس التكلفة والمصدر (الأسطر: ${dup.rowIndices.map(i => i + 1).join('، ')}). يمكنك دمجهما أو تركهما منفصلين.`
+      message: mergeOverCap
+        ? `تنبيه تكرار: الصنف "${dup.productName}" مكرر ${dup.rowIndices.length} مرات (الأسطر: ${dup.rowIndices.map(i => i + 1).join('، ')}) ومجموع كميته بعد الدمج ${dup.totalQty}${mergedValue !== null ? ` وقيمته ${Math.round(mergedValue * 100) / 100}` : ''} — الدمج هيعدّي السقف المسموح (كمية ${MAX_LINE_QUANTITY} / قيمة سطر ${MAX_LINE_VALUE}) فهيترفض. سيبهم منفصلين أو قلّل الكمية.`
+        : `تنبيه تكرار محتمل: الصنف "${dup.productName}" مكرر ${dup.rowIndices.length} مرات بنفس التكلفة والمصدر (الأسطر: ${dup.rowIndices.map(i => i + 1).join('، ')}). يمكنك دمجهما أو تركهما منفصلين.`
     });
   }
 
@@ -1106,6 +1129,11 @@ export function buildImportFromRawRows(
   for (const r of representatives) {
     repByNormName.set(normalizeArabic(r.name), r);
   }
+  const productNameNorms = new Set(productByNormName.keys());
+  const repNameNorms = new Set(repByNormName.keys());
+  const knownCompanyNorms = new Set<string>();
+  for (const p of products) if (p.company) knownCompanyNorms.add(normalizeArabic(p.company));
+  for (const r of representatives) if ((r as any).company) knownCompanyNorms.add(normalizeArabic((r as any).company));
 
   const items: OpeningInventoryItem[] = [];
   const unmatchedRows: UnmatchedImportRow[] = [];
@@ -1121,8 +1149,14 @@ export function buildImportFromRawRows(
       if (target) mapped[target] = val;
     }
 
-    const rawName = String(mapped.productName ?? '').trim();
-    const rawCode = String(mapped.productCode ?? '').trim();
+    const rawName = resolveLegacyCsvEscape(
+      decodeCsvFormulaEscape(String(mapped.productName ?? '').trim()),
+      productNameNorms);
+    const rawCode = (() => {
+      const code = decodeCsvFormulaEscape(String(mapped.productCode ?? '').trim());
+      const candidate = legacyCsvEscapeCandidate(code);
+      return candidate && !productById.has(code) && productById.has(candidate) ? candidate : code;
+    })();
     if (!rawName && !rawCode) return;
 
     const qtyRead = readQuantityCell(mapped.quantity);
@@ -1201,10 +1235,13 @@ export function buildImportFromRawRows(
       costUnknown = explicitUnknown;
     }
 
-    const supplierCompany = String(mapped.supplierCompany ?? '').trim() || 'غير محدد';
-    const repRaw = String(mapped.representativeName ?? '').trim() || 'غير محدد';
+    const supplierCompany = resolveLegacyCsvEscape(
+      decodeCsvFormulaEscape(String(mapped.supplierCompany ?? '').trim()), knownCompanyNorms) || 'غير محدد';
+    const repRaw = resolveLegacyCsvEscape(
+      decodeCsvFormulaEscape(String(mapped.representativeName ?? '').trim()),
+      repNameNorms) || 'غير محدد';
     const matchedRep = repRaw !== 'غير محدد' ? repByNormName.get(normalizeArabic(repRaw)) : undefined;
-    const batchNumber = String(mapped.batchNumber ?? '').trim() || undefined;
+    const batchNumber = decodeCsvFormulaEscape(String(mapped.batchNumber ?? '').trim()) || undefined;
     // PC-081 (قرار ١٤ ديسمبر): خلية الصلاحية بتتطبّع هنا — والمستحيل **يرفض الصف** ببيان
     // (رقم الصف + اللي كتبه المستخدم)، مش بيتخزن زي ما هو.
     const expiryRaw = String(mapped.expiryDate ?? '').trim();
@@ -1231,7 +1268,7 @@ export function buildImportFromRawRows(
         });
       }
     }
-    const notes = String(mapped.notes ?? '').trim() || undefined;
+    const notes = decodeCsvFormulaEscape(String(mapped.notes ?? '').trim()) || undefined;
 
     const matchedProduct =
       (rawCode && productById.get(rawCode)) ||
@@ -1242,7 +1279,7 @@ export function buildImportFromRawRows(
       unmatchedRows.push({
         rowNumber,
         rawName: rawName || rawCode,
-        unit: String(mapped.unit ?? '').trim() || 'عبوة',
+        unit: decodeCsvFormulaEscape(String(mapped.unit ?? '').trim()) || 'عبوة',
         quantity: roundQty(qty),
         unitCost: parsedCost == null ? null : parsedCost,
         costUnknown,
@@ -1256,7 +1293,14 @@ export function buildImportFromRawRows(
     }
 
     // R-073: وحدة مختلفة عن وحدة الصنف المسجلة تُرفض بالاسم — لا تحويل صامت للكمية/التكلفة.
-    const importedUnit = String(mapped.unit ?? '').trim();
+    const importedUnit = (() => {
+      const unit = decodeCsvFormulaEscape(String(mapped.unit ?? '').trim());
+      const candidate = legacyCsvEscapeCandidate(unit);
+      return candidate && matchedProduct.unit
+        && normalizeArabic(unit) !== normalizeArabic(matchedProduct.unit)
+        && normalizeArabic(candidate) === normalizeArabic(matchedProduct.unit)
+        ? candidate : unit;
+    })();
     if (importedUnit && matchedProduct.unit && normalizeArabic(importedUnit) !== normalizeArabic(matchedProduct.unit)) {
       invalidRows.push({
         rowNumber,
@@ -1288,7 +1332,7 @@ export function buildImportFromRawRows(
       productId: matchedProduct.id,
       productCode: rawCode || undefined,
       productName: matchedProduct.name,
-      unit: String(mapped.unit ?? '').trim() || matchedProduct.unit || 'عبوة',
+      unit: importedUnit || matchedProduct.unit || 'عبوة',
       quantity: roundQty(qty),
       unitCost: parsedCost == null ? null : parsedCost,
       costUnknown,
@@ -1355,6 +1399,11 @@ export function parseCsvOrTsvText(
     ? firstCols
     : ['اسم الصنف', 'الوحدة', 'الكمية', 'سعر التكلفة', 'الشركة', 'المندوب', 'ملاحظات'];
   const dataLines = hasHeader ? lines.slice(1) : lines;
+  // PDF16 (٣): اللصق كان بلا سقف صفوف (الملف محروس بـ١٠ آلاف واللصق لأ) —
+  // نفس السقف ونفس الرسالة، قبل بناء أي صف.
+  if (dataLines.length > MAX_OPENING_IMPORT_ROWS) {
+    throw new Error(`عدد الصفوف الملصقة (${dataLines.length}) يتجاوز الحد الأقصى المسموح به في المستند الواحد (${MAX_OPENING_IMPORT_ROWS} صف) — قسّم اللصق على مستندين`);
+  }
 
   const rawRows: Record<string, unknown>[] = dataLines.map(line => {
     const cols = splitRow(line);
@@ -1454,10 +1503,54 @@ export async function downloadOpeningTemplateXlsx(products: Product[] = [], hide
   XLSX.writeFile(wb, `نموذج-بضاعة-أول-المدة-${todayLocalDate()}.xlsx`);
 }
 
+
+/** XLSX33-9 (تحقق 1.7.63): خلية CSV تبدأ بـ = + - @ (أو تاب/مسافة/فاصلة
+ * علوية قبلها) يفسرها Excel معادلة — تُهرَّب بعلامة فاصلة علوية + مسافة
+ * صفرية العرض فتظهر نصًا في Excel، والعلامة نفسها غير ملتبسة: الاستيراد
+ * يشيلها ويرجع النص حرفيًا، والاسم الحرفي اللي بيبدأ بفاصلة علوية
+ * («'=مبيد») بيتهرَّب هو كمان فلا يلتبس بالمهرب. الأرقام الحقيقية
+ * (ومنها السالبة) لا تُمس. */
+const CSV_FORMULA_START = /^['\u200B\t\r ]*[=+\-@]/;
+const CSV_ESCAPE_MARKER = "'\u200B";
+export function csvSafeCell(c: unknown): string {
+  if (typeof c === 'number') return String(c);
+  const text = String(c ?? '');
+  const guarded = CSV_FORMULA_START.test(text) && !/^-?\d+(\.\d+)?$/.test(text.trim())
+    ? CSV_ESCAPE_MARKER + text : text;
+  return `"${guarded.replace(/"/g, '""')}"`;
+}
+
+/** فك علامة الهروب بتاعتنا وحدها — أي نص آخر يفضل حرفيًا. */
+export function decodeCsvFormulaEscape(text: string): string {
+  const t = String(text ?? '');
+  if (t.startsWith(CSV_ESCAPE_MARKER) && CSV_FORMULA_START.test(t.slice(CSV_ESCAPE_MARKER.length))) {
+    return t.slice(CSV_ESCAPE_MARKER.length);
+  }
+  // نسخ من Excel: الفاصلة العلوية بتتاكل ويفضل الحرف الصفري وحده.
+  if (t.startsWith('\u200B') && CSV_FORMULA_START.test(t.slice(1))) return t.slice(1);
+  return t;
+}
+
+/** ملفات 1.7.63 القديمة هرَّبت بفاصلة علوية وحدها — فكّها ملتبس مع اسم
+ * حرفي بيبدأ بها، فلا تُفك إلا بالمطابقة: النص الحرفي غير معروف
+ * والمفكوك معروف. عند معرفة الاثنين الحرفي يكسب ولا تخمين. */
+function legacyCsvEscapeCandidate(text: string): string | null {
+  if (!/^'[\t ]*[=+\-@]/.test(text)) return null;
+  const stripped = text.slice(1);
+  if (/^-?\d+(\.\d+)?$/.test(stripped.trim())) return null;
+  return stripped;
+}
+function resolveLegacyCsvEscape(text: string, knownNorms: Set<string>): string {
+  const candidate = legacyCsvEscapeCandidate(text);
+  if (!candidate) return text;
+  if (knownNorms.has(normalizeArabic(text))) return text;
+  return knownNorms.has(normalizeArabic(candidate)) ? candidate : text;
+}
+
 export function downloadOpeningTemplateCsv(products: Product[] = [], hideFinancials = false): void {
   const { headers, rows } = buildOpeningTemplateRows(products, hideFinancials);
   const sample = rows[0];
-  const csv = '\uFEFF' + [headers, sample].map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  const csv = '\uFEFF' + [headers, sample].map(r => r.map(csvSafeCell).join(',')).join('\r\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -1563,7 +1656,7 @@ export function exportOpeningDocToCsv(doc: OpeningInventoryDocument, hideFinanci
     item.notes || ''
   ]);
   const csv = '\uFEFF' + [headers, ...rows]
-    .map(r => r.map(c => `"${String(c ?? '').replace(/"/g, '""')}"`).join(','))
+    .map(r => r.map(csvSafeCell).join(','))
     .join('\r\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);

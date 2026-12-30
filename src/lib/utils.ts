@@ -129,6 +129,39 @@ export function generateInvoiceNumber(): string {
   return `INV-${y}${m}${d}-${r}`;
 }
 
+/**
+ * PDF16 (١٦): الاحتياطي المحلي (متصفح/قاعدة ما ردّتش برقم) كان رقماً عشوائياً —
+ * فواتير اليوم تطلع بلا ترتيب وممكن تصطدم وتتولّد من جديد. نفس قاعدة القاعدة
+ * (`nextInvoiceNumberFromTable`): أعلى لاحقة رقمية مخزَّنة + ١، بنفس بادئة
+ * اليوم وبأربع خانات، وأرقام الموبايل (MOB-) بعدّادها المنفصل لا ترفع العدّاد.
+ */
+export function nextLocalInvoiceNumber(
+  existing: Array<{ number?: unknown } | string> = [],
+  now = new Date()
+): string {
+  const y = now.getFullYear().toString().slice(-2);
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const prefix = `INV-${y}${m}${d}-`;
+  const taken = new Set<string>();
+  let max = 0;
+  for (const row of existing || []) {
+    const number = String(typeof row === 'string' ? row : (row && row.number) || '').trim();
+    if (!number) continue;
+    taken.add(number);
+    if (/^MOB-/i.test(number)) continue;
+    const suffix = Number(number.split('-').pop());
+    if (Number.isFinite(suffix) && suffix > max) max = suffix;
+  }
+  let seq = max + 1;
+  let candidate = `${prefix}${String(seq).padStart(4, '0')}`;
+  while (taken.has(candidate)) {
+    seq += 1;
+    candidate = `${prefix}${String(seq).padStart(4, '0')}`;
+  }
+  return candidate;
+}
+
 export const PRODUCT_CATEGORIES: Record<string, string> = {
   insecticide: 'مبيد حشري',
   fungicide: 'مبيد فطري',

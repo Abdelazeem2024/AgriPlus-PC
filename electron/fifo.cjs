@@ -104,6 +104,7 @@ function parseAmount(input) {
   if (!trimmed) return { value: 0, raw };
   const paren = /^\((.*)\)$/.test(trimmed);
   const body = paren ? trimmed.slice(1, -1).trim() : trimmed;
+  if (paren && (/^[+-]/.test(body) || body === '')) return { value: null, raw };
   const pick = (text) => {
     const many = /^-?\d{1,3}(?:\.\d{3}){2,}$/.exec(text);
     if (many) return Number(text.replace(/\./g, ''));
@@ -341,7 +342,7 @@ function reallocateProductFifo(params) {
       takeFrom(i, true);
     }
     if (out.invId) {
-      const avg = taken > 0 ? roundMoney(costSum / taken) : 0;
+      const avg = taken > 0 ? Math.round((costSum / taken) * 1e10) / 1e10 : 0; // XLSX33-29: متوسط مشتق — دقة تحفظ الإجمالي بالقرش، لا تقريب قرشين
       lineCosts.set(`${out.invId}#${out.lineIndex}`, {
         costAtSale: avg,
         // R-015: عجز جزئي = تكلفة غير مؤكدة للسطر كله، لا «معروفة» بمتوسط الجزء.

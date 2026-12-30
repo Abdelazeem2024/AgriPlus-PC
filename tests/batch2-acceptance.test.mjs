@@ -46,8 +46,8 @@ eq('R-012 كاش محتجز لا يتجاوز المسترد', L.cashKeptOf({ ca
 eq('R-012 بلا إلغاء ولا مسترد لا يُحسب', L.cashKeptOf({ refundAmount: 0, cashNotReturned: 50 }), 0);
 
 // ── N2-02 سقوف بأرقام عربية/فواصل ──
-check('N2-02 «60,000,000» لا تتخطى السقف', !!L.paymentLimitViolation('مبلغ', '60,000,000'));
-check('N2-02 «٦٠٠٠٠٠٠٠» لا تتخطى السقف', !!L.paymentLimitViolation('مبلغ', '٦٠٠٠٠٠٠٠'));
+check('N2-02 «6,000,000,000» لا تتخطى السقف', !!L.paymentLimitViolation('مبلغ', '6,000,000,000'));
+check('N2-02 «٦٠٠٠٠٠٠٠٠٠» لا تتخطى السقف', !!L.paymentLimitViolation('مبلغ', '٦٠٠٠٠٠٠٠٠٠'));
 check('N2-02 مبلغ عادي يمر', !L.paymentLimitViolation('مبلغ', '5000'));
 
 // ── R-008/R-114 متبقي الفاتورة الموحد ──

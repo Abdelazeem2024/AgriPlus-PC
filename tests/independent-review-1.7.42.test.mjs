@@ -134,8 +134,8 @@ near('كاش محتجز بعد تخفيض المسترد لصفر يبقى 100',
 near('وسم مزوّر 9999 محصور بقيمة المستند 50', L.cashKeptOf({ total: 50, refundAmount: 0, cashNotReturned: 9999 }), 50);
 
 // ── 4) حدود/إدخال خاطئ ──
-for (const bad of ['60,000,000', '٦٠٠٠٠٠٠٠', '1e9', 'Infinity', 'NaN', '-5', '٥٠٬٠٠٠٬٠٠١', ' 99999999 ']) {
-  check(`سقف دفع يرفض/يقيّد «${bad}»`, !!L.paymentLimitViolation('مبلغ', bad) || Number(String(bad).replace(/[^0-9.]/g, '')) <= 50000000, JSON.stringify(L.paymentLimitViolation('مبلغ', bad)));
+for (const bad of ['6,000,000,000', '٦٠٠٠٠٠٠٠٠٠', '1e10', 'Infinity', 'NaN', '-5', '٥٬٠٠٠٬٠٠٠٬٠٠١', ' 9999999999 ']) {
+  check(`سقف دفع يرفض/يقيّد «${bad}»`, !!L.paymentLimitViolation('مبلغ', bad) || Number(String(bad).replace(/[^0-9.]/g, '')) <= 1000000000, JSON.stringify(L.paymentLimitViolation('مبلغ', bad)));
 }
 check('مصروف سالب لا يضيف للربح', L.totalExpenses([{ id: 'x', category: 'نقل', amount: -100, date: '2026-12-01' }]).total <= 0);
 check('مصروف غير مقروء يُعدّ ولا يُجمع', (() => { const t = L.totalExpenses([{ id: 'x', category: 'ن', amount: 'abc', date: '2026-12-01' }]); return t.total === 0 && t.unreadable === 1; })());

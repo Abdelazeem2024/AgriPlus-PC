@@ -182,8 +182,18 @@ function validateOp(database, op) {
     if (!row) return { ok: false, reason: entity + '_not_found', message: 'الصف مش موجود على الكمبيوتر' };
     const incoming = payload.fields && typeof payload.fields === 'object' ? payload.fields : {};
     const fields = {};
+    // ملاحظة قبل التسليم (٣٠ ديسمبر): الموبايل بيبعت صف الصنف كله أحياناً،
+    // فبييجي currentStock مختلف (رصيده هو) مع حقل مشروع (سعر بيع). رفض
+    // العملية كلها كان بيعلّقها في الطابور للأبد والسعر ما يوصلش. حقول
+    // الصدى المحمية (رصيد/معرّف/تواريخ) تُنزع ولا تُكتب أبداً، والمشروع
+    // يتطبق. الحقل المحمي **وحده** يفضل مرفوضاً بالاسم — مفيش تعديل أصلاً.
+    const echoFields = entity === 'product'
+      ? ['currentStock', 'id', 'createdAt', 'updatedAt']
+      : ['id', 'createdAt', 'updatedAt'];
+    const hasAllowed = Object.keys(incoming).some((k) => store.UPDATE_FIELDS[entity].includes(k));
     for (const [key, value] of Object.entries(incoming)) {
       if (!store.UPDATE_FIELDS[entity].includes(key)) {
+        if (hasAllowed && echoFields.includes(key)) continue;
         return { ok: false, reason: 'field_not_allowed', message: 'حقل غير مسموح في التعديل: ' + key };
       }
       if (['salePrice', 'purchasePrice', 'minStock'].includes(key)) {

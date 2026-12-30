@@ -100,6 +100,7 @@ export default function Reports() {
   const [logLoading, setLogLoading] = useState(false);
   const [movementPageRows, setMovementPageRows] = useState<any[]>([]);
   const [movementTotalCount, setMovementTotalCount] = useState(0);
+  const [movementFromDb, setMovementFromDb] = useState(false);
   const [auditPageRows, setAuditPageRows] = useState<any[]>([]);
   const [auditTotalCount, setAuditTotalCount] = useState(0);
   const [auditFromDb, setAuditFromDb] = useState(false);
@@ -128,21 +129,25 @@ export default function Reports() {
           if (res?.success && Array.isArray(res.rows)) {
             setMovementPageRows(res.rows);
             setMovementTotalCount(Number(res.totalCount ?? res.rows.length));
+            setMovementFromDb(true);
           } else {
             const ordered = filteredMovements.slice().reverse();
             setMovementPageRows(ordered.slice(logPage * PAGE_SIZE, (logPage + 1) * PAGE_SIZE));
             setMovementTotalCount(ordered.length);
+            setMovementFromDb(false);
           }
         }).catch(() => {
           if (cancelled) return;
           const ordered = filteredMovements.slice().reverse();
           setMovementPageRows(ordered.slice(logPage * PAGE_SIZE, (logPage + 1) * PAGE_SIZE));
           setMovementTotalCount(ordered.length);
+          setMovementFromDb(false);
         }).finally(() => { if (!cancelled) setLogLoading(false); });
       } else {
         const ordered = filteredMovements.slice().reverse();
         setMovementPageRows(ordered.slice(logPage * PAGE_SIZE, (logPage + 1) * PAGE_SIZE));
         setMovementTotalCount(ordered.length);
+        setMovementFromDb(false);
       }
     } else if (activeLogTab === 'audit') {
       const api = window.electronAPI;
@@ -1047,7 +1052,11 @@ export default function Reports() {
 
         <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
           <h3 className="font-bold flex items-center gap-2"><FileText className="w-5 h-5 text-secondary" /> حركة المخزون</h3>
-          <p className="text-xs text-slate-500">{filteredMovements.length} حركة (والمؤرشف في القاعدة)</p>
+          <p className="text-xs text-slate-500" data-movement-count-label="1">
+            المحمّل في الشاشة ضمن الفترة: {filteredMovements.length} حركة
+            {' · '}إجمالي الكتاب: {(data as any).stockMovementsTotal ?? data.stockMovements.length} حركة
+            {(data as any).stockMovementsTruncated ? ' (الشاشة تحمل آخر 10,000 — العدد المحمّل مقطوع، والإجمالي من القاعدة)' : ''}
+          </p>
           <div className="flex gap-2">
             <button onClick={exportMovementsExcel} className="flex-1 flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 py-2 rounded-xl text-sm">
               Excel
@@ -1261,7 +1270,9 @@ export default function Reports() {
           <div className="flex items-center justify-between flex-wrap gap-2">
             <h3 className="font-bold flex items-center gap-2">
               <History className="w-4 h-4 text-secondary" />
-              سجل حركة المخزون الكامل ({movementTotalCount})
+              سجل حركة المخزون — إجمالي الفترة: {movementTotalCount} حركة
+              {' '}({movementFromDb ? 'من قاعدة البيانات' : 'من المحمّل في الشاشة'})
+              {' · '}إجمالي الكتاب: {(data as any).stockMovementsTotal ?? data.stockMovements.length} حركة
             </h3>
             <button
               type="button"

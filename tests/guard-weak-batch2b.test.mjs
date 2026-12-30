@@ -93,12 +93,12 @@ check("default-src 'self'", /default-src 'self'/.test(csp), csp);
 check("object-src 'none'", /object-src 'none'/.test(csp), csp);
 check("frame-ancestors 'none'", /frame-ancestors 'none'/.test(csp), csp);
 const lim = await lib('src/lib/limits.ts', 'lim');
-const bigInv = lim.invoiceLimitViolation({ items: [{ quantity: 1, unitPrice: 1, total: 1 }], subtotal: 1, discount: 0, total: 60_000_000 });
-check('فاتورة ٦٠ مليون مرفوضة بحد أقصى', !!bigInv && typeof bigInv.message === 'string', JSON.stringify(bigInv).slice(0, 120));
+const bigInv = lim.invoiceLimitViolation({ items: [{ quantity: 1, unitPrice: 1, total: 1 }], subtotal: 1, discount: 0, total: 6_000_000_000 });
+check('فاتورة ٦ مليارات مرفوضة بحد أقصى', !!bigInv && typeof bigInv.message === 'string', JSON.stringify(bigInv).slice(0, 120));
 const okInv = lim.invoiceLimitViolation({ items: [{ quantity: 1, unitPrice: 300, total: 300 }], subtotal: 300, discount: 0, total: 300 });
 check('وفاتورة عادية بتعدي', okInv === null || okInv === undefined, JSON.stringify(okInv));
-const bigPay = lim.paymentLimitViolation('تحصيل', 90_000_000);
-check('تحصيل ٩٠ مليون مرفوض', !!bigPay, JSON.stringify(bigPay));
+const bigPay = lim.paymentLimitViolation('تحصيل', 9_000_000_000);
+check('تحصيل ٩ مليارات مرفوض', !!bigPay, JSON.stringify(bigPay));
 
 console.log(`\nالنتيجة: ${fails === 0 ? 'كل الفحوص نجحت · ٠ فاشل' : 'فيه ' + fails + ' فاشل'}`);
 process.exit(fails ? 1 : 0);

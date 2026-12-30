@@ -80,8 +80,19 @@ function assertZipEntryCount(entries) {
   }
 }
 
+
+/** XLSX33-21: اسم مكرر داخل الأرشيف — آخر نسخة كانت تكسب والأولى تضيع صامتًا. */
+function assertNoDuplicateZipNames(names) {
+  const seen = new Set();
+  for (const name of names) {
+    if (seen.has(name)) throw new Error(`الأرشيف فيه ملف مكرر بنفس الاسم «${name}» — اترفض بدل ما نسخة تلغي التانية بصمت.`);
+    seen.add(name);
+  }
+}
+
 function buildZipBuffer(entries) {
   assertZipEntryCount(entries);
+  assertNoDuplicateZipNames(entries.map((e) => sanitizeZipEntryName(e.name)));
   const localParts = [];
   const centralParts = [];
   let offset = 0;
@@ -227,6 +238,7 @@ async function deflateFileTo(srcPath, destPath) {
  */
 async function writeZipFileStreaming(filePath, entries, opts = {}) {
   assertZipEntryCount(entries);
+  assertNoDuplicateZipNames(entries.map((e) => sanitizeZipEntryName(e.name)));
   const tmpDir = opts.tmpDir || path.dirname(filePath);
   const { dosTime, dosDate } = dosDateTime();
   const fd = fs.openSync(filePath, 'w');
@@ -449,6 +461,7 @@ function parseZipDirectory(buf) {
     entries.push({ safeName, method, expectedCrc, compSize, uncompSize, dataStart });
   }
 
+  assertNoDuplicateZipNames(entries.map((e) => e.safeName));
   return { entries, totalUncompressed };
 }
 
@@ -516,6 +529,7 @@ function inflateZipEntries(buf, dir, maxUncompressedTotalBytes, opts = {}) {
   }
   const out = new Map();
   let used = 0;
+  assertNoDuplicateZipNames(dir.entries.map((e) => e.safeName));
   for (const entry of dir.entries) {
     const data = inflateZipEntry(buf, entry, maxUncompressedTotalBytes - used, opts);
     used += data.length;
@@ -676,7 +690,8 @@ function parseZipDirectoryFromFile(srcPath) {
       if (dataStart + compSize > size) throw new Error(`بيانات الملف "${safeName}" مقطوعة أو ناقصة`);
       entries.push({ safeName, method, expectedCrc, compSize, uncompSize, dataStart });
     }
-    return { entries, totalUncompressed };
+    assertNoDuplicateZipNames(entries.map((e) => e.safeName));
+  return { entries, totalUncompressed };
   } finally {
     fs.closeSync(fd);
   }
@@ -897,6 +912,7 @@ module.exports = {
   readOwnArchive,
   HARD_CEILING_BYTES,
   parseZipDirectory,
+  assertNoDuplicateZipNames,
   parseZipDirectoryFromFile,
   DEFAULT_MAX_UNCOMPRESSED_TOTAL
 };

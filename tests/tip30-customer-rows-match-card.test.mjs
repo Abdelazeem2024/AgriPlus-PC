@@ -68,9 +68,12 @@ function parity(name, invoices, returns) {
   ];
   const { s, rows } = parity('مرتجع مجهول', invoices, returns);
 
-  test('مرتجع مجهول: البطاقة ٥٠٠٫٠٠ والصف ٥٠٠٫٠٠ — مفيش فرق ٢٠٠', () => {
-    assert.equal(s.netProfit, 500);
+  // PDF16 (٧): الفاتورة والمرتجع هنا بلا بنود وإجماليهما غير صفر، فتكلفتهما
+  // «غير معروف» والمؤكد صفر — الخام لسه ٥٠٠ والصف = البطاقة في الاتنين.
+  test('مرتجع مجهول: المؤكد صفر في البطاقة والصف، والخام ٥٠٠ — مفيش فرق ٢٠٠', () => {
+    assert.equal(s.netProfit, 0);
     assert.equal(rows.length, 1);
+    assert.equal(rows[0].knownProfit, 0);
     assert.equal(rows[0].profit, 500);
     assert.equal(rows[0].returns, 500);
   });
@@ -81,7 +84,7 @@ function parity(name, invoices, returns) {
 
   test('مرتجع مجهول: تكلفته (٢٠٠) مش داخلة ربح العميل بأي إشارة', () => {
     assert.equal(M.getReturnCost(returns[1], products).cost, 200);
-    assert.equal(rows[0].knownProfit, 500);
+    assert.equal(rows[0].knownProfit, 0); // PDF16 (٧): بلا بنود = مجهول، المؤكد صفر
   });
 }
 

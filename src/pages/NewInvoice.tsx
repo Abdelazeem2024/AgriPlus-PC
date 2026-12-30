@@ -410,6 +410,11 @@ export default function NewInvoice() {
           <div className="space-y-2">
             <NumberInput value={discount} min={0} step={0.01} onChange={setDiscount} onRawText={setDiscountRaw} showStored
               placeholder="الخصم (إن وجد)" className="w-40 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
+            {discount > subtotal && (
+              <p className="text-xs font-bold text-amber-700 dark:text-amber-300" data-discount-over-subtotal="1">
+                الخصم {formatCurrency(discount, currency)} أكبر من إجمالي البنود {formatCurrency(subtotal, currency)} — عند الحفظ هيتطلب تأكيد تقييده إلى {formatCurrency(subtotal, currency)} والإجمالي صفر.
+              </p>
+            )}
             <NumberInput value={paidNow} min={0} step={0.01} onChange={setPaidNow} onRawText={setPaidNowRaw} showStored
               placeholder="المبلغ المسدد من العميل الآن" className="w-56 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none block" />
             {/* PC-047: يوم الدفع خانة صريحة — دفعة حصلت أمس/الشهر الماضي ما تتسجلش بتاريخ النهارده. */}

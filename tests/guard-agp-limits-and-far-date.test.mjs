@@ -74,8 +74,8 @@ const over = await tryInv(inv(1, 1000000001, 1000000001));
 eq('3) unit price 1,000,000,001 rejected', over.ok, false);
 eq('4) message names the field', /سعر وحدة/.test(over.msg), true);
 
-const bigQty = await tryInv(inv(1000001, 1, 1000001));
-eq('5) quantity 1,000,001 rejected', bigQty.ok, false);
+const bigQty = await tryInv(inv(10000001, 1, 10000001));
+eq('5) quantity 10,000,001 rejected', bigQty.ok, false);
 eq('6) message names quantity', /كمية/.test(bigQty.msg), true);
 
 const farDate = await tryInv(inv(1, 200, 200, '2099-01-01'));
@@ -88,16 +88,16 @@ eq('9) normal invoice accepted', okLine.ok, true);
 
 alerts.length = 0;
 let colOk = null;
-await act(async () => { colOk = await api.addCollection({ customerId: 'c1', customerName: 'أحمد', amount: 60000000, date: '2026-12-12', notes: '' }); });
+await act(async () => { colOk = await api.addCollection({ customerId: 'c1', customerName: 'أحمد', amount: 6000000000, date: '2026-12-12', notes: '' }); });
 await new Promise((r) => setTimeout(r, 250));
-console.log('  collection 60M:', JSON.stringify({ colOk, msg: alerts.join(' ').slice(0, 120) }));
-eq('10) collection 60M rejected', colOk, false);
+console.log('  collection 6B:', JSON.stringify({ colOk, msg: alerts.join(' ').slice(0, 120) }));
+eq('10) collection 6B rejected', colOk, false);
 
 alerts.length = 0;
 let payOk = null;
-await act(async () => { payOk = await api.addPayment({ representativeId: 'r1', representativeName: 'مندوب', amount: 60000000, date: '2026-12-12', notes: '' }); });
+await act(async () => { payOk = await api.addPayment({ representativeId: 'r1', representativeName: 'مندوب', amount: 6000000000, date: '2026-12-12', notes: '' }); });
 await new Promise((r) => setTimeout(r, 250));
-eq('11) rep payment 60M rejected', payOk, false);
+eq('11) rep payment 6B rejected', payOk, false);
 
 console.log('summary: ' + pass + ' ok / ' + fail + ' fail');
 process.exit(fail === 0 ? 0 : 1);

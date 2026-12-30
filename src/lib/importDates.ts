@@ -178,7 +178,11 @@ export function prepareImportedData(
 export function futureDatesWarning(report: ImportDateReport): string {
   const lines = report.future.slice(0, 8).map((f) => `${f.label} ${f.id} (${f.raw} ⇒ ${f.value})`);
   const more = report.future.length > 8 ? ' …' : '';
-  return `التاريخ في المستقبل: ${report.future.length} سطر (${lines.join(' · ')}${more}) — أكّد إن التواريخ دي صح قبل الحفظ.`;
+  // PDF16 (٩): العدد مقسوماً على أنواع المستندات، مش رقماً واحداً بلا تفصيل.
+  const byLabel = new Map<string, number>();
+  for (const f of report.future) byLabel.set(f.label, (byLabel.get(f.label) || 0) + 1);
+  const buckets = [...byLabel.entries()].map(([label, n]) => `${label}: ${n}`).join(' · ');
+  return `التاريخ في المستقبل: ${report.future.length} مستند (${buckets}) — ${lines.join(' · ')}${more} — أكّد إن التواريخ دي صح قبل الحفظ.`;
 }
 
 /** نص الصفوف المستحيلة — الاستيراد بيمنعها وبيسمّيها. */
