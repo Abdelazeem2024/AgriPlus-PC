@@ -6,10 +6,11 @@ import type {
   OpeningInventoryDocument, OpeningInventoryAdjustment, Expense, CustomerSettlement
 } from '../types';
 import { generateId } from '../lib/utils';
-import { reallocateProductFifo } from '../lib/accounting';
+import { reallocateProductFifo, mergeReallocatedLineCost, isOpeningDocApproved } from '../lib/accounting';
 import { liveReturns } from '../lib/returnCancel';
 import { repairLayerData } from '../lib/layerRepair';
 import { appConfirm } from '../lib/dialogs';
+import { registerFlush } from '../lib/flushGate';
 // تعريف «دائم» الواحد: نفس الملف اللي المحرّك بيقراه (electron/licenseTypes.json).
 import licenseTypes from '../../electron/licenseTypes.json';
 
@@ -591,6 +592,10 @@ export interface SaveResult {
   removal?: Record<string, number>;
   /** AG-P2-N2: سطر التدقيق كما كتبته القاعدة داخل المعاملة نفسها — يعود للشاشة كما هو. */
   auditRow?: { id: string; action: string; entity: string; entityId: string; details: string; timestamp: string };
+  /** نسخة/نافذة تانية حفظت بعد تحميل الشاشة دي — الحفظ اترفض ولم يُكتب شيء. */
+  staleRevision?: boolean;
+  /** رقم مراجعة القرص بعد الحفظ الناجح — الشاشة تتبناه فلا تعتمد على استثناء نفس الكاتب. */
+  writeRevision?: number;
 }
 
 export interface SaveOptions {
@@ -701,6 +706,11 @@ function buildDeltaPayload(data: AppData): any | null {
       if (rowChangedShallow(prev, row)) upsert.push(row);
     }
     const deleteIds: string[] = [];
+    // التدقيق وحده append-only: غيابه من الشاشة (نافذة 500) ليس حذفًا أبدًا.
+    // حركات المخزون: خط الأساس هو نافذة التحميل نفسها، فغياب حركة كانت فيه
+    // حذف صريح من المتجر (تعديل/حذف مرتجع يستبدل حركاته) — كان يُبتلع هنا
+    // فتبقى الحركة القديمة والجديدة معًا لمستند واحد (مرتجع 4←2: حركتان).
+    // القاعدة تتحقق أن كل حركة محذوفة تخص مستندًا ملموسًا في نفس الحفظ.
     if (t !== 'auditLogs') {
       for (const r of before) {
         const id = String(r && r.id);
@@ -728,10 +738,12 @@ function asSavePayload(data: AppData): any {
   return buildDeltaPayload(data) || asReplaceSnapshot(data);
 }
 
-function asReplaceSnapshot(data: AppData): AppData & { __replaceTables: string[]; __writerId?: string } {
+function asReplaceSnapshot(data: AppData): AppData & { __replaceTables: string[]; __writerId?: string; __loadRevision?: number } {
   // AG-P2-M10: هوية كاتب مستقلة لكل نافذة/سياق. بها تفرّق القاعدة بين «نفس الشاشة بتحفظ تاني»
   // و«شاشة تانية محمّلة من قبل تعديل أحدث» — الرمز نفسه بيتبعت مع كل حفظ.
-  return { ...data, __replaceTables: [...REPLACEABLE_TABLES], __writerId: WRITER_ID };
+  // رقم المراجعة يسافر في الحفظ الكامل كما في التفاضلي: غيابه هنا كان بابًا
+  // خلفيًا تكتب منه نسخة قديمة فوق الأحدث بلا إشعار.
+  return { ...data, __replaceTables: [...REPLACEABLE_TABLES], __writerId: WRITER_ID, __loadRevision: (data as any).__loadRevision };
 }
 
 function settlePendingSave(result: SaveResult, upToGen: number = Number.POSITIVE_INFINITY): void {
@@ -800,12 +812,16 @@ async function runQueuedSave(): Promise<void> {
         settlePendingSave({
           success: false,
           error: msg,
+          ...(res.staleRevision ? { staleRevision: true } : {}),
           ...(res.needsDestructiveConfirmation
             ? { needsDestructiveConfirmation: true, removal: (res.removal && typeof res.removal === 'object') ? res.removal : {} }
             : {})
         }, genAtStart);
       } else {
         if (saveErrorListener) saveErrorListener(null);
+        // تبنّي رقم مراجعة القرص الجديد: الحفظ الجاي بيقارن برقم محدّث،
+        // فأي كتابة من نسخة تانية بعده تترفض مسمّاة بدل ما تعدّي باستثناء الكاتب.
+        if (Number.isFinite(Number(res?.writeRevision))) (snapshot as any).__loadRevision = Number(res.writeRevision);
         // لا نرجع بالذاكرة لورا لو وصل أحدث أثناء الطيران.
         if (saveGeneration === genAtStart) { memoryCache = snapshot; confirmedBaseline = snapshot; registerInvoiceItemsData(snapshot); }
         if (pendingCache === snapshot) pendingCache = null;
@@ -816,6 +832,7 @@ async function runQueuedSave(): Promise<void> {
         const auditRow = res && res.auditRow && typeof res.auditRow === 'object' ? res.auditRow : null;
         settlePendingSave({
           success: true,
+          ...(Number.isFinite(Number(res?.writeRevision)) ? { writeRevision: Number(res.writeRevision) } : {}),
           ...(warnings.length > 0 ? { warnings } : {}),
           ...(changedInvoices.length > 0 ? { changedInvoices } : {}),
           ...(auditRow ? { auditRow } : {})
@@ -865,10 +882,12 @@ export function registerMutationDrain(fn: (() => Promise<unknown>) | null): void
   mutationDrain = fn;
 }
 
+registerFlush(() => flushToSqlite());
+
 /** Force immediate SQLite flush and verify transactional result */
-export async function flushToSqlite(explicitData?: AppData): Promise<{ success: boolean; error?: string; drained?: boolean }> {
+export async function flushToSqlite(explicitData?: AppData): Promise<{ success: boolean; error?: string; drained?: boolean; safeMode?: boolean }> {
   if (isElectron() && sqliteLoadState !== 'ready') {
-    const notReady = { success: false, error: sqliteLoadError || 'قاعدة البيانات غير جاهزة للحفظ' };
+    const notReady = { success: false, drained: false, error: sqliteLoadError || 'قاعدة البيانات غير جاهزة للحفظ' };
     settlePendingSave(notReady);
     return notReady;
   }
@@ -912,6 +931,24 @@ export async function flushToSqlite(explicitData?: AppData): Promise<{ success: 
   }
   // SIM-ADV-01: لا نكتب فوق حفظ طائر ولا نقرأ pendingCache قبل حسمه.
   if (saveInFlight) { try { await saveInFlight; } catch { /* نتيجته وصلت لمنتظريه */ } }
+  // الوضع الآمن: الشاشات فارغة عمداً والقاعدة نفسها مصدر التصدير/النسخ/
+  // الأرشفة. كتابة الحمولة الفارغة مرفوضة في القاعدة بحق، فباب النجاة
+  // (نسخة/تصدير/أرشفة من القاعدة) كان يُرفض عند المزامنة قبل أن يبدأ.
+  // المزامنة هنا لا كتابة لها: نجاحها = الطابور فرغ ولا تغيير معلّق يختلف
+  // عن حالة الوضع الآمن المحمّلة. أي تغيير معلّق مختلف يُرفض مسمّى —
+  // الحفظ مقفول، فلا يُدّعى أنه وصل القاعدة. الحفظ الصريح (explicitData)
+  // محاولة كتابة حقيقية ويبقى على رفض القاعدة كما هو.
+  if (!explicitData && (memoryCache as any)?.safeMode) {
+    if (pendingCache && pendingCache !== memoryCache) {
+      const err = 'البرنامج في الوضع الآمن وفيه تغيير معلّق لم يُحفظ — الحفظ مقفول في الوضع الآمن، فالتغيير ده مش في قاعدة البيانات.';
+      if (saveErrorListener) saveErrorListener(err);
+      settlePendingSave({ success: false, error: err });
+      return { success: false, error: err, drained, safeMode: true };
+    }
+    if (drained) { try { clearUnsavedMarker(); } catch { /* ignore */ } }
+    settlePendingSave({ success: true });
+    return { success: true, drained, safeMode: true };
+  }
   // AG-P2-N1 (الإغلاق): كان الفلاش يكتب `memoryCache` وحدها، والحمولة المنتظرة في `pendingCache`.
   // فإغلاق البرنامج داخل نافذة التأجيل يُسقط الحركة الأخيرة — وسطر تدقيقها معها. الآن تُكتب
   // المنتظرة إن وُجدت، فهي الأحدث، ولا يُغلق البرنامج على تغيير لم يُحفظ.
@@ -926,10 +963,11 @@ export async function flushToSqlite(explicitData?: AppData): Promise<{ success: 
     if (res && res.success === false) {
       const err = res.error || 'فشل الحفظ في قاعدة البيانات';
       if (saveErrorListener) saveErrorListener(err);
-      settlePendingSave({ success: false, error: err });
-      return { success: false, error: err };
+      settlePendingSave({ success: false, error: err, ...(res.staleRevision ? { staleRevision: true } : {}) });
+      return { success: false, error: err, drained, safeMode: res.safeMode === true };
     }
     if (saveErrorListener) saveErrorListener(null);
+    if (Number.isFinite(Number(res?.writeRevision))) (flushPayload as any).__loadRevision = Number(res.writeRevision);
     memoryCache = flushPayload;
     confirmedBaseline = flushPayload;
     registerInvoiceItemsData(flushPayload);
@@ -942,7 +980,7 @@ export async function flushToSqlite(explicitData?: AppData): Promise<{ success: 
     const err = e?.message || 'فشل الاتصال بقاعدة البيانات';
     if (saveErrorListener) saveErrorListener(err);
     settlePendingSave({ success: false, error: err });
-    return { success: false, error: err };
+    return { success: false, error: err, drained };
   }
 }
 
@@ -1015,27 +1053,1444 @@ function writeAuditRow(action: string, entity: string, entityId: string, details
   saveData(data);
 }
 
-export function exportToJSON(mode: 'full' | 'sanitized' = 'full'): string {
+// صنف الأسماء السرية نفسه في electron/db.cjs (isSecretNamedKey) — مسار
+// الواجهة الاحتياطي لا يستورد cjs، فالمنطق مكرر هنا حرفيًا بمعناه:
+// pin/seed في أي موضع إلا سماح بريء، code بسياق تفعيل/إقران/تحقق،
+// وauth/authorization/jwt/keystore قائمة بذاتها. أي تعديل هناك يُنقل هنا.
+const SECRET_KEY_ALLOWLIST = new Set([
+  'author', 'authorname', 'authorid', 'authorphone', 'authority',
+  'authenticity', 'secretary', 'secretaryname', 'secretaryphone',
+  'secretarial', 'seedvariety', 'seedvarieties', 'seedtype', 'seedname',
+  'seedquantity', 'seedstock', 'seedunit', 'seedcategory', 'seedsupplier',
+  'seedcompany', 'pinlocation', 'locationpin', 'mappin', 'pinlatitude',
+  'pinlongitude', 'pincoordinate', 'pincoordinates', 'publickey',
+  'publickeyid', 'publickeyfingerprint', 'peerpublickey', 'publickeypem',
+  'peerpublickeypem', 'shipping', 'seedling', 'seedlings', 'linseed',
+  'cottonseed', 'flaxseed', 'rapeseed', 'sunflowerseed', 'spin', 'pinned',
+  'spin', 'pinned', 'pinning', 'fingerprintreader',
+  'fingerprintreaders', 'fingerprintscanner', 'fingerprintscanners',
+  'fingerprintsensor', 'fingerprintsensors', 'fingerprintrecognition',
+  'fingerprintlock', 'fingerprintmodule',
+  'costunknown', 'costknownzero', 'costestimated', 'unknowncostcount',
+  'pagemargin', 'marginnote', 'marginnotes', 'marginoferror',
+  'gainweight', 'weightgain', 'markuplanguage', 'tradename',
+  'dealername', 'distributorname', 'factoryname', 'importdate',
+  'exchangerate', 'interestrate', 'taxrate', 'incometax',
+  'incomestatement', 'incometaxes', 'incomestatements',
+  'pagemargins', 'gainweights', 'weightgains', 'markuplanguages',
+  'tradenames', 'dealernames', 'distributornames', 'factorynames',
+  'importdates',
+  'surplusstock', 'surplusstocks', 'surplusquantity',
+  'surplusquantities', 'cropyield', 'cropyields', 'yieldquantity',
+  'commissionmeeting', 'commissioncommittee', 'markoncalendar',
+  'surplusinventory', 'surplusinventories', 'surplusitem',
+  'surplusitems', 'surplusstockcount', 'surplusstockcounts',
+  'markonwall', 'markonwalls', 'markoncalendars',
+  'bottomlinepage', 'bottomlinepages', 'schoolincome',
+  'schoolincomes', 'incomeschool',
+  'fingerprintpainting', 'fingerprintpaintings', 'fingerprintart',
+  'fingerprintartwork', 'fingerprintartworks', 'fingerprintartist',
+  'fingerprintartists', 'commissioner', 'commissioners',
+  'commissioning', 'commissioned', 'decommission', 'decommissions',
+  'decommissioning', 'decommissioned', 'salaryman',
+  'bonustrack', 'bonustracks'
+]);
+
+// طيّ يونيكود جذري قبل الحكم (مرآتان): رياضي/محاط/مربّع/كامل العرض
+// عبر NFKC، وسالب محاط ومؤشرات إقليمية بمداها، ومثيلات سيريلية/
+// يونانية/حروف صغيرة معدّلة بخريطتها — فلا يفلت عنوان بتغيير رسمه
+// وحده (𝐩𝐫𝐨𝐟𝐢𝐭/ⓟⓡⓞⓕⓘⓣ/🅟🅡🅞🅕🅘🅣/сost/pрofit/рrofit/
+// ⲣrofit/prօfit/Ꭼarning/prófit/p\u0301rofit/ᶜost/🅿rofit):
+// أرمني/قبطي/شيروكي/IPA/علامات تشكيل مركّبة/مربّع سالب كلها تُطوى.
+const SANITIZED_HOMOGLYPH: Record<string, string> = {
+  '\u0430': 'a', '\u0435': 'e', '\u043E': 'o', '\u0440': 'p',
+  '\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u043A': 'k',
+  '\u043C': 'm', '\u043D': 'h', '\u0442': 't', '\u0432': 'b',
+  '\u0456': 'i', '\u0458': 'j', '\u0455': 's', '\u04BB': 'h',
+  '\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041A': 'K',
+  '\u041C': 'M', '\u041D': 'H', '\u041E': 'O', '\u0420': 'P',
+  '\u0421': 'C', '\u0422': 'T', '\u0425': 'X', '\u0406': 'I',
+  '\u0408': 'J', '\u0405': 'S',
+  '\u03B1': 'a', '\u03B5': 'e', '\u03BF': 'o', '\u03C1': 'p',
+  '\u03C4': 't', '\u03C5': 'u', '\u03C7': 'x', '\u03BD': 'v',
+  '\u03B9': 'i', '\u03BA': 'k', '\u03C9': 'w',
+  '\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0397': 'H',
+  '\u0399': 'I', '\u039A': 'K', '\u039C': 'M', '\u039D': 'N',
+  '\u039F': 'O', '\u03A1': 'P', '\u03A4': 'T', '\u03A7': 'X',
+  '\u0396': 'Z',
+  '\u1D00': 'a', '\u0299': 'b', '\u1D04': 'c', '\u1D05': 'd',
+  '\u1D07': 'e', '\uA730': 'f', '\u0262': 'g', '\u029C': 'h',
+  '\u026A': 'i', '\u1D0A': 'j', '\u1D0B': 'k', '\u029F': 'l',
+  '\u1D0D': 'm', '\u0274': 'n', '\u1D0F': 'o', '\u1D18': 'p',
+  '\uA7AF': 'q', '\u0280': 'r', '\uA731': 's', '\u1D1B': 't',
+  '\u1D1C': 'u', '\u1D20': 'v', '\u1D21': 'w', '\u028F': 'y',
+  '\u1D22': 'z',
+  '\u1D43': 'a', '\u1D47': 'b', '\u1D9C': 'c', '\u1D48': 'd',
+  '\u1D49': 'e', '\u1DA0': 'f', '\u1D4D': 'g', '\u02B0': 'h',
+  '\u2071': 'i', '\u02B2': 'j', '\u1D4F': 'k', '\u02E1': 'l',
+  '\u1D50': 'm', '\u207F': 'n', '\u1D52': 'o', '\u1D56': 'p',
+  '\u02B3': 'r', '\u02E2': 's', '\u1D57': 't', '\u1D58': 'u',
+  '\u1D5B': 'v', '\u02B7': 'w', '\u02E3': 'x', '\u02B8': 'y',
+  '\u1DBB': 'z',
+  '\u00C6': 'AE',   '\u00D0': 'D',   '\u00D8': 'O',   '\u00DE': 'P',
+  '\u00DF': 'ss',   '\u00E6': 'ae',   '\u00F0': 'd',   '\u00F8': 'o',
+  '\u00FE': 'p',   '\u0110': 'D',   '\u0111': 'd',   '\u0126': 'H',
+  '\u0127': 'h',   '\u0131': 'i',   '\u0141': 'L',   '\u0142': 'l',
+  '\u014A': 'N',   '\u014B': 'n',   '\u0152': 'OE',   '\u0153': 'oe',
+  '\u017F': 's',   '\u0180': 'b',   '\u0181': 'B',   '\u0183': 'b',
+  '\u0186': 'O',   '\u0187': 'C',   '\u0188': 'c',   '\u0189': 'D',
+  '\u018A': 'D',   '\u018C': 'd',   '\u018E': 'E',   '\u018F': 'E',
+  '\u0190': 'E',   '\u0191': 'F',   '\u0192': 'f',   '\u0193': 'G',
+  '\u0194': 'Y',   '\u0196': 'I',   '\u0197': 'I',   '\u0198': 'K',
+  '\u0199': 'k',   '\u019A': 'l',   '\u019C': 'M',   '\u019D': 'N',
+  '\u019E': 'n',   '\u019F': 'O',   '\u01A0': 'O',   '\u01A1': 'o',
+  '\u01A4': 'P',   '\u01A5': 'p',   '\u01A7': 'S',   '\u01A8': 's',
+  '\u01A9': 'S',   '\u01AB': 't',   '\u01AC': 'T',   '\u01AD': 't',
+  '\u01AE': 'T',   '\u01AF': 'U',   '\u01B0': 'u',   '\u01B1': 'U',
+  '\u01B2': 'V',   '\u01B3': 'Y',   '\u01B4': 'y',   '\u01B5': 'Z',
+  '\u01B6': 'z',   '\u01B7': 'Z',   '\u01BC': 'P',   '\u01BD': 'p',
+  '\u01BE': 'p',   '\u01BF': 'p',   '\u01C4': 'D',   '\u01C5': 'D',
+  '\u01C6': 'd',   '\u01C7': 'L',   '\u01C8': 'L',   '\u01C9': 'l',
+  '\u01CA': 'N',   '\u01CB': 'N',   '\u01CC': 'n',   '\u01DD': 'e',
+  '\u01DE': 'A',   '\u01E2': 'AE',   '\u01E3': 'ae',   '\u01E4': 'G',
+  '\u01E6': 'G',   '\u01E8': 'K',   '\u01EA': 'O',   '\u01EC': 'O',
+  '\u01EE': 'Z',   '\u01F0': 'j',   '\u01F1': 'D',   '\u01F2': 'D',
+  '\u01F3': 'd',   '\u01F4': 'G',   '\u01F5': 'g',   '\u01F6': 'H',
+  '\u01F7': 'P',   '\u01F8': 'N',   '\u01F9': 'n',   '\u01FA': 'A',
+  '\u01FB': 'a',   '\u01FC': 'AE',   '\u01FD': 'ae',   '\u01FE': 'O',
+  '\u01FF': 'o',   '\u0200': 'A',   '\u0202': 'A',   '\u0204': 'E',
+  '\u0206': 'E',   '\u0208': 'I',   '\u020A': 'I',   '\u020C': 'O',
+  '\u020E': 'O',   '\u0210': 'R',   '\u0212': 'R',   '\u0214': 'U',
+  '\u0216': 'U',   '\u0218': 'S',   '\u0219': 's',   '\u021A': 'T',
+  '\u021B': 't',   '\u021E': 'H',   '\u021F': 'h',   '\u0220': 'N',
+  '\u0221': 'd',   '\u0222': 'OU',   '\u0223': 'ou',   '\u0224': 'Z',
+  '\u0225': 'z',   '\u0226': 'A',   '\u0227': 'a',   '\u0228': 'E',
+  '\u0229': 'e',   '\u022A': 'O',   '\u022B': 'o',   '\u022C': 'O',
+  '\u022D': 'o',   '\u022E': 'O',   '\u022F': 'o',   '\u0230': 'O',
+  '\u0231': 'o',   '\u0232': 'Y',   '\u0233': 'y',   '\u0234': 'l',
+  '\u0235': 'n',   '\u0236': 't',   '\u0237': 'j',   '\u0238': 'db',
+  '\u0239': 'qp',   '\u023A': 'A',   '\u023B': 'C',   '\u023C': 'c',
+  '\u023D': 'L',   '\u023E': 'T',   '\u023F': 's',   '\u0240': 'z',
+  '\u0243': 'B',   '\u0244': 'U',   '\u0245': 'V',   '\u0246': 'E',
+  '\u0247': 'e',   '\u0248': 'J',   '\u0249': 'j',   '\u024A': 'Q',
+  '\u024B': 'q',   '\u024C': 'R',   '\u024D': 'r',   '\u024E': 'Y',
+  '\u024F': 'y',   '\u0250': 'a',   '\u0251': 'a',   '\u0252': 'o',
+  '\u0253': 'b',   '\u0254': 'o',   '\u0255': 'c',   '\u0256': 'd',
+  '\u0257': 'd',   '\u0258': 'e',   '\u0259': 'e',   '\u025A': 'e',
+  '\u025B': 'e',   '\u025C': 'e',   '\u025D': 'e',   '\u025E': 'e',
+  '\u025F': 'j',   '\u0260': 'g',   '\u0261': 'g',   '\u0263': 'y',
+  '\u0264': 'o',   '\u0265': 'y',   '\u0266': 'h',   '\u0268': 'i',
+  '\u026B': 'l',   '\u026C': 'l',   '\u026D': 'l',   '\u026F': 'u',
+  '\u0271': 'm',   '\u0272': 'n',   '\u0273': 'n',   '\u0275': 'o',
+  '\u0276': 'oe',   '\u0277': 'o',   '\u0278': 'o',   '\u0279': 'r',
+  '\u027A': 'r',   '\u027B': 'r',   '\u027C': 'r',   '\u027D': 'r',
+  '\u027E': 'r',   '\u027F': 'i',   '\u0281': 'R',   '\u0282': 's',
+  '\u0283': 's',   '\u0285': 's',   '\u0287': 't',   '\u0288': 't',
+  '\u0289': 'u',   '\u028A': 'u',   '\u028B': 'v',   '\u028C': 'v',
+  '\u028D': 'w',   '\u028E': 'y',   '\u0290': 'z',   '\u0291': 'z',
+  '\u0292': 'z',   '\u0293': 'z',   '\u0297': 'c',   '\u0298': 'o',
+  '\u029A': 'e',   '\u029B': 'G',   '\u029D': 'j',   '\u029E': 'k',
+  '\u02A0': 'q',   '\u02A3': 'dz',   '\u02A4': 'd',   '\u02A5': 'd',
+  '\u02A6': 'ts',   '\u02A7': 'c',   '\u02A8': 'c',   '\u02A9': 'f',
+  '\u02AA': 's',   '\u02AB': 's',   '\u02AE': 'u',   '\u02AF': 'u',
+  '\u0386': 'A',   '\u0388': 'E',   '\u0389': 'H',   '\u038A': 'I',
+  '\u038C': 'O',   '\u038E': 'Y',   '\u038F': 'O',   '\u0390': 'i',
+  '\u0393': 'R',   '\u0394': 'A',   '\u0398': 'O',   '\u039B': 'A',
+  '\u039E': 'E',   '\u03A0': 'N',   '\u03A3': 'E',   '\u03A5': 'Y',
+  '\u03A6': 'O',   '\u03A8': 'Y',   '\u03A9': 'O',   '\u03AC': 'a',
+  '\u03AD': 'e',   '\u03AE': 'n',   '\u03AF': 'i',   '\u03B0': 'u',
+  '\u03B2': 'b',   '\u03B3': 'r',   '\u03B4': 'd',   '\u03B6': 'z',
+  '\u03B8': 'o',   '\u03BB': 'a',   '\u03BC': 'u',   '\u03BE': 'e',
+  '\u03C0': 'n',   '\u03C3': 'o',   '\u03C6': 'o',   '\u03C8': 'y',
+  '\u03CA': 'i',   '\u03CB': 'u',   '\u03CC': 'o',   '\u03CD': 'u',
+  '\u03CE': 'w',   '\u03E2': 'S',   '\u03E3': 's',   '\u03E4': 'F',
+  '\u03E5': 'f',   '\u03E6': 'H',   '\u03E7': 'h',   '\u03E8': 'H',
+  '\u03E9': 'h',   '\u03EA': 'J',   '\u03EB': 'j',   '\u03EC': 'C',
+  '\u03ED': 'c',   '\u03EE': 'T',   '\u03EF': 't',   '\u03F2': 'c',
+  '\u03F3': 'j',   '\u03F4': 'O',   '\u03F5': 'e',   '\u03F9': 'C',
+  '\u03FD': 'C',   '\u0400': 'E',   '\u0401': 'E',   '\u0402': 'B',
+  '\u0403': 'F',   '\u0404': 'E',   '\u0407': 'I',   '\u040C': 'K',
+  '\u040D': 'I',   '\u040E': 'Y',   '\u0413': 'R',   '\u0414': 'D',
+  '\u0417': '3',   '\u0419': 'I',   '\u041B': 'N',   '\u041F': 'N',
+  '\u0424': 'O',   '\u0426': 'U',   '\u0427': '4',   '\u0428': 'W',
+  '\u0429': 'W',   '\u042A': 'B',   '\u042B': 'BL',   '\u042C': 'B',
+  '\u042D': 'E',   '\u042E': 'IO',   '\u042F': 'R',   '\u0433': 'r',
+  '\u0434': 'd',   '\u0437': '3',   '\u0439': 'i',   '\u043B': 'n',
+  '\u043F': 'n',   '\u0444': 'o',   '\u0446': 'u',   '\u0447': '4',
+  '\u0448': 'w',   '\u0449': 'w',   '\u044A': 'b',   '\u044B': 'bl',
+  '\u044C': 'b',   '\u044D': 'e',   '\u044E': 'io',   '\u044F': 'r',
+  '\u0450': 'e',   '\u0451': 'e',   '\u0452': 'b',   '\u0453': 'f',
+  '\u0454': 'e',   '\u0457': 'i',   '\u045C': 'k',   '\u045D': 'i',
+  '\u045E': 'y',   '\u048F': 'r',   '\u0490': 'R',   '\u0491': 'r',
+  '\u04BA': 'H',   '\u04C0': 'I',   '\u04CF': 'l',   '\u0501': 'd',
+  '\u051A': 'Q',   '\u051B': 'q',   '\u051C': 'W',   '\u051D': 'w',
+  '\u0524': 'E',   '\u0525': 'e',   '\u0531': 'A',   '\u0532': 'B',
+  '\u0533': 'G',   '\u0534': 'D',   '\u0535': 'E',   '\u0536': 'Z',
+  '\u0537': 'E',   '\u0538': 'E',   '\u0539': 'Q',   '\u053A': 'J',
+  '\u053B': 'I',   '\u053C': 'L',   '\u053D': 'X',   '\u053E': 'C',
+  '\u053F': 'K',   '\u0540': 'H',   '\u0541': 'J',   '\u0542': 'R',
+  '\u0543': 'J',   '\u0544': 'M',   '\u0545': 'Y',   '\u0546': 'N',
+  '\u0547': 'S',   '\u0548': 'N',   '\u0549': 'C',   '\u054A': 'P',
+  '\u054B': 'J',   '\u054C': 'R',   '\u054D': 'S',   '\u054E': 'V',
+  '\u054F': 'T',   '\u0550': 'R',   '\u0551': 'G',   '\u0552': 'W',
+  '\u0553': 'P',   '\u0554': 'Q',   '\u0555': 'O',   '\u0556': 'F',
+  '\u0561': 'a',   '\u0562': 'b',   '\u0563': 'g',   '\u0564': 'd',
+  '\u0565': 'e',   '\u0566': 'z',   '\u0567': 'e',   '\u0568': 'e',
+  '\u0569': 'q',   '\u056A': 'j',   '\u056B': 'i',   '\u056C': 'l',
+  '\u056D': 'x',   '\u056E': 'c',   '\u056F': 'k',   '\u0570': 'h',
+  '\u0571': 'j',   '\u0572': 'r',   '\u0573': 'j',   '\u0574': 'm',
+  '\u0575': 'y',   '\u0576': 'n',   '\u0577': 's',   '\u0578': 'n',
+  '\u0579': 'c',   '\u057A': 'p',   '\u057B': 'j',   '\u057C': 'r',
+  '\u057D': 'u',   '\u057E': 'v',   '\u057F': 't',   '\u0580': 'r',
+  '\u0581': 'g',   '\u0582': 'w',   '\u0583': 'p',   '\u0584': 'q',
+  '\u0585': 'o',   '\u0586': 'f',   '\u13A0': 'D',   '\u13A2': 'I',
+  '\u13A4': 'A',   '\u13A6': 'A',   '\u13A8': 'E',   '\u13AA': 'A',
+  '\u13AB': 'E',   '\u13AC': 'E',   '\u13AD': 'E',   '\u13AF': 'H',
+  '\u13B3': 'H',   '\u13B7': 'M',   '\u13BA': 'H',   '\u13BB': 'H',
+  '\u13BC': 'O',   '\u13BE': 'O',   '\u13C0': 'R',   '\u13C2': 'R',
+  '\u13C3': 'R',   '\u13C6': 'S',   '\u13CB': 'S',   '\u13CE': 'S',
+  '\u13D0': 'S',   '\u13D2': 'R',   '\u13D6': 'T',   '\u13D7': 'T',
+  '\u13D9': 'V',   '\u13DA': 'S',   '\u13DC': 'V',   '\u13DF': 'C',
+  '\u13E0': 'C',   '\u13E2': 'P',   '\u13E4': 'P',   '\u13E6': 'K',
+  '\u13E8': 'K',   '\u13EC': 'Y',   '\u13F0': 'Y',   '\u13F3': 'Y',
+  '\u13F4': 'Y',   '\u2102': 'C',   '\u210A': 'g',   '\u210D': 'H',
+  '\u210E': 'h',   '\u2110': 'I',   '\u2112': 'L',   '\u2113': 'l',
+  '\u2115': 'N',   '\u2118': 'p',   '\u2119': 'P',   '\u211A': 'Q',
+  '\u211B': 'R',   '\u211C': 'R',   '\u211D': 'R',   '\u2124': 'Z',
+  '\u212E': 'e',   '\u212F': 'e',   '\u2130': 'E',   '\u2131': 'F',
+  '\u2133': 'M',   '\u2134': 'o',   '\u213C': 'pi',   '\u213D': 'r',
+  '\u2145': 'D',   '\u2146': 'd',   '\u2147': 'e',   '\u2148': 'i',
+  '\u2149': 'j',   '\u2C6E': 'M',   '\u2C6F': 'A',   '\u2C80': 'A',
+  '\u2C81': 'a',   '\u2C82': 'B',   '\u2C83': 'b',   '\u2C84': 'G',
+  '\u2C85': 'g',   '\u2C86': 'D',   '\u2C87': 'd',   '\u2C88': 'E',
+  '\u2C89': 'e',   '\u2C8A': 'Z',   '\u2C8B': 'z',   '\u2C8C': 'H',
+  '\u2C8D': 'h',   '\u2C8E': 'O',   '\u2C8F': 'o',   '\u2C90': 'I',
+  '\u2C91': 'i',   '\u2C92': 'K',   '\u2C93': 'k',   '\u2C94': 'L',
+  '\u2C95': 'l',   '\u2C96': 'M',   '\u2C97': 'm',   '\u2C98': 'N',
+  '\u2C99': 'n',   '\u2C9A': 'X',   '\u2C9B': 'x',   '\u2C9C': 'O',
+  '\u2C9D': 'o',   '\u2C9E': 'O',   '\u2C9F': 'o',   '\u2CA0': 'P',
+  '\u2CA1': 'p',   '\u2CA2': 'P',   '\u2CA3': 'p',   '\u2CA4': 'C',
+  '\u2CA5': 'c',   '\u2CA6': 'T',   '\u2CA7': 't',   '\u2CA8': 'U',
+  '\u2CA9': 'u',   '\u2CAA': 'O',   '\u2CAB': 'o',   '\u2CAC': 'X',
+  '\u2CAD': 'x',   '\u2CAE': 'O',   '\u2CAF': 'o',   '\u2CB0': 'W',
+  '\u2CB1': 'w',   '\uA640': 'O',   '\uA641': 'o',   '\uA64A': 'O',
+  '\uA64B': 'o',   '\uA65C': 'O',   '\uA65D': 'o',   '\uA668': 'O',
+  '\uA669': 'o',   '\uA66D': 'O',   '\uA66E': 'o',   '\uA672': 'e',
+  '\uA673': 'e',   '\uA7B8': 'u',   '\uA7B9': 'u',   '\uA7C4': 'C',
+  '\uA7C5': 'c'
+
+};
+const SANITIZED_HOMOGLYPH_ALT: Record<string, string> = {
+  '\u0440': 'r', '\u0420': 'R', '\u043D': 'n', '\u041D': 'N',
+  '\u0432': 'v', '\u0412': 'V', '\u0445': 'h', '\u0425': 'H',
+  '\u0443': 'u', '\u0423': 'U', '\u0441': 's', '\u0421': 'S',
+  '\u03C1': 'r', '\u03A1': 'R', '\u03BD': 'n', '\u039D': 'N',
+  '\u03C7': 'h', '\u03A7': 'H', '\u03C9': 'o', '\u03A9': 'O',
+  '\u00DE': 'TH',   '\u00F0': 'o',   '\u00FE': 'th',   '\u0131': 'l',
+  '\u0252': 'a',   '\u0254': 'c',   '\u0259': 'a',   '\u0261': 'q',
+  '\u0283': 'f',   '\u0292': '3',   '\u0394': 'D',   '\u039B': 'L',
+  '\u03A3': 'M',   '\u03A5': 'U',   '\u03A6': 'P',   '\u03A8': 'U',
+  '\u03B2': 'B',   '\u03B3': 'y',   '\u03B4': 'o',   '\u03B8': '0',
+  '\u03BB': 'l',   '\u03BC': 'm',   '\u03C0': 'p',   '\u03C3': 'c',
+  '\u03C5': 'y',   '\u03C6': 'p',   '\u03C8': 'u',   '\u0422': 'M',
+  '\u0433': 'r',   '\u0434': 'g',   '\u043B': 'l',   '\u043F': 'p',
+  '\u0442': 'm',   '\u04CF': 'i',   '\u0548': 'O',   '\u054D': 'U',
+  '\u0563': 'r',   '\u056E': 'n',   '\u0578': 'o',   '\u057D': 's',
+  '\u0581': 'c',   '\u13AA': 'J',   '\u2C80': 'A',   '\u2C85': 'r',
+  '\u2C8D': 'n',   '\u2CA3': 'r',   '\u2CA5': 's',   '\u2CA9': 'y',
+  '\u2CB1': 'o'
+
+};
+function sanitizedFoldLatin(s: string, alt = false) {
+  const mapped = [...String(s == null ? '' : s)].map((c) => {
+    const cp = c.codePointAt(0) as number;
+    if (cp >= 0x1F110 && cp <= 0x1F129) {
+      return String.fromCharCode(97 + cp - 0x1F110);
+    }
+    if (cp >= 0x1F130 && cp <= 0x1F149) {
+      return String.fromCharCode(97 + cp - 0x1F130);
+    }
+    if (cp >= 0x1F150 && cp <= 0x1F169) {
+      return String.fromCharCode(97 + cp - 0x1F150);
+    }
+    if (cp >= 0x1F170 && cp <= 0x1F189) {
+      return String.fromCharCode(97 + cp - 0x1F170);
+    }
+    if (cp >= 0x1F1E6 && cp <= 0x1F1FF) {
+      return String.fromCharCode(97 + cp - 0x1F1E6);
+    }
+    return (alt && SANITIZED_HOMOGLYPH_ALT[c])
+      || SANITIZED_HOMOGLYPH[c] || c;
+  }).join('');
+  return mapped.normalize('NFKD')
+    .replace(/[\u0300-\u036F\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]/g, '')
+    .normalize('NFKC');
+}
+
+function isSecretNamedKey(key: string): boolean {
+  // اسم مهيكل عربي بسياق عنوانه نفسه: بيانات الاعتماد/ثمن الشراء/
+  // بصمته (ملكية بصمة في اسم حقل = عنوان)، وجذر سرّي عربي بملكية
+  // مثنى (تكلفتاهما/ربحاهما/كوداهما/مفتاحاهما) لا يمرّ مهيكلًا.
+  const arKey = sanitizedNormAr(String(key || '')).replace(/[0-9]/g, '');
+  const arWords = arKey.split(/[^\u0621-\u064A]+/).filter(Boolean);
+  // عبارة عربية سرّية بمتغيرات ملكيتها مهيكلًا كما في النص (بياناتها
+  // الاعتماد/معلومات إعتمادها/أسعارها الشراء/قيمته الشراء): تُردّ كل
+  // كلمة لصورتها وتُفحص الأزواج/الثلاثيات ضد العبارات المطبّعة همزةً.
+  if (['هامش الصفحه', 'هامش الورقه', 'هامش الكتاب',
+    'عميل عايد', 'زبون عايد', 'تمن البيع', 'تمن بيع', 'ثمن البيع',
+    'ضريبه الدخل', 'قايمه الدخل', 'فايض المخزون', 'دخل العميل',
+    'دخل الزبون', 'الكسبان', 'كسبان', 'الكسبانه', 'كسبانه',
+    'لجنه العموله', 'لجنه عموله', 'اجتماع العموله', 'اجتماع عموله',
+    'دخل المدرسه', 'مدرسه الدخل', 'كسب المباراه', 'كسب مباراه',
+    'فايض الاصناف', 'فايض اصناف', 'لوحه بصمه', 'لوحه البصمه',
+    'بصمه فنيه', 'فن البصمه']
+    .includes(arKey.replace(/[^\u0621-\u064A]+/g, ' ').trim()))
+    return false;
+  const arPhraseSecret = [2, 3].some((n) => {
+    for (let i = 0; i + n <= arWords.length; i++) {
+      let combos = [''];
+      for (const w of arWords.slice(i, i + n)) {
+        combos = combos.flatMap((p) => sanitizedArVariants(w).map(
+          (v) => (p ? p + ' ' + v : v)));
+      }
+      if (combos.some((p) => SANITIZED_PHRASES_NORM.has(p))) return true;
+    }
+    return false;
+  });
+  if (SANITIZED_PHRASE_COMPACT.has(
+      arKey.replace(/[^\u0621-\u064A]+/g, ''))
+    || arPhraseSecret
+    || /^[وفلب]?(ال)?بصم(ات(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?|ت(ا|ي)?(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?)$/
+      .test(arKey.trim())
+    || arWords.some((w) => sanitizedArWordSecret(w))) return true;
+  const keyTokens = (alt: boolean) => sanitizedFoldLatin(
+    String(key || ''), alt)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/).filter(Boolean)
+    .map((s) => s.toLowerCase().replace(/(\D)\d+$/, '$1'));
+  const t = keyTokens(false);
+  const tAlt = keyTokens(true);
+  if (!t.length) return false;
+  const joined = t.join('');
+  if (SECRET_KEY_ALLOWLIST.has(joined)
+    || SECRET_KEY_ALLOWLIST.has(tAlt.join(''))) return false;
+  const has = (...words: string[]) => words.some(
+    (w) => t.includes(w) || tAlt.includes(w));
+  if (has('password', 'passwords', 'passwd', 'passwds', 'passphrase',
+    'passphrases', 'pwd', 'pwds', 'secret', 'secrets', 'token',
+    'tokens', 'credential', 'credentials', 'bearer', 'bearers', 'otp',
+    'otps', 'mnemonic', 'mnemonics',
+    'recovery', 'encryption', 'decryption', 'cipher', 'private', 'session',
+    'cookie', 'salt', 'pin', 'seed', 'auth', 'authorization',
+    'authentication', 'oauth', 'authn', 'authz', 'jwt', 'keystore',
+    'totp', 'mfa', 'passcode', 'passcodes', 'passkey', 'passkeys',
+    'fingerprint', 'fingerprints', 'margin', 'margins', 'markup',
+    'markups', 'earning', 'earnings', 'gain', 'gains',
+    'profitability', 'profit', 'profits', 'cost', 'costs',
+    'income', 'incomes', 'cogs', 'roi', 'surplus', 'surpluses',
+    'commission', 'commissions', 'payout', 'payouts', 'dividend',
+    'dividends', 'ebitda', 'bonus', 'bonuses', 'salary',
+    'salaries')) return true;
+  if (has('bottom') && has('line', 'lines')) return true;
+  if (has('mark') && has('on')) return true;
+  if (has('take') && has('home')) return true;
+  if (has('net', 'gross') && has('pay')) return true;
+  if (has('rate', 'rates') && has('yield', 'yields',
+    'commission', 'commissions')) return true;
+  if (has('key') && has('store')) return true;
+  if ((has('two') && has('factor')) || has('2fa')) return true;
+  if (has('key', 'keys') && has('api', 'access', 'signing', 'auth', 'client',
+    'master', 'encryption', 'private', 'secret', 'recovery', 'session',
+    'license', 'activation')) return true;
+  if (has('code', 'codes') && has('api', 'auth', 'license', 'pair',
+    'pairing', 'invite', 'verification', 'verify', 'reset', 'recovery',
+    'pin', 'otp', 'activation', 'totp', 'mfa', 'login', 'access',
+    'security', 'confirmation', 'signup', 'registration', 'pass')) return true;
+  if (has('purchase', 'purchasing', 'buy', 'buying', 'supplier',
+    'wholesale', 'vendor', 'dealer', 'trade', 'distributor',
+    'factory', 'import')
+    && has('price', 'prices', 'cost', 'costs', 'value', 'values',
+      'amount', 'amounts', 'rate', 'rates')) return true;
+  if (has('rate', 'rates') && has('return', 'returns')) return true;
+  if (has('return', 'returns')
+    && has('investment', 'investments')) return true;
+  if (has('login', 'signin')
+    && has('info', 'information', 'details')) return true;
+  if (has('hash') && has('password', 'passwords', 'secret', 'token',
+    'recovery', 'pin',
+    'seed', 'auth')) return true;
+  if (has('machine', 'device') && has('id', 'ids')) return true;
+  return /(commissions?|payouts?|dividends?|ebitda|bonuses|bonus|salaries|salary|takehome|netpay|grosspay)(amounts?|values?|totals?|rates?|yields?|earned|due|payable|paid|payments?|balance|percentage|percent|income|margin|pay)?$|^(commissions?|payouts?|dividends?|ebitda|bonuses|bonus|salaries|salary|takehome|netpay|grosspay)(amounts?|values?|totals?|rates?|yields?|earned|due|payable|paid|payments?|balance|percentage|percent|income|margin|pay)/.test(joined)
+    || /(commissions?|payouts?|dividends?|ebitda|bonuses|bonus|salaries|salary|takehome|netpay|grosspay)(amounts?|values?|totals?|rates?|yields?|earned|due|payable|paid|payments?|balance|percentage|percent|income|margin|pay)?$|^(commissions?|payouts?|dividends?|ebitda|bonuses|bonus|salaries|salary|takehome|netpay|grosspay)(amounts?|values?|totals?|rates?|yields?|earned|due|payable|paid|payments?|balance|percentage|percent|income|margin|pay)/.test(tAlt.join(''))
+    || /(passcodes|passcode|passkeys|passkey|fingerprints|fingerprint|machinefingerprints|devicefingerprints|purchasevalues|purchasevalue|purchaseamounts|purchaseamount|purchasingvalue|purchasingamount|buyingvalue|buyingamount|supplierprices|supplierprice|wholesaleprices|wholesaleprice|vendorprices|vendorprice|passwords|passwds|passphrases|apikeys|recoverycode|encryptionkey|decryptionkey|pincode|otpcode|seedphrase|bearervalue|apikey|privatekey|accesstoken|authtoken|clientsecret|passphrase|credential|mnemonic|activationcode|pairingcode|totpcode|mfacode|twofactorcode|logincode|verificationcode|resetcode|authheader|authorization|authentication|oauth|jwt|keystore|twofactor|2fa|pwd|seedvalue|seeddata|pinvalue|pindata|pinhash|seedhash|pin$|seed$|^pin(code|value|data|hash|key)|^seed(phrase|value|data|code|key|words|hash)|(dealer|trade|distributor|factory|import)(prices|price|costs|cost|values|value|amounts|amount|rates|rate)|(purchase|purchasing|buying|buy|supplier|wholesale|vendor)(rates|rate)|surpluses|surplus|bottomlines|bottomline|markons|markon|yieldrates|yieldrate|commissionrates|commissionrate|margins|margin|markups|markup|earnings|earning|profitability|gains|gain|incomes|income|cogs|roi|^[a-z]{0,2}profits?[a-z]?$|^(costs|cost|profits|profit|margins|margin|markups|markup|earnings|earning|gains|gain|profitability|incomes|income|cogs|roi|surpluses|surplus|bottomlines|bottomline|markons|markon|yieldrates|yieldrate|commissionrates|commissionrate|passwords|password|passcodes|passcode|secrets|secret|tokens|token|credentials|credential|fingerprints|fingerprint|dealerprices|dealerprice|tradeprices|tradeprice|distributorprices|distributorprice|factoryprices|factoryprice|importprices|importprice|supplierprices|supplierprice|wholesaleprices|wholesaleprice|vendorprices|vendorprice|purchaseprices|purchaseprice|returnoninvestment)$)/.test(joined) || /^[a-z]{0,2}profits?[a-z]?$/.test(tAlt.join(''))
+    || /(dealer|trade|distributor|factory|import)(prices|price|rates|rate)|margins|margin|markups|markup|earnings|profitability|surpluses|surplus|bottomlines|bottomline|markons|markon|yieldrates|yieldrate|commissionrates|commissionrate|^(costs|cost|profits|profit|gains|gain|incomes|income|cogs|roi|surpluses|surplus|bottomlines|bottomline|markons|markon|yieldrates|yieldrate|commissionrates|commissionrate|passwords|password|passcodes|passcode|secrets|secret|tokens|token|credentials|credential|fingerprints|fingerprint|returnoninvestment)$/.test(tAlt.join(''));
+}
+// جذر المنقّح (مرآة db.cjs حرفيًا بمعناها): قائمة سماح بالمخطط المعروف
+// فقط — المجهول/المستقبلي يسقط افتراضيًا أيًّا كان اسمه ويُسمّى في
+// تقرير السقوط (عدد + أسماء، بلا قيم)، والكامل حرفي. أي تعديل هناك يُنقل هنا.
+const SANITIZED_STRIP_KEYS = new Set([
+  'costAtSale', 'manualUnitCost', 'unitCost', 'cost', 'purchasePrice',
+  'purchase_price', 'totalCost', 'total_cost', 'totalValue', 'total_value',
+  'totalValuedAmount', 'total_valued_amount', 'consumedLayers',
+  'returnCostParts', 'costParts', 'legacyPaidAt', 'legacy_paid_at',
+  'expiryBasis', 'expiry_basis', 'profit_recovery_hash',
+  'profit_recovery_created_at', 'profit_dev_code_used_dates',
+  'profit_dev_token_used_nonces', 'db_seal', 'seal_anchor', 'licenseCode',
+  'license_code', 'hwFingerprint', 'hw_fingerprint', 'machineId',
+  'machine_id', 'machineIdHash', 'machine_id_hash', 'lastSeenAt',
+  'last_seen_at', 'profitPassword', 'profit_password', 'settingsPasswordHash',
+  'autoBackupPasswordEnc', 'password', 'passwordHash', 'pwd', 'token', 'tokens',
+  'syncToken', 'pairCode', 'pair_code', 'secret', 'secrets', 'privateKey',
+  'apiKey', 'apiKeys', 'api_keys', 'passwords', 'passwds',
+  'passphrases', 'purchasePrices', 'purchase_prices', 'purchasingPrice',
+  'purchasing_price', 'buyPrice', 'buy_price', 'buyingPrice',
+  'buying_price', 'purchaseCost', 'purchase_cost', 'authToken', 'inviteCode', 'invite_code', 'deviceId', 'device_id',
+  'databaseTables', 'uiPreferences', 'backupConfig', 'stock_ledger',
+  'sync_ops', 'sync_devices', 'sync_pair_codes', 'sync_conflicts',
+  'sync_applied_ops', 'sync_op_rejections', 'passcode', 'passcodes',
+  'passkey', 'passkeys', 'purchaseValue', 'purchaseValues',
+  'purchaseAmount', 'purchaseAmounts', 'supplierPrice', 'supplierPrices',
+  'wholesalePrice', 'wholesalePrices', 'vendorPrice', 'vendorPrices',
+  'machineFingerprint', 'machineFingerprints', 'deviceFingerprint',
+  'deviceFingerprints', 'fingerprint', 'fingerprints',
+  'margin', 'margins', 'markup', 'markups', 'earning', 'earnings',
+  'gain', 'gains', 'profitability', 'dealerPrice', 'dealerPrices',
+  'tradePrice', 'tradePrices', 'distributorPrice', 'distributorPrices',
+  'factoryPrice', 'factoryPrices', 'importPrice', 'importPrices',
+  'purchaseRate', 'purchaseRates', 'buyingRate', 'supplierRate',
+  'wholesaleRate', 'dealerRate', 'tradeRate', 'distributorRate',
+  'factoryRate', 'importRate', 'marginRate', 'profitRate', 'costRate',
+  'myprofit', 'myProfit', 'xprofit', 'xProfit', 'profitsx', 'profitx',
+  'income', 'incomes', 'netIncome', 'grossIncome', 'cogs', 'roi',
+  'returnOnInvestment', 'surplus', 'surpluses', 'bottomLine',
+  'bottomLines', 'markOn', 'markOns', 'yieldRate', 'yieldRates',
+  'commissionRate', 'commissionRates',
+  'commission', 'commissions', 'payout', 'payouts',
+  'dividend', 'dividends', 'ebitda', 'bonus', 'bonuses',
+  'salary', 'salaries', 'takeHome', 'netPay', 'grossPay'
+]);
+const SANITIZED_SECRET_LABELS = [
+  'purchasePrice', 'purchase_price', 'unitCost', 'unit_cost', 'costAtSale',
+  'totalCost', 'total_cost', 'totalValue', 'total_value', 'totalValuedAmount',
+  'manualUnitCost', 'profitPassword', 'settingsPasswordHash', 'licenseCode',
+  'license_code', 'recoveryCode', 'encryptionKey', 'decryptionKey', 'pinCode',
+  'pinHash', 'userPin', 'pin_data', 'walletSeed', 'seedPhrase', 'seedData',
+  'seed_value', 'otpCode', 'bearerValue', 'apiKey', 'accessToken', 'authToken',
+  'authHeader', 'authorizationValue', 'authorization_header', 'authorization',
+  'authenticationValue', 'authentication', 'oauthCode', 'jwtValue', 'jwt',
+  'keystorePath', 'keyStoreAlias', 'keystore', 'activationCode',
+  'activation_code', 'pairingCode', 'pairing_code', 'totpCode', 'mfaCode',
+  'mfa_code', 'twoFactorCode', 'two_factor_code', 'loginCode',
+  'verificationCode', 'verification_code', 'resetCode', 'clientSecret',
+  'credential', 'credentials', 'mnemonic', 'secret', 'secrets', 'token',
+  'tokens', 'password', 'passwords', 'passwd', 'passwds', 'passphrase',
+  'passphrases', 'pwd', 'pwds', 'apiKeys', 'api_keys', 'purchasePrices',
+  'purchasingPrice', 'buyPrice', 'buyingPrice', 'purchaseCost',
+  'hwFingerprint',
+  'machineId', 'machine_id', 'inviteCode', 'syncToken', 'pairCode',
+  'privateKey', 'authorToken', 'seedVarietyCode', 'pinLocationCode',
+  'activation_key', 'code2fa', 'twoFactorEnabled', 'userpin', 'walletseed',
+  'activationcode', 'jwtstore', 'keystorepath', 'twofactorcode', 'auth_value',
+  'passcode', 'passcodes', 'passCode', 'passCodes', 'passkey', 'passkeys',
+  'purchaseValue', 'purchaseValues', 'purchaseAmount', 'purchaseAmounts',
+  'purchasingValue', 'purchasingAmount', 'buyingValue', 'buyingAmount',
+  'buyValue', 'buyAmount', 'supplierPrice', 'supplierPrices',
+  'wholesalePrice', 'wholesalePrices', 'vendorPrice', 'vendorPrices',
+  'machineFingerprint', 'machineFingerprints', 'deviceFingerprint',
+  'deviceFingerprints', 'hwFingerprints', 'hardwareFingerprint',
+  'hardwareFingerprints', 'fingerprint', 'fingerprints',
+  'margin', 'margins', 'markup', 'markups', 'earning', 'earnings',
+  'gain', 'gains', 'profitability', 'dealerPrice', 'dealerPrices',
+  'tradePrice', 'tradePrices', 'distributorPrice', 'distributorPrices',
+  'factoryPrice', 'factoryPrices', 'importPrice', 'importPrices',
+  'purchaseRate', 'purchaseRates', 'buyingRate', 'supplierRate',
+  'wholesaleRate', 'dealerRate', 'tradeRate', 'distributorRate',
+  'factoryRate', 'importRate', 'marginRate', 'profitRate', 'costRate',
+  'myprofit', 'myProfit', 'xprofit', 'xProfit', 'profitsx', 'profitx',
+  'income', 'incomes', 'netIncome', 'grossIncome', 'cogs', 'roi',
+  'returnOnInvestment', 'surplus', 'surpluses', 'bottomLine',
+  'bottomLines', 'markOn', 'markOns', 'yieldRate', 'yieldRates',
+  'commissionRate', 'commissionRates',
+  'commission', 'commissions', 'payout', 'payouts',
+  'dividend', 'dividends', 'ebitda', 'bonus', 'bonuses',
+  'salary', 'salaries', 'takeHome', 'netPay', 'grossPay'
+];
+
+// سياسة النص الحر الجذرية في المنقّح (مرآتا db.cjs/storage.ts بمعنى واحد):
+// أول عنوان سرّي يُكتشف في الحقل يقطع الحقل كله من عنده لنهايته، ولا
+// ينجو إلا البادئة البريئة قبله حرفيًا. لا محلّل ذيل ولا حفظ حقل تالٍ
+// بعد العنوان — فلا تسريب عبر = أو | أو ; أو فاصلة أو سطر أو تاب أو
+// NBSP أو قوس، مهما كان شكل الفاصل بين العنوان وقيمته أو بعدها.
+// الملاحظة العادية بلا عنوان سرّي تنجو حرفيًا، والمركّب البريء
+// (low-cost/cost-effective/seed variety/pin location/public key/
+// author name/secretary name) ينجو ما لم يلتصق به ذيل سرّي.
+// تطبيع جذري قبل الحكم لا قائمة صيغ: أرقام عربية/مشرقية/كاملة
+// العرض ملتصقة بالعنوان أو داخله (التكلفة١٢٣/co١st/2cost)،
+// حروف خفية (ZWSP وأخواتها) داخل العنوان، وعنوان مقسّم بمسافة
+// أو نقطة أو شرطة أو حروف مفردة (pass word/a.p.i key/c o s t)
+// يُضمّ ويُحكم عليه كعنوان واحد — والبريء المركّب يُفحص أولًا
+// فلا يبتلعه الضمّ (seed variety/low cost/public key).
+const SANITIZED_LABEL_COMPACT = new Set(SANITIZED_SECRET_LABELS.map(
+  (s) => s.toLowerCase().replace(/[_-]/g, '')));
+const SANITIZED_INNOCENT_PAIRS = new Set([
+  'low cost', 'low costs', 'cost effective', 'cost effectively',
+  'cost effectiveness', 'seed variety', 'seed varieties', 'pin location',
+  'public key', 'public keys', 'author name', 'author id', 'author phone',
+  'secretary name', 'secretary phone', 'map pin', 'location pin',
+  'seed type', 'seed name', 'seed quantity', 'seed stock', 'seed unit',
+  'seed category', 'seed supplier', 'seed company', 'pin latitude',
+  'pin longitude', 'pin coordinate', 'pin coordinates',
+  'fingerprint reader', 'fingerprint readers', 'fingerprint scanner',
+  'fingerprint scanners', 'fingerprint sensor', 'fingerprint sensors',
+  'fingerprint recognition', 'fingerprint lock', 'fingerprint module',
+  'fingerprint painting', 'fingerprint paintings', 'fingerprint art',
+  'fingerprint artwork', 'fingerprint artworks',
+  'fingerprint artist', 'fingerprint artists',
+  'page margin', 'margin note', 'margin notes', 'margin of',
+  'gain weight', 'weight gain', 'markup language', 'trade name',
+  'dealer name', 'distributor name', 'factory name', 'import date',
+  'exchange rate', 'interest rate', 'tax rate', 'income tax',
+  'income taxes', 'income statement', 'income statements',
+  'page margins', 'gain weights', 'weight gains', 'markup languages',
+  'trade names', 'dealer names', 'distributor names',
+  'factory names', 'import dates',
+  'surplus stock', 'surplus stocks', 'surplus quantity',
+  'surplus quantities', 'crop yield', 'crop yields', 'yield quantity',
+  'commission meeting', 'commission committee',
+  'bonus track', 'bonus tracks',
+  'surplus inventory', 'surplus inventories', 'surplus item',
+  'surplus items', 'surplus stockcount', 'surplus stockcounts',
+  'school income', 'school incomes', 'income school',
+  'هامش الصفحه', 'هامش الورقه', 'هامش الكتاب', 'عميل عايد',
+  'زبون عايد', 'تمن البيع', 'تمن بيع', 'ثمن البيع',
+  'ضريبه الدخل', 'قايمه الدخل', 'فايض المخزون', 'دخل العميل',
+  'دخل الزبون', 'لجنه العموله', 'لجنه عموله', 'اجتماع العموله',
+  'اجتماع عموله', 'دخل المدرسه', 'مدرسه الدخل', 'كسب المباراه',
+  'كسب مباراه', 'فايض الاصناف', 'فايض اصناف', 'لوحه بصمه',
+  'لوحه البصمه', 'بصمه فنيه', 'فن البصمه'
+]);
+// عبارات بريئة ثلاثية/رباعية بسياقها الكامل فقط (علامة على حائط/
+// تقويم، سطر أخير لصفحة، عدّ مخزون فائض): تُفحص قبل الزوج السرّي
+// داخلها (mark on/bottom line) فلا تبتلعها، وذيل سرّي بعدها يُقطع
+// من عنده كما في الأزواج، ولا سماح جزئي (markOnWallRate سرّي).
+const SANITIZED_INNOCENT_PHRASES = new Set([
+  'mark on wall', 'mark on walls', 'mark on calendar',
+  'mark on calendars', 'mark on the wall', 'mark on the calendar',
+  'bottom line page', 'bottom line pages', 'bottom lines page',
+  'page bottom line', 'page bottom lines',
+  'bottom line of page', 'bottom line of the page',
+  'surplus stock count', 'surplus stock counts'
+]);
+const SANITIZED_INNOCENT_SINGLE = new Set([
+  'lowcost', 'lowcosts', 'costeffective', 'costeffectively',
+  'costeffectiveness'
+]);
+const SANITIZED_SECRET_PHRASES = new Set([
+  'purchase price', 'purchase prices', 'purchasing price',
+  'purchasing prices', 'buy price', 'buy prices', 'buying price',
+  'buying prices', 'price of purchase', 'purchase cost',
+  'purchasing cost', 'buy cost', 'buying cost', 'cost of purchase',
+  'cost price', 'unit cost', 'unit costs',
+  'cost at sale', 'total cost', 'total costs', 'total value',
+  'total valued amount', 'manual unit cost', 'future cost',
+  'transport cost', 'net profit', 'gross profit', 'total profit',
+  'total profits', 'unit profit', 'sale cost', 'selling cost',
+  'profit password', 'settings password', 'license code', 'license key',
+  'activation code', 'activation key', 'recovery code', 'recovery key',
+  'encryption key', 'decryption key', 'private key', 'secret key',
+  'api key', 'api keys', 'api code', 'api codes', 'access token',
+  'access tokens', 'access key', 'access keys', 'access code',
+  'access codes',
+  'auth token', 'auth key', 'auth code', 'auth header',
+  'authorization header', 'pairing code', 'pair code',
+  'verification code', 'verify code', 'reset code', 'login code',
+  'pin code', 'seed phrase', 'client secret', 'client key',
+  'two factor', 'two factor code', 'hardware fingerprint',
+  'hw fingerprint', 'machine id', 'invite code', 'sync token',
+  'signing key', 'master key', 'session key', 'security code',
+  'confirmation code', 'signup code', 'registration code', 'key store',
+  'password hash', 'token hash', 'secret hash', 'recovery hash',
+  'pin hash', 'seed hash', 'auth hash',
+  'سعر الشراء', 'سعر التكلفه', 'سعر تكلفه', 'اجمالي تكلفه', 'تكلفه الوحده', 'تكلفه المبيعات',
+  'اجمالي التكلفه', 'التكلفه المعروفه', 'صافي الربح', 'الربح المعروف',
+  'اجمالي الربح', 'صافي التكلفه', 'كلمه سر الارباح', 'كلمه السر',
+  'كلمه المرور', 'كلمه سر', 'كلمه مرور', 'الرقم السري', 'كود التفعيل',
+  'كود الاسترداد', 'كود التحقق', 'كود الدخول', 'كود الاقران',
+  'كود الربط', 'مفتاح التشفير', 'عباره الاسترداد', 'عباره الاسترجاع',
+  'بصمه الجهاز', 'بصمه العتاد', 'توكن الربط', 'المفتاح السري',
+  'رمز الدخول', 'رمز التحقق', 'رمز الاسترداد', 'رمز الاسترجاع',
+  'رمز الربط', 'رمز التفعيل', 'بيانات الدخول', 'بيانات المرور',
+  'ثمن الشراء', 'ثمن شراء', 'سعر شراء', 'ثمن التكلفه', 'قيمه الشراء',
+  'بيانات الاعتماد', 'بيانات اعتماد', 'معلومات الاعتماد',
+  'purchase value', 'purchase values', 'purchase amount',
+  'purchase amounts', 'purchasing value', 'purchasing values',
+  'purchasing amount', 'purchasing amounts', 'buying value',
+  'buying amount', 'buy value', 'buy amount', 'value of purchase',
+  'amount of purchase', 'total purchase amount', 'total purchase value',
+  'total purchase price', 'total purchase cost',
+  'supplier price', 'supplier prices', 'supplier cost', 'supplier costs',
+  'supplier value', 'supplier amount', 'wholesale price',
+  'wholesale prices', 'wholesale cost', 'wholesale costs',
+  'wholesale value', 'wholesale amount', 'vendor price', 'vendor prices',
+  'vendor cost', 'vendor costs',
+  'pass code', 'pass codes', 'pass key', 'pass keys',
+  'machine fingerprint', 'machine fingerprints', 'device fingerprint',
+  'device fingerprints', 'hardware fingerprints', 'hw fingerprints',
+  'device id', 'device ids', 'machine ids',
+  'credential info', 'credential information', 'credential details',
+  'credentials info', 'credentials information', 'credentials details',
+  'login info', 'login information', 'login details',
+  'أسعار الشراء', 'أثمان الشراء', 'قيم الشراء', 'مبالغ الشراء',
+  'مبلغ الشراء', 'إجمالي الشراء', 'أسعار شراء', 'قيمة شراء',
+  'قيم شراء', 'مبلغ شراء', 'مبالغ شراء', 'إجمالي شراء',
+  'سعر المشتريات', 'أسعار المشتريات', 'قيمة المشتريات',
+  'قيم المشتريات', 'مبلغ المشتريات', 'مبالغ المشتريات',
+  'إجمالي المشتريات', 'ثمن المشتريات', 'أثمان المشتريات',
+  'تكلفة المشتريات', 'تكاليف المشتريات', 'تكلفة الشراء',
+  'تكاليف الشراء', 'قيمة مشتريات', 'أسعار مشتريات',
+  'سعر المورد', 'أسعار المورد', 'ثمن المورد', 'أثمان المورد',
+  'سعر الجملة', 'أسعار الجملة', 'ثمن الجملة', 'سعر التوريد',
+  'أسعار التوريد', 'ثمن التوريد', 'سعر مورد', 'سعر جملة',
+  'معلومات اعتماد', 'تفاصيل الاعتماد', 'تفاصيل اعتماد',
+  'معلومات الدخول', 'تفاصيل الدخول', 'بيانات تسجيل الدخول',
+  'معلومات تسجيل الدخول', 'تفاصيل تسجيل الدخول',
+  'بصمات الجهاز', 'بصمات الأجهزة', 'بصمة الأجهزة', 'بصمات جهاز',
+  'بصمات أجهزة',
+  'gross margin', 'net margin', 'profit margin', 'rate of profit',
+  'net income', 'gross income', 'return on investment',
+  'cost of goods sold',
+  'rate of return', 'rate of margin', 'rate of purchase',
+  'rate of cost', 'return rate', 'return rates',
+  'bottom line', 'bottom lines', 'mark on', 'mark ons',
+  'yield rate', 'yield rates', 'rate of yield',
+  'commission rate', 'commission rates', 'rate of commission',
+  'sales commission', 'commission amount', 'commission amounts',
+  'commission value', 'commission total', 'commission earned',
+  'commission due', 'commission payable', 'take home',
+  'take home pay', 'net pay', 'gross pay', 'dividend yield',
+  'adjusted ebitda', 'monthly salary', 'net salary',
+  'gross salary', 'sales bonus', 'total payout', 'payout amount',
+  'عمولة البيع', 'عمولات البيع', 'عمولة المبيعات',
+  'عمولات المبيعات', 'عمولة مبيعات', 'مرتب', 'المرتب', 'صافي الراتب',
+  'إجمالي الراتب', 'الراتب الصافي', 'صافي المرتب',
+  'net surplus', 'gross surplus', 'total surplus',
+  'صافي الدخل', 'الدخل الصافي', 'صافي دخل', 'دخل صافي',
+  'دخل الصافي', 'الدخل صافي', 'صافي الدخل الصافي',
+  'هامش الربح', 'هامش ربح', 'صافي المكسب', 'صافي العائد',
+  'إجمالي المكسب', 'إجمالي العائد', 'صافي الكسب', 'إجمالي الكسب',
+  'صافي الفائض', 'إجمالي الفائض', 'صافي العمولة', 'إجمالي العمولة',
+  'عمولة المندوب', 'عمولات المندوب',
+  // أصناف مرادفات مولّدة لا قائمة تُنسى: وكيل/تجارة/موزع/مصنع/
+  // استيراد بسعرها/ثمنها/تمنها العامي وقيمتها ومعدلها، ومعدل/نسبة
+  // الشراء والربح والهامش والمكسب والكلفة والعائد.
+  ...['dealer', 'trade', 'distributor', 'factory', 'import']
+    .flatMap((a) => ['price', 'prices', 'cost', 'costs', 'value',
+      'values', 'amount', 'amounts', 'rate', 'rates']
+      .map((b) => a + ' ' + b)),
+  ...['purchase', 'purchasing', 'buying', 'buy', 'supplier',
+    'wholesale', 'vendor', 'cost', 'profit', 'margin', 'markup',
+    'yield', 'commission', 'surplus']
+    .flatMap((a) => ['rate', 'rates'].map((b) => a + ' ' + b)),
+  ...['سعر', 'أسعار', 'ثمن', 'أثمان', 'تمن', 'قيمة', 'قيم',
+    'مبلغ', 'مبالغ', 'إجمالي', 'تكلفة', 'تكاليف']
+    .flatMap((a) => ['الوكيل', 'وكيل', 'التاجر', 'تاجر', 'التجار',
+      'الموزع', 'موزع', 'المصنع', 'مصنع', 'الاستيراد', 'استيراد',
+      'المستورد', 'مستورد', 'التجارة', 'تجارة', 'الشراء', 'شراء',
+      'المشتريات', 'مشتريات', 'المورد', 'مورد', 'الجملة', 'جملة']
+      .map((b) => a + ' ' + b)),
+  ...['معدل', 'نسبة']
+    .flatMap((a) => ['الشراء', 'شراء', 'المشتريات', 'مشتريات',
+      'الربح', 'ربح', 'الأرباح', 'الهامش', 'هامش', 'المكسب', 'مكسب',
+      'التكلفة', 'تكلفة', 'الكلفة', 'كلفة', 'العائد', 'عائد',
+      'المورد', 'الجملة', 'الوكيل', 'التاجر', 'الموزع', 'المصنع',
+      'الاستيراد', 'الدخل', 'دخل', 'الكسب', 'كسب', 'الفائض', 'فائض',
+      'العمولة', 'عمولة', 'العمولات'].map((b) => a + ' ' + b))
+]);
+const SANITIZED_AR_SECRET_STEMS = ['رمز', 'رموز', 'ترميز', 'كود', 'اكواد',
+  'سر', 'اسرار', 'مفتاح', 'مفاتيح', 'مرور', 'دخول', 'تحقق', 'استرجاع',
+  'استرداد', 'ربط', 'تفعيل', 'اقران', 'تشفير', 'توكن', 'بصمه', 'تكلفه',
+  'تكاليف', 'ربح', 'ارباح', 'هامش', 'هوامش', 'مكسب', 'مكاسب',
+  'كلفه', 'كلفات', 'عايد', 'عوايد', 'دخل', 'كسب', 'فايض', 'فوايض',
+  'عموله', 'عمولات', 'راتب', 'رواتب', 'مكافاه', 'مكافات',
+  'حافز', 'حوافز'];
+const SANITIZED_INVISIBLE_RE =
+  /[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
+function sanitizedStripInvisible(s: string) {
+  return String(s).replace(SANITIZED_INVISIBLE_RE, '');
+}
+function sanitizedNormDigits(s: string) {
+  return String(s).replace(/[\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]/g,
+    (d) => String(d.charCodeAt(0) % 16));
+}
+function sanitizedNormAr(w: string) {
+  return sanitizedNormDigits(sanitizedStripInvisible(
+    sanitizedFoldLatin(String(w))))
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[إأآٱٲٳ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و').replace(/ئ/g, 'ي').replace(/ء/g, '');
+}
+// العبارات نفسها مطبّعة (همزة/ة/ى) قبل مقارنتها بمفاتيح مطبّعة —
+  // أسعار/إجمالي/الأجهزة/الشراء في القائمة تُحكم بصورتها المطبّعة.
+const SANITIZED_PHRASES_NORM = new Set(
+  [...SANITIZED_SECRET_PHRASES].map((p) => sanitizedNormAr(p).toLowerCase()));
+const SANITIZED_PHRASE_COMPACT = new Set(
+  [...SANITIZED_SECRET_PHRASES].map((p) => sanitizedNormAr(p)
+    .toLowerCase().replace(/[^a-z\u0621-\u064A\u066E-\u06D3]/g, '')));
+const SANITIZED_JOINED_SECRET = new Set([
+  ...SANITIZED_LABEL_COMPACT, ...SANITIZED_PHRASE_COMPACT,
+  'cost', 'costs', 'profit', 'profits', 'margin', 'margins',
+  'markup', 'markups', 'earning', 'earnings', 'gain', 'gains',
+  'profitability', 'income', 'incomes', 'cogs', 'roi',
+  'surplus', 'surpluses', 'bottomline', 'bottomlines', 'markon',
+  'markons', 'yieldrate', 'yieldrates', 'commissionrate',
+  'commission', 'commissions', 'payout', 'payouts', 'dividend',
+  'dividends', 'ebitda', 'bonus', 'bonuses', 'salary', 'salaries',
+  'takehome', 'takehomepay', 'netpay', 'grosspay',
+  'commissionrates',
+  'myprofit', 'myprofits', 'xprofit', 'xprofits',
+  'profitsx', 'profitx', 'pwd', 'pwds', 'password',
+  'passwords', 'passwd', 'passwds', 'passphrase', 'passphrases',
+  'apikeys', 'secret', 'secrets', 'token', 'tokens', 'credential',
+  'credentials', 'bearer', 'otp', 'mnemonic', 'recovery', 'encryption',
+  'decryption', 'cipher', 'private', 'session', 'cookie', 'salt',
+  'pin', 'seed', 'auth', 'authorization', 'authentication', 'oauth',
+  'jwt', 'keystore', 'totp', 'mfa', 'userpwd', 'settingspwd', 'scrypt',
+  'recoverycode', 'encryptionkey', 'decryptionkey', 'pincode',
+  'otpcode', 'seedphrase', 'bearervalue', 'apikey', 'privatekey',
+  'accesstoken', 'authtoken', 'clientsecret', 'activationcode',
+  'pairingcode', 'totpcode', 'mfacode', 'twofactorcode', 'logincode',
+  'verificationcode', 'resetcode', 'authheader', 'twofactor',
+  'passcode', 'passcodes', 'passkey', 'passkeys', 'fingerprint',
+  'fingerprints',
+  'seedvalue', 'seeddata', 'seedcode', 'seedkey', 'seedwords',
+  'seedhash', 'pinvalue', 'pindata', 'pinhash', 'pinkey'
+]);
+function sanitizedArWordSecret(rawWord: string) {
+  const w = sanitizedNormAr(rawWord).replace(/[0-9]/g, '');
+  const cands = new Set([w]);
+  if (/^[وف]/.test(w)) cands.add(w.slice(1));
+  for (const c of [...cands]) {
+    if (/^(بال|كال|فال|وال)/.test(c)) cands.add(c.slice(3));
+    else if (c.startsWith('لل')) cands.add(c.slice(2));
+    else if (c.startsWith('ال')) cands.add(c.slice(2));
+    else if (/^[لب]/.test(c)) cands.add(c.slice(1));
+  }
+  // لاحقات ملكية مفرد وجمع ومثنى (ا/ي + ضمير: اهما/يهما/اكما/
+  // يكما/اه/اك/اي/يها/يك) — تكلفتاهما/ربحيهما/كوداكما/مفتاحاي.
+  const suffixes = ['', 'ي', 'ك', 'ه', 'ها', 'نا', 'كم', 'كن', 'هم',
+    'هن', 'يه', 'يا', 'ات', 'يات', 'ين', 'ون', 'ا', 'ان', 'هما', 'كما',
+    'اه', 'اك', 'اي', 'اها', 'اهم', 'اهن', 'اكم', 'اكن', 'انا',
+    'اهما', 'اكما', 'يك', 'يها', 'يهم', 'يهن', 'يكم', 'يكن', 'ينا',
+    'يهما', 'يكما'];
+  // مركّب عربي ملتصق بلا مسافة (عمولةالبيع/عمولاتالمبيعات/
+  // صافيالراتب/إجماليالراتب) عنوان واحد سرّي مهيكلًا ونصًّا.
+  for (const c of cands) {
+    if (/^(ال)?عمول(ه|ات|ت(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?)(ال)?(بيع|مبيعات)$/.test(c)
+      || /^(ال|صافي|اجمالي|شهري|سنوي)?(ال)?(راتب|رواتب|مكافاه|مكافات|حافز|حوافز)(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?$/.test(c)
+      || /^(ال)?مرتب(هما|كما|ها|هم|هن|كم|كن|نا|ي|ك)?$/.test(c)) {
+      return true;
+    }
+  }
+  // الكسبان/كسبانه (الفائز في المزامنة) بريء لا كسب سرّي.
+  for (const c of cands) {
+    if (c === 'كسبان' || c === 'كسبانه') return false;
+  }
+  for (const c of cands) {
+    for (const stem of SANITIZED_AR_SECRET_STEMS) {
+      if (c.startsWith(stem) && suffixes.includes(c.slice(stem.length))) {
+        return true;
+      }
+      // ملكية/إضافة التكلفة بالتاء (تكلفته/تكلفتها/تكلفتي/تكلفت
+      // الصنف) والأرقام العربية ملتصقة بها (تكلفتها١٢٣) — الأرقام
+      // حُذفت قبل الحكم فتُحكم كالعنوان النقي.
+      if ((stem === 'تكلفه' || stem === 'كلفه' || stem === 'عموله')
+        && c.startsWith(stem.slice(0, -1) + 'ت')
+        && suffixes.includes(c.slice(stem.length))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+// صور الكلمة العربية بردّ الملكية/الإضافة (تكلفتها→تكلفه، بياناتها→
+// بيانات، اعتمادها→اعتماد، سعره→سعر) — للعبارات نصًّا ومهيكلًا.
+function sanitizedArVariants(w: string) {
+  const vs = new Set([w]);
+  const mPoss = w.match(
+    /^(.+ت)(اهما|اكما|يهما|يكما|اها|اهم|اهن|اكم|اكن|انا|يها|يهم|يهن|يكم|يكن|ينا|هما|كما|ها|هم|هن|كم|كن|نا|اه|اك|اي|يه|يك|ه|ي|ك)?$/);
+  if (mPoss && mPoss[1].length >= 3) vs.add(mPoss[1].slice(0, -1) + 'ه');
+  const mPron = w.match(/^(.+?)(هما|كما|ها|هم|هن|كم|كن|نا)$/);
+  if (mPron && mPron[1].length >= 2) vs.add(mPron[1]);
+  const mPronSingle = w.match(/^(.{3,})(ه|ي|ك)$/);
+  if (mPronSingle) vs.add(mPronSingle[1]);
+  // ملكية همزة الشراء (شرائها/شرائه/شرائي/شرائهم تُطبّع شرايها/
+  // شرايه/شرايي/شرايهم): ردّ الضمير ثم ياء الهمزة لصورة شرا في
+  // العبارة، جمعًا ومفردًا (أسعار شرائها/سعر شرائه/قيم شرائهم).
+  for (const v of [...vs]) {
+    if (v.length >= 4 && v.endsWith('ي')) vs.add(v.slice(0, -1));
+  }
+  return [...vs];
+}
+function redactSanitizedAuditDetails(text: string): string {
+  const out = String(text == null ? '' : text);
+  if (!out) return out;
+  const cutFrom = (start: number) => {
+    let s = start;
+    while (s > 0 && '["\'«“([{'.includes(out[s - 1])) s -= 1;
+    return out.slice(0, s) + '[محذوف]';
+  };
+  const isArabicWord = (w: string) => /^[\u0621-\u064A\u066E-\u06D3\uFB50-\uFDFF\uFE70-\uFEFF]/
+    .test(sanitizedStripInvisible(sanitizedFoldLatin(String(w)))
+      .replace(/^[0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]+/, ''));
+  // مفتاح الكلمة بعد التطبيع: خفيات تُحذف، أرقام بكل صورها تُحذف
+  // (ملتصقة أولًا أو آخرًا أو داخلًا: 2cost/cost١٢٣/co١st/التكل١فة
+  // تُحكم كالعنوان النقي)، وحروف كاملة العرض/عربية تقديمة تُطوى.
+  const wordKey = (w: string) => {
+    if (/^[A-Za-z0-9]+$/.test(w)) {
+      return w.toLowerCase().replace(/[0-9]/g, '');
+    }
+    return isArabicWord(w)
+      ? sanitizedNormAr(w).replace(/[0-9]/g, '')
+      : sanitizedNormDigits(sanitizedStripInvisible(
+        sanitizedFoldLatin(String(w)))).toLowerCase().replace(/[0-9]/g, '');
+  };
+  const secretWordCache = new Map<string, boolean>();
+  const isSecretWord = (w: string) => {
+    if (secretWordCache.has(w)) return secretWordCache.get(w) as boolean;
+    const result = isSecretWordUncached(w);
+    secretWordCache.set(w, result);
+    return result;
+  };
+  const isSecretWordUncached = (w: string) => {
+    if (isArabicWord(w)) {
+      // عنوان عربي مدمج بتطويل/رقم (كلمةـالسر/سعر١الشراء) يُحكم
+      // كعبارة مضغوطة، لا كجذر وحده.
+      return SANITIZED_PHRASE_COMPACT.has(
+        sanitizedNormAr(w).replace(/[0-9]/g, ''))
+        || sanitizedArWordSecret(w);
+    }
+    const core = sanitizedNormDigits(sanitizedStripInvisible(
+      sanitizedFoldLatin(String(w))));
+    const stripped = core.replace(/[0-9]/g, '');
+    const leet = core.replace(/[013457]/g,
+      (d) => ({ '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's',
+        '7': 't' } as Record<string, string>)[d]);
+    const noArDigits = sanitizedStripInvisible(
+      sanitizedFoldLatin(String(w)))
+      .replace(/[\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]/g, '');
+    // رقم عربي داخل 2fa أو مكان رقمها (٢fa/f٢a/2f٤) عنوان واحد.
+    if ([core, noArDigits, leet].some((v) => /^2fa$/i.test(v))
+      || /^[a-z]2[a-z]$/i.test(core)) return true;
+    const innocent = (v: string) =>
+      SANITIZED_INNOCENT_SINGLE.has(v.toLowerCase())
+      || SECRET_KEY_ALLOWLIST.has(v.toLowerCase());
+    if (innocent(stripped) || innocent(leet)) return false;
+    const secretCore = (v: string) => {
+      const lower = v.toLowerCase();
+      if (SANITIZED_LABEL_COMPACT.has(lower)
+        || SANITIZED_PHRASE_COMPACT.has(lower)) return true;
+      // cost/profit/pwd رمزًا كاملًا داخل camel أو بلاحقة أرقام فقط:
+      // unitCost123/totalProfit2024/userPwd123 سرّية، وcostume/
+      // profitable/nonprofit/cost123abc/mycost123/xpwd بريئة في النص
+      // الحر (اسم حقل xpwd يبقى مسحوبًا بمصنّف الأسماء وحده).
+      const subs = v.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .split(/[^A-Za-z0-9]+/).filter(Boolean)
+        .map((s) => s.toLowerCase().replace(/\d+$/, ''));
+      if (subs.some((s) => ['cost', 'costs', 'profit', 'profits', 'pwd',
+        'margin', 'margins', 'markup', 'markups', 'earning',
+        'earnings', 'gain', 'gains', 'profitability', 'income',
+        'incomes', 'cogs', 'roi', 'surplus', 'surpluses', 'commission',
+        'commissions', 'payout', 'payouts', 'dividend', 'dividends',
+        'ebitda', 'bonus', 'bonuses', 'salary', 'salaries']
+        .includes(s))) {
+        return true;
+      }
+      // ربح ببادئة/لاحقة قصيرة ملتصقة (myprofit/xprofit/profitsx/
+      // myprofits) سرّي، وprofitable/nonprofit/myprofitable بريئة.
+      if (/^[a-z]{0,2}profits?[a-z]?$/.test(lower)) return true;
+      if (/^[a-z]{2,}pwd$/.test(lower)) return true;
+      return isSecretNamedKey(v.replace(/pwd/gi, ''));
+    };
+    const coreAlt = sanitizedNormDigits(sanitizedStripInvisible(
+      sanitizedFoldLatin(String(w), true)));
+    return [core, stripped, leet, coreAlt,
+      coreAlt.replace(/[0-9]/g, '')].some(secretCore);
+  };
+  const leetKey = (w: string) => {
+    if (/^[A-Za-z0-9]+$/.test(w)) {
+      return w.toLowerCase().replace(/[013457]/g,
+        (d) => ({ '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's',
+          '7': 't' } as Record<string, string>)[d])
+        .replace(/[0-9]/g, '');
+    }
+    return isArabicWord(w) ? wordKey(w)
+      : sanitizedNormDigits(sanitizedStripInvisible(
+        sanitizedFoldLatin(String(w)))).toLowerCase()
+        .replace(/[013457]/g, (d) => ({ '0': 'o', '1': 'i', '3': 'e',
+          '4': 'a', '5': 's', '7': 't' } as Record<string, string>)[d])
+        .replace(/[0-9]/g, '');
+  };
+  // مفتاح برّي: رقم داخلي بين حرفين (w1rd/k9y/k٣y) حرف مجهول
+  // واحد لا حرف leet ثابت وحده — الرمز/الرقم المموّه قد يقوم مقام
+  // أي حرف (w@rd=word لا ward، وk@y=key لا kay).
+  const wildKey = (w: string) => {
+    if (isArabicWord(w)) return wordKey(w);
+    return sanitizedNormDigits(sanitizedStripInvisible(
+      sanitizedFoldLatin(String(w)))).toLowerCase()
+      .replace(/([a-z])[0-9]+(?=[a-z])/g, '$1\u0001')
+      .replace(/[0-9]/g, '');
+  };
+  const joinedCache = new Map<string, boolean>();
+  // فاصل رمزي/شبيه حرفي داخل العنوان (p@ssword/pa$$word/
+  // p\u0430ssword) يُطوى لحرفه في ضمّ leet وحده.
+  const sepLeet = (sep: string) => [...sep].map((c) => ({
+    '@': 'a', '$': 's', '!': 'i', '+': 't', '\u20AC': 'e',
+    '\u00A3': 'l', '\u00A5': 'y', '\u0430': 'a', '\u0435': 'e',
+    '\u043E': 'o', '\u0440': 'p', '\u0441': 'c', '\u0443': 'y',
+    '\u0445': 'x', '\u043A': 'k', '\u043C': 'm', '\u043D': 'h',
+    '\u0442': 't', '\u0432': 'b', '\u03B1': 'a', '\u03B5': 'e',
+    '\u03BF': 'o', '\u03C1': 'p', '\u03C4': 't', '\u03C5': 'u',
+    '\u03C7': 'x'
+  } as Record<string, string>)[c] || '').join('');
+  // فاصل رمزي بين حرفين (w@rd/k@y/w#rd) حرف مجهول واحد لكل رمز؛
+  // الفواصل البنيوية (مسافة/نقطة/شرطة/قوس/اقتباس) ليست حرفًا.
+  const sepWild = (sep: string) => ([...sanitizedStripInvisible(sep)]
+    .some((c) => !/[\s._\-/|;,:()[\]{}<>"'«»]/.test(c))
+    ? '\u0001' : '');
+  const SANITIZED_JOINED_BY_LEN = new Map<number, string[]>();
+  for (const s of SANITIZED_JOINED_SECRET) {
+    const arr = SANITIZED_JOINED_BY_LEN.get(s.length);
+    if (arr) arr.push(s);
+    else SANITIZED_JOINED_BY_LEN.set(s.length, [s]);
+  }
+  const joinedWildCache = new Map<string, boolean>();
+  const isJoinedWildSecret = (pattern: string) => {
+    if (!pattern.includes('\u0001')) return false;
+    if (joinedWildCache.has(pattern)) {
+      return joinedWildCache.get(pattern) as boolean;
+    }
+    // الرمز قد يكون حرفًا مجهولًا أو مجرد فاصل (w@r@d) — تُجرّب
+    // حذف أي مجموعة منه وبقاء الباقي حرفًا.
+    const wildCount = [...pattern]
+      .filter((c) => c === '\u0001').length;
+    const patterns = [pattern];
+    if (wildCount <= 8) {
+      for (let mask = 1; mask < (1 << wildCount); mask++) {
+        let seen = 0;
+        patterns.push([...pattern].filter((c) => c !== '\u0001'
+          || !(mask & (1 << seen++))).join(''));
+      }
+    }
+    const result = patterns.some((p) => {
+      const cands = SANITIZED_JOINED_BY_LEN.get(p.length) || [];
+      return cands.some((s) => [...p].every(
+        (c, idx) => c === '\u0001' || c === s[idx]));
+    });
+    joinedWildCache.set(pattern, result);
+    return result;
+  };
+  // حكم الضمّ المقسّم: مطابقة عنوان كامل لا substring — فلا يبتلع
+  // inn قبل a.p.i key لأن innapikey يحوي apikey، بل يُقطع من a.
+  const isJoinedSecret = (joined: string) => {
+    if (joinedCache.has(joined)) return joinedCache.get(joined) as boolean;
+    const result = SANITIZED_JOINED_SECRET.has(joined)
+      || (isArabicWord(joined) && sanitizedArWordSecret(joined));
+    joinedCache.set(joined, result);
+    return result;
+  };
+  const tokens: Array<{ word: string; start: number; end: number;
+    key: string; keyAlt: string; leetKey: string;
+    wildKey: string }> = [];
+  // رموز لاتينية بكل رسومها (رياضي/محاط/سيريلي/يوناني/صغير)
+  // رمز واحد يُطوى قبل الحكم، والعربية وحدها كما كانت.
+  const tokenRe = /[0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]*(?:[A-Za-z\u00C0-\u024F\u0250-\u02FF\u0300-\u036F\u0370-\u03FF\u0400-\u052F\u0530-\u058F\u13A0-\u13FF\u1AB0-\u1AFF\u1D00-\u1DBF\u1DC0-\u1DFF\u1E00-\u1EFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u20FF\u2100-\u214F\u2460-\u24FF\u2C80-\u2CFF\u2DE0-\u2DFF\uA640-\uA69F\uA730-\uA7FF\uAB30-\uABBF\uFB00-\uFB06\uFE20-\uFE2F\uFF21-\uFF3A\uFF41-\uFF5A]|\uD835[\uDC00-\uDFFF]|\uD83C[\uDD30-\uDDFF])(?:[A-Za-z\u00C0-\u024F\u0250-\u02FF\u0300-\u036F\u0370-\u03FF\u0400-\u052F\u0530-\u058F\u13A0-\u13FF\u1AB0-\u1AFF\u1D00-\u1DBF\u1DC0-\u1DFF\u1E00-\u1EFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u20FF\u2100-\u214F\u2460-\u24FF\u2C80-\u2CFF\u2DE0-\u2DFF\uA640-\uA69F\uA730-\uA7FF\uAB30-\uABBF\uFB00-\uFB06\uFE20-\uFE2F\uFF21-\uFF3A\uFF41-\uFF5A0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]|\uD835[\uDC00-\uDFFF]|\uD83C[\uDD30-\uDDFF])*|[0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]+[\u0621-\u064A\u066E-\u06D3\uFB50-\uFDFF\uFE70-\uFEFF][\u0621-\u064A\u0660-\u0669\u066E-\u06D3\u06F0-\u06F9\uFF10-\uFF19\u064B-\u065F\u0670\u0640\uFB50-\uFDFF\uFE70-\uFEFF]*|[\u0621-\u064A\u066E-\u06D3\uFB50-\uFDFF\uFE70-\uFEFF][\u0621-\u064A\u0660-\u0669\u066E-\u06D3\u06F0-\u06F9\uFF10-\uFF19\u064B-\u065F\u0670\u0640\uFB50-\uFDFF\uFE70-\uFEFF]*/g;
+  let m;
+  while ((m = tokenRe.exec(out)) !== null) {
+    tokens.push({ word: m[0], start: m.index, end: m.index + m[0].length,
+      key: wordKey(m[0]),
+      keyAlt: isArabicWord(m[0]) ? wordKey(m[0])
+        : sanitizedNormDigits(sanitizedStripInvisible(
+          sanitizedFoldLatin(m[0], true))).toLowerCase()
+          .replace(/[0-9]/g, ''),
+      leetKey: leetKey(m[0]), wildKey: wildKey(m[0]) });
+  }
+  // كلمتا عنوان متجاورتان بأي فاصل قصير (مسافة/NBSP/تاب/_/-/=/|/;/،/
+  // قوس/اقتباس) عنوان واحد — فلا يفلت api|key أو license;code أو
+  // كلمة|السر بتغيير الفاصل وحده.
+  const adjacent = (a: { word: string; start: number; end: number }, b: { word: string; start: number; end: number }) => {
+    if (b.start - a.end > 256) return false;
+    const sep = sanitizedStripInvisible(out.slice(a.end, b.start));
+    return sep.length <= 8
+      && !/[A-Za-z0-9\u00C0-\u024F\u0250-\u02FF\u0300-\u036F\u0370-\u03FF\u0400-\u052F\u0530-\u058F\u0600-\u06FF\u13A0-\u13FF\u1AB0-\u1AFF\u1D00-\u1DBF\u1DC0-\u1DFF\u1E00-\u1EFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u20FF\u2100-\u214F\u2460-\u24FF\u2C80-\u2CFF\u2DE0-\u2DFF\uA640-\uA69F\uA730-\uA7FF\uAB30-\uABBF\uFB00-\uFB06\uFB50-\uFDFF\uFE20-\uFE2F\uFE70-\uFEFF\uFF21-\uFF3A\uFF41-\uFF5A\uFF10-\uFF19\uD835\uD83C]/.test(sep);
+  };
+  // تجاور العنوان المقسّم وحده: فاصل بلا حروف مهما طال (مسافة/
+  // نقطة/شرطة/خفي/رقم مموّه، ولو أكثر من ٣٢ حرفًا) — طول الفاصل
+  // لا يحمي عنوانًا مقسّمًا. لا يُستخدم لحماية مركّب بريء، فلا
+  // ينجو cost بعد low 123؛ المركّب البريء غير المقسّم ينجو بفحصه
+  // قبل الضمّ، وحجب بريء مقسّم بفاصل طويل مقبول أمنيًا. يُحسب مرة
+  // لكل زوج متجاور فلا تتكرر كلفة الفواصل الطويلة.
+  const splitAdj = [];
+  const sepLeetPart = [];
+  const sepWildPart = [];
+  for (let k = 0; k + 1 < tokens.length; k++) {
+    const sep = out.slice(tokens[k].end, tokens[k + 1].start);
+    splitAdj.push(!/[A-Za-z\u00C0-\u024F\u0250-\u02FF\u0300-\u036F\u0370-\u03FF\u0400-\u052F\u0530-\u058F\u0621-\u064A\u066E-\u06D3\u13A0-\u13FF\u1AB0-\u1AFF\u1D00-\u1DBF\u1DC0-\u1DFF\u1E00-\u1EFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u20FF\u2100-\u214F\u2460-\u24FF\u2C80-\u2CFF\u2DE0-\u2DFF\uA640-\uA69F\uA730-\uA7FF\uAB30-\uABBF\uFB00-\uFB06\uFB50-\uFDFF\uFE20-\uFE2F\uFE70-\uFEFF\uFF21-\uFF3A\uFF41-\uFF5A\uD835\uD83C]/
+      .test(sanitizedStripInvisible(sep)));
+    sepLeetPart.push(sepLeet(sep));
+    sepWildPart.push(sepWild(sep));
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    {
+      // علامة قيمة مشفّرة enc1/scrypt ورقم عربي داخلها أو مكان
+      // رقمها (e١nc1/en١c/enc١/scr١ypt/٥crypt/scrypt١٢٣).
+      const rawTok = sanitizedStripInvisible(sanitizedFoldLatin(tok.word));
+      const normTok = sanitizedNormDigits(rawTok).toLowerCase();
+      const noArTok = rawTok
+        .replace(/[\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]/g, '')
+        .toLowerCase();
+      const leetTok = normTok.replace(/[013457]/g,
+        (d) => ({ '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's',
+          '7': 't' } as Record<string, string>)[d]);
+      const strippedTok = normTok.replace(/[0-9]/g, '');
+      const marker = [normTok, noArTok, leetTok]
+        .some((v) => /^(enc1|scrypt)$/.test(v))
+        || (/\d/.test(normTok) && /^(enc|scrypt)$/.test(strippedTok));
+      if (marker && /^\s*[:：=]/.test(out.slice(tok.end, tok.end + 8))) {
+        return cutFrom(tok.start);
+      }
+    }
+    // ملكية بصمة بسياق عنوان فقط (بصمته:/بصمتها=/بصمتي:/بصمتاهما:)
+    // تُقطع، وبصمته واضحة بلا عنوان تنجو حرفيًا.
+    if (/^[وفلب]?(ال)?بصم(ات(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?|ت(ا|ي)?(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?)$/.test(tok.key)
+      && /^\s*[:\uFF1A=]/.test(out.slice(tok.end, tok.end + 8))) {
+      return cutFrom(tok.start);
+    }
+    if (tok.key === 'enc'
+      && /^[\s._\-]*[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]*[1\u0661\u06F1\uFF11](?![0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19])\s*[:：=]/.test(
+        out.slice(tok.end, tok.end + 64))) {
+      return cutFrom(tok.start);
+    }
+    if (tok.key === 'f' && i + 1 < tokens.length
+      && tokens[i + 1].key === 'a' && splitAdj[i]) {
+      const sepFa = out.slice(tok.end, tokens[i + 1].start);
+      const twoFaSplit = out.slice(Math.max(0, tok.start - 16), tok.start)
+        .match(/[2\u0662\u06F2\uFF12][\s._\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF-]*$/);
+      if (/[2\u0662\u06F2\uFF12]/.test(sepFa)) {
+        return cutFrom(tok.start);
+      }
+      if (twoFaSplit) return cutFrom(tok.start - twoFaSplit[0].length);
+    }
+    if (tok.key === 'fa' || tok.key === 'factor') {
+      const twoFa = out.slice(Math.max(0, tok.start - 16), tok.start)
+        .match(/[2\u0662\u06F2\uFF12][\s._\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF-]*$/);
+      if (twoFa) return cutFrom(tok.start - twoFa[0].length);
+    }
+    {
+      let innocentPhraseLen = 0;
+      for (let n = 5; n >= 3; n--) {
+        if (i + n > tokens.length) continue;
+        let chain = true;
+        for (let k = i; k < i + n - 1; k++) {
+          if (!adjacent(tokens[k], tokens[k + 1])) {
+            chain = false; break;
+          }
+        }
+        if (chain && SANITIZED_INNOCENT_PHRASES.has(
+          tokens.slice(i, i + n).map((t) => t.key).join(' '))) {
+          innocentPhraseLen = n; break;
+        }
+      }
+      if (innocentPhraseLen) {
+        const j = i + innocentPhraseLen;
+        if (j < tokens.length && adjacent(tokens[j - 1], tokens[j])
+          && (['code', 'codes', 'key', 'keys']
+            .includes(tokens[j].key)
+            || isSecretWord(tokens[j].word))) {
+          const compoundSuffix = ['code', 'codes', 'key', 'keys']
+            .includes(tokens[j].key)
+            && !isSecretWord(tokens[j].word);
+          return cutFrom(compoundSuffix ? tok.start : tokens[j].start);
+        }
+        i += innocentPhraseLen - 1;
+        continue;
+      }
+    }
+    if (i + 1 < tokens.length && adjacent(tok, tokens[i + 1])) {
+      const pair = tok.key + ' ' + tokens[i + 1].key;
+      if (SANITIZED_INNOCENT_PAIRS.has(pair)) {
+        const j = i + 2;
+        if (j < tokens.length && adjacent(tokens[j - 1], tokens[j])
+          && (['code', 'codes', 'key', 'keys']
+            .includes(tokens[j].key)
+            || isSecretWord(tokens[j].word))) {
+          // ذيل سرّي ملتصق بمركّب بريء: عنوان مستقل (profit/token)
+          // يُقطع من عنده وينجو المركّب البريء قبله، وcode/key
+          // الملتصقان (seed variety code) عنوان سرّي واحد يُقطع
+          // من أوله.
+          const compoundSuffix = ['code', 'codes', 'key', 'keys']
+            .includes(tokens[j].key)
+            && !isSecretWord(tokens[j].word);
+          return cutFrom(compoundSuffix ? tok.start : tokens[j].start);
+        }
+        i += 1;
+        continue;
+      }
+    }
+    for (let n = 3; n >= 2; n--) {
+      if (i + n > tokens.length) continue;
+      let chain = true;
+      for (let k = i; k < i + n - 1; k++) {
+        if (!adjacent(tokens[k], tokens[k + 1])) { chain = false; break; }
+      }
+      if (!chain) continue;
+      // ملكية/إضافة بالتاء أو ضمير (كلمت/كلمتها السر، بصمته
+      // الجهاز، عبارته الاسترداد، سعر تكلفتها، كلمة سرها) تُردّ
+      // لصورة العبارة، وكلمته/بصمته وحدهما بريئتان بلا عبارة.
+      const variants = tokens.slice(i, i + n).map(
+        (t) => [...sanitizedArVariants(t.key),
+          ...sanitizedArVariants(t.keyAlt)]);
+      let combos = [''];
+      for (const vs of variants) {
+        combos = combos.flatMap((p) => vs.map(
+          (v) => (p ? p + ' ' + v : v)));
+      }
+      // جمع إنجليزي للعبارة (signing keys/master keys) يُردّ لمفرده
+      if (combos.some((p) => SANITIZED_PHRASES_NORM.has(p)
+        || SANITIZED_PHRASES_NORM.has(p.split(' ').map(
+          (w) => (w.length > 3 && w.endsWith('s') ? w.slice(0, -1) : w)
+        ).join(' ')))) {
+        return cutFrom(tok.start);
+      }
+    }
+    // عنوان مقسّم/مموّه: ضمّ مفاتيح الرموز المتجاورة بلا حروف في
+    // الفاصل وحكم الضمّ كعنوان واحد (pass word/a.p.i key/c o s t/
+    // passw\u200bord/co١st/التكل فة/كلم ة السر). المركّب البريء
+    // فُحص قبله فينجو، والضمّ البريء (product code/pass through)
+    // لا يُقطع لأن حكمه بريء.
+    {
+      let joined = '';
+      let joinedAlt = '';
+      let joinedLeet = '';
+      let joinedWild = '';
+      for (let j = i; j < Math.min(tokens.length, i + 20); j++) {
+        if (j > i && !splitAdj[j - 1]) break;
+        joined += tokens[j].key;
+        joinedAlt += tokens[j].keyAlt;
+        joinedLeet += (j > i ? sepLeetPart[j - 1] : '')
+          + tokens[j].leetKey;
+        joinedWild += (j > i ? sepWildPart[j - 1] : '')
+          + tokens[j].wildKey;
+        if (joined.length > 40 && joinedLeet.length > 40
+          && joinedWild.length > 40) break;
+        // علامة enc مقسّمة (e n c ١:/e.n.c.1:) قبل رقمها وقيمتها.
+        if (joined === 'enc'
+          && /^[\s._\-]*[1\u0661\u06F1\uFF11](?![0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19])\s*[:：=]/
+            .test(out.slice(tokens[j].end, tokens[j].end + 64))) {
+          return cutFrom(tok.start);
+        }
+        if (j > i && (isJoinedSecret(joined)
+          || isJoinedSecret(joinedAlt)
+          || isJoinedSecret(joinedLeet)
+          || isJoinedWildSecret(joinedWild))) {
+          return cutFrom(tok.start);
+        }
+      }
+    }
+    if (isSecretWord(tok.word)) {
+      // عنوان snake/kebab واحد (settings_password/manual_unit_cost):
+      // القطع من أوله لا من رمزه السرّي الأخير وحده.
+      let k = i;
+      while (k > 0
+        && /^[_.-]$/.test(out.slice(tokens[k - 1].end, tokens[k].start))) {
+        k -= 1;
+      }
+      return cutFrom(tokens[k].start);
+    }
+  }
+  return out;
+}
+// ── تقرير سقوط المجهول: عدد مرات + أسماء مسارات فريدة، بلا قيم ──
+function newSanitizedDropReport() {
+  return { unknownCount: 0, unknownNames: new Map() };
+}
+function safeDropName(pathName: string): string {
+  const parts = String(pathName || '').split('.');
+  // حقل مستقبلي سرّي الاسم (profitTotal): يسقط بقيمته واسمه مقنّعًا.
+  const safe = parts.map((p) => (isSecretNamedKey(p) ? '<secret-named>'
+    : /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(p) ? p : '<unnamed>'));
+  return safe.join('.').slice(0, 160);
+}
+function noteSanitizedDrop(report: any, pathName: string) {
+  if (!report) return;
+  report.unknownCount += 1;
+  const name = safeDropName(pathName);
+  if (report.unknownNames.size < 500 || report.unknownNames.has(name)) {
+    report.unknownNames.set(name, (report.unknownNames.get(name) || 0) + 1);
+  }
+}
+function sanitizedDropSummary(report: any): any {
+  if (!report || !report.unknownCount) return undefined;
+  const names = [...report.unknownNames.keys()].sort();
+  return {
+    unknownCount: report.unknownCount,
+    unknownNames: names.slice(0, 100),
+    ...(names.length > 100 ? { unknownNamesTruncated: names.length - 100 } : {}),
+    note: 'حقول مجهولة/مستقبلية سقطت من الملف المنقّح وحده (أسماء فقط بلا قيم) — النسخة الكاملة تحتفظ بها حرفيًا'
+  };
+}
+
+// ── مخطط السماح: سياق → {حقل: سياق فرعي | null قيمة ورقية} ──
+// الورقي نص يُحجب عناوينه السرية؛ الرقم/البوليان يمرّ. كائن في موضع ورقي
+// أو قائمة كائنات بلا سياق = مجهول البنية فيسقط ويُسمّى.
+const SANITIZED_LEAF = null;
+function sanitizedFields(names: string[], nested: Record<string, string> = {}): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const n of names) out[n] = SANITIZED_LEAF;
+  for (const [k, v] of Object.entries(nested)) out[k] = v;
+  return out;
+}
+const SANITIZED_ITEM_FIELDS = sanitizedFields([
+  'productId', 'productName', 'quantity', 'unitPrice', 'total',
+  'unitPriceAfterDiscount', 'costUnknown', 'costKnownZero', 'costEstimated',
+  'stockShortfall', 'shortfallQty', 'unknownQty', 'discountSharePi'
+]);
+const SANITIZED_RECEIPT_ITEM_FIELDS = sanitizedFields([
+  'productId', 'productName', 'quantity'
+]);
+const SANITIZED_REP_RETURN_ITEM_FIELDS = sanitizedFields([
+  'productId', 'productName', 'quantity', 'unknownQty', 'priceSource'
+]);
+const SANITIZED_OPENING_ITEM_FIELDS = sanitizedFields([
+  'id', 'productId', 'productCode', 'productName', 'unit', 'quantity',
+  'costUnknown', 'supplierCompany', 'representativeId', 'representativeName',
+  'batchNumber', 'expiryDate', 'notes', 'sourceGroupId'
+]);
+const SANITIZED_OPENING_GROUP_FIELDS = sanitizedFields(
+  ['id', 'supplierCompany', 'representativeId', 'representativeName'],
+  { lines: 'openingItems', items: 'openingItems' });
+const SANITIZED_ADJUSTMENT_ITEM_FIELDS = sanitizedFields([
+  'productId', 'productName', 'unit', 'previousStock', 'deltaQuantity',
+  'newStock', 'costUnknown', 'batchNumber', 'expiryDate', 'notes'
+]);
+const SANITIZED_SCHEMA: Record<string, Record<string, string | null>> = {
+  root: sanitizedFields([
+    'trialStart', 'trialHighWater', 'damagedNonInvoiceCount',
+    'stockMovementsTotal', 'oldestActivityDate', 'stockMovementsTruncated',
+    'auditLogsTotal', 'auditLogsTruncated', 'invoiceSeqWarning',
+    'tempCleanupNotice', 'pendingUnsavedNotice', 'layerRepairNotice',
+    'appliedSyncOpIds', 'damagedInvoiceIds', 'duplicateNumberIds'
+  ], {
+    customers: 'customers', representatives: 'representatives',
+    products: 'products', invoices: 'invoices', collections: 'collections',
+    customerSettlements: 'customerSettlements', returns: 'returns',
+    stockReceipts: 'stockReceipts', representativeReturns: 'representativeReturns',
+    payments: 'payments', expenses: 'expenses', stockMovements: 'stockMovements',
+    inventoryLayers: 'inventoryLayers', auditLogs: 'auditLogs',
+    openingInventoryDocs: 'openingInventoryDocs',
+    openingInventoryAdjustments: 'openingInventoryAdjustments',
+    settings: 'settings', license: 'license',
+    damagedJsonCells: 'damagedCells', damagedDocuments: 'damagedCells',
+    moneyMarks: 'moneyMarks', migrationNotice: 'migrationNotice',
+    safeMode: 'capacityNotice', openCapacityNotice: 'capacityNotice',
+    exportMeta: 'exportMeta'
+  }),
+  customers: sanitizedFields(['id', 'syncOpId', 'name', 'phone', 'address',
+    'region', 'notes', 'status', 'representativeId', 'openingBalance',
+    'openingBalanceDate', 'createdAt', 'updatedAt']),
+  representatives: sanitizedFields(['id', 'name', 'phone', 'company', 'region',
+    'notes', 'createdAt', 'updatedAt', 'openingBalance', 'openingBalanceDate']),
+  products: sanitizedFields(['id', 'syncOpId', 'name', 'tradeName',
+    'activeIngredient', 'concentration', 'company', 'unit', 'salePrice',
+    'minStock', 'currentStock', 'category', 'notes', 'createdAt', 'updatedAt']),
+  invoices: sanitizedFields(['id', 'number', 'customerId', 'customerName',
+    'subtotal', 'discount', 'total', 'notes', 'date', 'createdAt', 'updatedAt',
+    'printedAt', 'syncOpId', 'paidAmount', 'dataDamaged'], { items: 'items' }),
+  collections: sanitizedFields(['id', 'customerId', 'customerName', 'amount',
+    'invoiceId', 'date', 'notes', 'createdAt', 'syncOpId']),
+  customerSettlements: sanitizedFields(['id', 'customerId', 'customerName',
+    'amount', 'invoiceId', 'invoiceNumber', 'date', 'notes', 'createdAt',
+    'updatedAt']),
+  returns: sanitizedFields(['id', 'invoiceId', 'customerId', 'customerName',
+    'total', 'refundAmount', 'discount', 'date', 'notes', 'createdAt',
+    'updatedAt', 'cancelled', 'cancelReason', 'cancelledAt', 'cashNotReturned',
+    'costUnknown', 'costKnownZero', 'syncOpId', 'dataDamaged'], { items: 'items' }),
+  stockReceipts: sanitizedFields(['id', 'representativeId', 'representativeName',
+    'paidAmount', 'date', 'notes', 'createdAt', 'dataDamaged'],
+    { items: 'receiptItems' }),
+  representativeReturns: sanitizedFields(['id', 'representativeId',
+    'representativeName', 'paidAmount', 'date', 'notes', 'createdAt',
+    'dataDamaged'], { items: 'repReturnItems' }),
+  payments: sanitizedFields(['id', 'representativeId', 'representativeName',
+    'amount', 'stockReceiptId', 'date', 'notes', 'createdAt']),
+  expenses: sanitizedFields(['id', 'category', 'amount', 'date', 'notes',
+    'representativeId', 'representativeName', 'createdAt', 'updatedAt']),
+  stockMovements: sanitizedFields(['id', 'productId', 'productName', 'type',
+    'quantity', 'reference', 'date', 'notes']),
+  inventoryLayers: sanitizedFields(['id', 'productId', 'quantity',
+    'costUnknown', 'costKnownZero', 'receiptId', 'date', 'availableFrom',
+    'seq', 'createdAt']),
+  auditLogs: sanitizedFields(['id', 'action', 'entity', 'entityId', 'details',
+    'timestamp']),
+  openingInventoryDocs: sanitizedFields(['id', 'docNumber', 'openingDate',
+    'createdAt', 'updatedAt', 'approvedAt', 'createdBy', 'approvedBy',
+    'status', 'entryMode', 'itemCount', 'totalQuantity', 'unknownCostCount',
+    'notes', 'dataDamaged'], { groups: 'openingGroups', items: 'openingItems' }),
+  openingInventoryAdjustments: sanitizedFields(['id', 'docId', 'docNumber',
+    'adjustmentType', 'reason', 'adjustedBy', 'date', 'createdAt', 'notes',
+    'dataDamaged'], { items: 'adjustmentItems' }),
+  items: SANITIZED_ITEM_FIELDS,
+  receiptItems: SANITIZED_RECEIPT_ITEM_FIELDS,
+  repReturnItems: SANITIZED_REP_RETURN_ITEM_FIELDS,
+  openingItems: SANITIZED_OPENING_ITEM_FIELDS,
+  openingGroups: SANITIZED_OPENING_GROUP_FIELDS,
+  adjustmentItems: SANITIZED_ADJUSTMENT_ITEM_FIELDS,
+  settings: sanitizedFields(['name', 'phone', 'address', 'logo', 'currency',
+    'invoicePaperSize', 'openingCostSelfEntryAckAt']),
+  // صف الترخيص كله حالة جهاز — لا حقل منه يخرج منقّحًا (معروفًا كان أو مجهولًا)
+  license: {},
+  damagedCells: sanitizedFields(['table', 'id', 'field', 'error']),
+  moneyMarks: sanitizedFields(['table', 'id', 'at'], { fields: 'moneyMarkFields' }),
+  moneyMarkFields: sanitizedFields(['field', 'raw', 'readings']),
+  migrationNotice: sanitizedFields(['count', 'timestamp'],
+    { renames: 'migrationRenames' }),
+  migrationRenames: sanitizedFields(['invoiceId', 'oldNumber', 'newNumber']),
+  capacityNotice: sanitizedFields(['state', 'count', 'wall', 'limit', 'message']),
+  exportMeta: sanitizedFields(['kind', 'mode', 'label', 'costsStripped',
+    'includesCosts', 'includesLicenseCode', 'includesProfitPassword',
+    'sensitive', 'safeMode', 'exportedAt', 'formatVersion', 'digest'],
+    { sectionCounts: 'sectionCounts', sectionDigests: 'sectionDigests',
+      sanitizedDropped: 'sanitizedDropped' }),
+  sanitizedDropped: sanitizedFields(['unknownCount', 'unknownNames',
+    'unknownNamesTruncated', 'note'])
+};
+// known-but-sensitive: يسقط بلا تسمية في تقرير المجهول (تكلفة/سر/جهاز معروف)
+const SANITIZED_KNOWN_SENSITIVE = new Set([
+  ...SANITIZED_STRIP_KEYS,
+  'costAtSale', 'cost_at_sale', 'unit_cost', 'manual_unit_cost',
+  'costEstimatedCost', 'consumedLayers', 'consumed_layers', 'returnCostParts',
+  'return_cost_parts', 'cost_parts', 'restored_layers',
+  'restoredLayers', 'costParts', 'manualUnitCost', 'unitCost', 'purchasePrice',
+  'totalCost', 'totalValue', 'totalValuedAmount', 'profitPassword',
+  'settingsPasswordHash', 'hasProfitPassword', 'licenseCode', 'machineId',
+  'hwFingerprint', 'legacyPaidAt', 'machineIdHash', 'lastSeenAt',
+  'expiryBasis', 'activated', 'type', 'expiresAt', 'activatedAt', 'state',
+  'stateMessage', 'stateReasons', 'canRead', 'canWrite', 'canBackupExport',
+  'codeStatus', 'machineIdSource', 'persisted', 'uiPreferences',
+  'backupConfig', 'databaseTables', 'databaseSchema', 'externalModification',
+  'otherProfileNotice', '__loadRevision', 'preview', 'payload',
+  'payload_json', 'op_payload', 'itemsLoaded'
+]);
+function sanitizeKnownValue(v: any, context: string | null, report: any, pathName: string): any {
+  if (typeof v === 'string') return redactSanitizedAuditDetails(v);
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) {
+    // قائمة في سياق كائنات: كل عنصر بنفس السياق؛ قائمة ورقية (أسماء/أرقام)
+    // تمرّ عناصرها الورقية وتسقط الكائنات المجهولة البنية.
+    return v.map((x: any) => {
+      if (x && typeof x === 'object' && !Array.isArray(x) && context === SANITIZED_LEAF) {
+        noteSanitizedDrop(report, pathName);
+        return undefined;
+      }
+      return sanitizeKnownValue(x, context, report, pathName);
+    }).filter((x: any) => x !== undefined);
+  }
+  const schema = context ? SANITIZED_SCHEMA[context] : undefined;
+  if (!schema) { noteSanitizedDrop(report, pathName); return undefined; }
+  const out: any = {};
+  for (const [k, val] of Object.entries(v)) {
+    if (val === undefined) continue;
+    const childPath = pathName ? pathName + '.' + k : k;
+    if (!(k in schema)) {
+      // معروف حساس يسقط صامتًا من التقرير؛ المجهول أيًّا كان اسمه يُسمّى
+      if (!SANITIZED_KNOWN_SENSITIVE.has(k)) {
+        noteSanitizedDrop(report, childPath);
+      }
+      continue;
+    }
+    const childContext = schema[k];
+    if (childContext === SANITIZED_LEAF) {
+      if (val && typeof val === 'object') {
+        // بنية مجهولة داخل حقل ورقي معروف (قائمة ورقية تمرّ، كائن يسقط)
+        if (Array.isArray(val) && val.every((x: any) => !x || typeof x !== 'object')) {
+          out[k] = val.map((x: any) => sanitizeKnownValue(x, SANITIZED_LEAF, report, childPath));
+        } else {
+          noteSanitizedDrop(report, childPath);
+        }
+        continue;
+      }
+      out[k] = sanitizeKnownValue(val, SANITIZED_LEAF, report, childPath);
+    } else if (childContext === 'sectionCounts' || childContext === 'sectionDigests') {
+      // خريطة أقسام معروفة فقط: اسم قسم مجهول لا يخرج ولو عدّادًا
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+      const map: any = {};
+      for (const [sec, n] of Object.entries(val)) {
+        const base = sec.split('.')[0];
+        if (base in SANITIZED_SCHEMA.root || base === 'databaseTables') {
+          if (typeof n === 'number' || typeof n === 'string') map[sec] = n;
+        } else noteSanitizedDrop(report, childPath + '.' + sec);
+      }
+      out[k] = map;
+    } else if (childContext === 'moneyMarkFields') {
+      // علامة مبلغ على حقل تكلفة/سر تسقط كلها (raw يحمل الرقم نفسه)
+      const rows = Array.isArray(val) ? val : [];
+      out[k] = rows.filter((f: any) => {
+        const fname = String((f && f.field) || '');
+        const ok = ['openingBalance', 'salePrice', 'subtotal', 'discount',
+          'total', 'amount', 'refundAmount', 'paidAmount'].includes(fname);
+        if (!ok) noteSanitizedDrop(report, childPath + '.' + (fname || '<unnamed>'));
+        return ok;
+      }).map((f: any) => sanitizeKnownValue(f, 'moneyMarkFields', report, childPath));
+    } else {
+      const cleaned = sanitizeKnownValue(val, childContext, report, childPath);
+      if (cleaned !== undefined) out[k] = cleaned;
+    }
+  }
+  return out;
+}
+/**
+ * المنقّح التصديري: قائمة سماح بالمخطط المعروف وحده.
+ * context: 'root' أو اسم قسم/سياق فرعي. report اختياري لتقرير السقوط.
+ */
+function stripSanitizedDeep(v: any, context = 'root', report: any = null): any {
+  const ctx = SANITIZED_SCHEMA[context] ? context : 'root';
+  const cleaned = sanitizeKnownValue(v, ctx, report, ctx === 'root' ? '' : ctx);
+  return cleaned === undefined ? (Array.isArray(v) ? [] : {}) : cleaned;
+}
+export function exportToJSON(mode: 'full' | 'sanitized' = 'full', uiPreferences?: any): string {
   const data: any = loadData();
+  // تصدير حرفي: ذاكرة الشاشة تحمل نافذة تدقيق/حركات مقصوصة (500/10000).
+  // كتابة ملف منها كان يضيّع الباقي صامتًا — يُرفض بالاسم ويُوجَّه لتصدير
+  // قاعدة البيانات المتدفق الذي يقرأ كل الصفوف من القرص.
+  if (data.auditLogsTruncated || data.stockMovementsTruncated) {
+    throw new Error(
+      `التصدير من الذاكرة ناقص: سجل التدقيق ${data.auditLogs?.length || 0} من أصل ${data.auditLogsTotal ?? '?'} وحركات المخزون ${data.stockMovements?.length || 0} من أصل ${data.stockMovementsTotal ?? '?'} — استخدم تصدير JSON من الإعدادات (يقرأ القاعدة كاملة) حتى لا يضيع صف.`
+    );
+  }
   if ((data.invoices || []).some((inv: any) => inv && inv.itemsLoaded === false)) {
     throw new Error('بنود بعض الفواتير غير محمّلة — التصدير من الذاكرة كان سيكتب بنوداً فارغة. استخدم تصدير قاعدة البيانات.');
   }
-  if (mode === 'full') return JSON.stringify({ ...data, exportMeta: { kind: 'full-json', mode: 'full', label: 'نسخة كاملة تشمل كل شيء (غير مشفرة)', sensitive: true } }, null, 2);
+  if (mode === 'full') return JSON.stringify({ ...data,
+    // الكامل حرفيًا: تفضيلات الواجهة كلها (معروفها ومجهولها) كما هي
+    ...(uiPreferences && typeof uiPreferences === 'object'
+      ? { uiPreferences } : {}),
+    exportMeta: { kind: 'full-json', mode: 'full', label: 'نسخة كاملة تشمل كل شيء (غير مشفرة)', sensitive: true } }, null, 2);
   const strip = (rows: any[]) => (rows || []).map((r: any) => ({ ...r, totalValue: undefined, totalCost: undefined, items: Array.isArray(r?.items) ? r.items.map((it: any) => { const { costAtSale, unitCost, purchasePrice, ...rest } = it || {}; return rest; }) : r?.items }));
-  // D2: تفاصيل التدقيق نص حر فيه سعر الشراء — تُحجب في المنقّح وحده.
-  const redactDetails = (text: any) => String(text ?? '')
-    .replace(/(enc1:[A-Za-z0-9+/=.]+|scrypt:[0-9a-fA-F:]+)/g, '[محذوف]')
-    .replace(/((?:سعر الشراء|سعر التكلفة|تكلفة الوحدة|تكلفة المبيعات|التكلفة المعروفة|التكلفة|صافي الربح[^:|]*|الربح المعروف|الربح|كود التفعيل|كلمة سر[^:|]*|purchasePrice|unitCost|costAtSale|totalCost|profitPassword|settingsPasswordHash|licenseCode)\s*[:：]\s*)(\{[^{}]*\}|[^\s|،؛]+(?:\s*[←→]\s*[^\s|،؛]+)?)/g, '$1[محذوف]');
-  return JSON.stringify({ ...data,
-    exportMeta: { kind: 'sanitized-json', mode: 'sanitized', label: 'ملف منقّح للمشاركة (منزوع التكلفة والأسرار)', sensitive: false },
+  // قائمة سماح بالمخطط المعروف (نفس db.cjs): المجهول يسقط مسمّى،
+  // والمعروف البريء ينجو، ونص التدقيق الحر تُحجب عناوينه السرية.
+  const dropReport = newSanitizedDropReport();
+  const payload = stripSanitizedDeep({ ...data,
     products: (data.products || []).map((p: any) => ({ ...p, purchasePrice: undefined })),
     invoices: strip(data.invoices), returns: strip(data.returns), stockReceipts: strip(data.stockReceipts),
     representativeReturns: strip(data.representativeReturns), openingInventoryDocs: strip(data.openingInventoryDocs),
     inventoryLayers: (data.inventoryLayers || []).map((l: any) => ({ ...l, unitCost: undefined })),
-    auditLogs: (data.auditLogs || []).map((a: any) => ({ ...a, details: redactDetails(a?.details) })),
-    license: data.license ? { ...data.license, licenseCode: undefined, machineId: undefined } : data.license,
     settings: { ...data.settings, profitPassword: '', settingsPasswordHash: undefined }
-  }, null, 2);
+  }, 'root', dropReport);
+  payload.exportMeta = { kind: 'sanitized-json', mode: 'sanitized', label: 'ملف منقّح للمشاركة (منزوع التكلفة والأسرار)', sensitive: false,
+    ...(sanitizedDropSummary(dropReport) ? { sanitizedDropped: sanitizedDropSummary(dropReport) } : {}) };
+  return JSON.stringify(payload, null, 2);
 }
 
 // Band A: سقف مسار الويب الاحتياطي — المتصفح يحمل الملف كله في الذاكرة
@@ -1060,7 +2515,7 @@ export async function exportToJSONAsync(mode: 'full' | 'sanitized' = 'full', uiP
     if (res?.success) return res.data;
     throw new Error(res?.error || 'تعذّر تصدير قاعدة البيانات');
   }
-  return exportToJSON(mode);
+  return exportToJSON(mode, uiPreferences);
 }
 
 function validateImportedJsonShape(raw: any): { ok: boolean; error?: string } {
@@ -1088,6 +2543,97 @@ function validateImportedJsonShape(raw: any): { ok: boolean; error?: string } {
   if (stringItems.length) {
     const named = stringItems.slice(0, 8).join('، ') + (stringItems.length > 8 ? ` و${stringItems.length - 8} غيرها` : '');
     return { ok: false, error: `الاستيراد لم يُنفَّذ: بنود ${stringItems.length} مستند جاية نصاً مش قائمة بنود (${named}) — البنود لازم تكون قائمة داخل المستند. لم يُستبدل شيء ولم تُمس بياناتك. صحّح شكل البنود في الملف ثم استورد من جديد.` };
+  }
+  // عالي ١٣ (تحقق 1.7.67): نفس بوابة Electron في مسار المتصفح —
+  // عائلة الأقواس/إشارة RTL في أي حقل رقمي تُرفض بالاسم قبل الكتابة،
+  // فلا تتخزن نصاً يخرج رصيده +1000. السالب الصريح وحده يمر.
+  const signProblem = (value: any): boolean => {
+    if (typeof value !== 'string') return false;
+    const text = value.trim();
+    if (!text) return false;
+    // تحقق لاحق ١٣: مرآة Electron — إشارة مع عملة/في الآخر/بعد
+    // العملة مرفوضة؛ الملتصقة برقم صريح وحده («-1000») تمرّ.
+    const plainSigned = /^[+-]?(?:[\d\u0660-\u0669\u06F0-\u06F9][\d.,\u066B\u066C\u0660-\u0669\u06F0-\u06F9]*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text);
+    return /[()（）]/.test(text)
+      || /[\u200E\u200F\u202A-\u202E\u2066-\u2069\u061C\u2212\u2010-\u2015\uFE58\uFE63\uFF0D]/.test(text)
+      || (/[+-]/.test(text) && !plainSigned)
+      || /[\d\u0660-\u0669\u06F0-\u06F9]\s+[\d\u0660-\u0669\u06F0-\u06F9]/.test(text);
+  };
+  const numericSpecs: Array<[string, string, string[], string[]]> = [
+    ['customers', 'عميل', ['openingBalance'], []],
+    ['representatives', 'مندوب', ['openingBalance'], []],
+    ['products', 'صنف', ['purchasePrice', 'salePrice', 'minStock', 'currentStock'], []],
+    ['invoices', 'فاتورة', ['subtotal', 'discount', 'total', 'paidAmount'], ['quantity', 'unitPrice', 'total', 'costAtSale']],
+    ['returns', 'مرتجع', ['total', 'totalCost', 'refundAmount', 'discount'], ['quantity', 'unitPrice', 'total', 'costAtSale']],
+    ['collections', 'تحصيل', ['amount'], []],
+    ['customerSettlements', 'تسوية عميل', ['amount'], []],
+    ['stockReceipts', 'استلام', ['totalValue', 'paidAmount'], ['quantity', 'unitCost', 'unitPrice', 'total']],
+    ['representativeReturns', 'مرتجع مندوب', ['totalValue', 'paidAmount'], ['quantity', 'unitPrice', 'unitCost', 'total']],
+    ['payments', 'دفعة', ['amount'], []],
+    ['expenses', 'مصروف', ['amount'], []],
+    ['inventoryLayers', 'طبقة مخزون', ['quantity', 'unitCost'], []],
+    ['stockMovements', 'حركة مخزون', ['quantity'], []],
+    ['openingInventoryDocs', 'مستند أول مدة', ['totalValuedAmount', 'totalQuantity'], ['quantity', 'unitCost', 'total']],
+    ['openingInventoryAdjustments', 'تسوية أول مدة', [], ['quantity', 'deltaQuantity', 'previousStock', 'newStock', 'unitCost']]
+  ];
+  const signProblems: string[] = [];
+  for (const [key, label, fields, itemFields] of numericSpecs) {
+    if (!Array.isArray(raw[key])) continue;
+    raw[key].forEach((row: any, index: number) => {
+      if (!row || typeof row !== 'object') return;
+      const name = String(row.number || row.docNumber || row.name || row.id || `#${index + 1}`);
+      for (const field of fields) {
+        if (field in row && signProblem(row[field])) {
+          signProblems.push(`${label} ${name}: ${field} = «${String(row[field]).trim()}»`);
+        }
+      }
+      if (Array.isArray(row.items)) {
+        row.items.forEach((it: any, i: number) => {
+          if (!it || typeof it !== 'object') return;
+          for (const field of itemFields) {
+            if (field in it && signProblem(it[field])) {
+              signProblems.push(`${label} ${name} — بند ${i + 1}: ${field} = «${String(it[field]).trim()}»`);
+            }
+          }
+        });
+      }
+      // تحقق لاحق ١٣: مرآة مسح Electron المتداخل — شرائح التكلفة
+      // وunknownQty وتكلفة حركة المخزون ورصيد المندوب في أي عمق،
+      // عدا ما فحصته المواصفة في الصف وبنوده.
+      const numericKeys = new Set(['openingBalance', 'balance', 'quantity', 'unitCost', 'cost',
+        'manualUnitCost', 'costAtSale', 'unitPrice', 'unitPriceAfterDiscount', 'purchasePrice',
+        'salePrice', 'total', 'subtotal', 'discount', 'paidAmount', 'amount', 'totalValue',
+        'totalCost', 'refundAmount', 'totalValuedAmount', 'minStock', 'currentStock',
+        'unknownQty', 'stockShortfall', 'shortfallQty', 'consumedFutureStock', 'deltaQuantity',
+        'previousStock', 'newStock', 'totalQuantity', 'discountSharePi', 'seq']);
+      const negativeOk = new Set(['openingBalance', 'balance', 'currentStock', 'deltaQuantity', 'previousStock', 'newStock']);
+      const walk = (node: any, pathLabel: string, depth: number): void => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { node.forEach((v: any, i: number) => walk(v, `${pathLabel}[${i + 1}]`, depth)); return; }
+        for (const [field, value] of Object.entries(node)) {
+          const here = pathLabel ? `${pathLabel}.${field}` : field;
+          const covered = (depth === 0 && fields.includes(field))
+            || (depth === 1 && pathLabel.startsWith('items[') && itemFields.includes(field));
+          if (!covered && numericKeys.has(field) && value !== null && value !== undefined
+            && !(typeof value === 'string' && value.trim() === '')) {
+            if (signProblem(value)) {
+              signProblems.push(`${label} ${name}: ${here} = «${String(value).trim()}»`);
+            } else if (typeof value === 'number' && Number.isFinite(value) && value < 0 && !negativeOk.has(field)) {
+              signProblems.push(`${label} ${name}: ${here} = ${value} (قيمة سالبة)`);
+            } else if (typeof value === 'string' && /^-[\d.]+$/.test(value.trim()) && !negativeOk.has(field)) {
+              signProblems.push(`${label} ${name}: ${here} = «${value.trim()}» (قيمة سالبة)`);
+            }
+          }
+          if (value && typeof value === 'object') walk(value, here, depth + 1);
+        }
+      };
+      walk(row, '', 0);
+    });
+  }
+  if (signProblems.length) {
+    const named = signProblems.slice(0, 8).join(' · ')
+      + (signProblems.length > 8 ? ` و${signProblems.length - 8} غيرها` : '');
+    return { ok: false, error: `الاستيراد لم يُنفَّذ: الملف فيه ${signProblems.length} قيمة بأقواس/إشارة ملتبسة مرفوضة في الاستيراد — ${named}. اكتب الرقم صريحاً بإشارته إن كان سالباً. لم يُستبدل شيء ولم تُمس بياناتك.` };
   }
   return { ok: true };
 }
@@ -1150,6 +2696,7 @@ export function reallocateImportCosts(
   const filledStockByPid = new Map<string, number>();
   const filledAbsent: string[] = [];
   const filledZero: string[] = [];
+  const filledNegative: string[] = [];
   const mismatches: string[] = [];
   for (const pid of pids) {
     let realloc: any;
@@ -1172,7 +2719,7 @@ export function reallocateImportCosts(
           .filter((it: any) => it && String(it.productId || '') === pid)
           .reduce((x: number, it: any) => x + (Number(it[field]) || 0), 0), 0);
       const openingQty = (data.openingInventoryDocs || [])
-        .filter((d: any) => !d.status || d.status === 'approved')
+        .filter((d: any) => isOpeningDocApproved(d))
         .reduce((sum: number, d: any) => sum + (Array.isArray(d.items) ? d.items : [])
           .filter((it: any) => it && String(it.productId || '') === pid)
           .reduce((x: number, it: any) => x + (Number(it.quantity) || 0), 0), 0);
@@ -1197,14 +2744,18 @@ export function reallocateImportCosts(
       const stock = stockMissing ? null : Number((rawProd ?? prod)?.currentStock);
       const prodName = String(prod?.name || rawProd?.name || pid);
       let rebuild = false;
-      if (prod && stockMissing && expected !== null) {
+      if (prod && stockMissing && expected !== null && Math.abs(expected) <= 1000000000) {
         filledStockByPid.set(pid, expected);
         filledAbsent.push(`«${prodName}» = ${expected} من ${source}`);
+        // متوسط ٣٠ (دمج 1.7.67): الملء السالب لا يمر كرقم عادي في قائمة —
+        // تحذير صريح باسمه وقيمته وسببه (بيع فوق المستلم)، وحدّ أقصى للمقدار.
+        if (expected < 0) filledNegative.push(`«${prodName}» اتملى رصيده الناقص بقيمة سالبة ${expected} من ${source} — مستنداته باعت/خرجت أكتر ما استلمت بمقدار ${Math.abs(expected)}، راجع مستنداته`);
         rebuild = ownLayers.length === 0;
       } else if (prod && stock !== null && Number.isFinite(stock) && expected !== null && Math.abs(stock - expected) > 0.005) {
-        if (stock === 0 && !opts?.fullMode) {
+        if (stock === 0 && !opts?.fullMode && Math.abs(expected) <= 1000000000) {
           filledStockByPid.set(pid, expected);
           filledZero.push(`«${prodName}» كان صفراً صريحاً وبقى ${expected} من ${source}`);
+          if (expected < 0) filledNegative.push(`«${prodName}» اتملى رصيده الصفر بقيمة سالبة ${expected} من ${source} — مستنداته باعت/خرجت أكتر ما استلمت بمقدار ${Math.abs(expected)}، راجع مستنداته`);
           rebuild = ownLayers.length === 0;
         } else {
           mismatches.push(`«${prodName}» رصيده في الملف ${stock} و${source} ${expected}`);
@@ -1218,30 +2769,16 @@ export function reallocateImportCosts(
     }
     if (!opts?.fullMode) {
       invoices = invoices.map((inv: any) => {
-        if (!(Array.isArray(inv.items) ? inv.items : []).some((it: any) => it && it.productId === pid)) return inv;
+        if (!(Array.isArray(inv.items) ? inv.items : []).some((it: any) => it && String(it.productId ?? '') === pid)) return inv;
         const items = inv.items.map((it: any, idx: number) => {
-          if (!it || it.productId !== pid) return it;
+          if (!it || String(it.productId ?? '') !== pid) return it;
           const lc = realloc.lineCosts.get(`${inv.id}#${idx}`);
           if (!lc) return it;
-          const { stockShortfall: _sh, costEstimated: _ce, unknownQty: _uq, ...rest } = it;
-          // XLSX33-12: تكلفة وقت البيع المختومة في الملف لا تُعاد كتابتها.
-          const preservedCost = it.costAtSale !== null && it.costAtSale !== undefined
-            && String(it.costAtSale).trim() !== '' && Number.isFinite(Number(it.costAtSale))
-            ? Number(it.costAtSale) : null;
-          const partial = preservedCost === null && Number(lc.stockShortfall || 0) > 0.000001;
-          const isUnknown = preservedCost !== null
-            ? (it.costUnknown === true || !(preservedCost > 0))
-            : (lc.costUnknown === true || partial);
-          if (isUnknown) { unknownLines += 1; } else { fixedLines += 1; }
-          return {
-            ...rest,
-            costAtSale: preservedCost !== null ? preservedCost : lc.costAtSale,
-            ...(isUnknown ? { costUnknown: true } : { costUnknown: undefined }),
-            ...(partial ? { costEstimated: true, unknownQty: lc.stockShortfall } : { costEstimated: undefined }),
-            ...(partial ? { stockShortfall: lc.stockShortfall } : {}),
-            consumedLayers: Array.isArray(it.consumedLayers) && it.consumedLayers.length
-              ? it.consumedLayers : lc.consumedLayers
-          };
+          // عالي ٤ (تحقق 1.7.67): الختم رقماً وشرائحَ، والمجهول
+          // الصريح في الملف لا يُملأ FIFO — الغياب وحده يُملأ.
+          const merged = mergeReallocatedLineCost(it, lc, { fillUnknown: false });
+          if (merged.unknown) { unknownLines += 1; } else { fixedLines += 1; }
+          return merged.item;
         });
         return { ...inv, items };
       });
@@ -1250,6 +2787,7 @@ export function reallocateImportCosts(
   const namedList = (rows: string[]) => rows.slice(0, 8).join('، ') + (rows.length > 8 ? ` و${rows.length - 8} غيرها` : '');
   const warnings: string[] = [];
   if (filledAbsent.length) warnings.push(`أرصدة أصناف كانت غايبة من الملف واتملت (${filledAbsent.length}): ${namedList(filledAbsent)}.`);
+  if (filledNegative.length) warnings.push(`⚠️ أرصدة سالبة عند ملء الناقص (${filledNegative.length}): ${namedList(filledNegative)}.`);
   if (filledZero.length) warnings.push(`أرصدة أصناف كانت صفراً صريحاً ومستنداتها/طبقاتها تقول غير صفر، فاتملت (${filledZero.length}): ${namedList(filledZero)}. راجعها لو الصفر كان مقصوداً.`);
   if (mismatches.length) warnings.push(`أرصدة أصناف صريحة في الملف تخالف طبقاتها/مستنداتها ولم تُكتب فوقها (${mismatches.length}): ${namedList(mismatches)}. الرصيد الصريح فضل كما هو — راجع الفرق قبل الاعتماد على تقييم المخزون.`);
   if (rebuiltLayers.length || filledStockByPid.size) {
@@ -1306,6 +2844,7 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
       let importOpts: any = undefined;
       let costNote: string | null = null;
       let prepareWarnings: string[] = [];
+      let reallocWarnings: string[] = [];
       if (typeof (window as any).electronAPI?.dbPrepareImportJson === 'function') {
         const prep = await (window as any).electronAPI.dbPrepareImportJson(json, absentFromFile);
         if (prep && prep.success === false) {
@@ -1353,6 +2892,10 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
           }
           const re = reallocStats;
           prepareWarnings = Array.isArray(prep.warnings) ? prep.warnings : [];
+          // متوسط ٣٠ (تحقق 1.7.67): تحذيرات إعادة التخصيص (ملء رصيد
+          // سالب/اختلاف رصيد مسمّى) كانت تسقط في مسار Electron وحده —
+          // المتصفح يمرّرها وElectron يبتلعها. تُحمل للنتيجة كما هي.
+          reallocWarnings = Array.isArray(re.warnings) ? re.warnings : [];
           costNote = re.fixedLines + re.unknownLines > 0
             ? `اتحسبت التكلفة من طبقات المخزون (الملف مش نسخة احتياطية كاملة): ${re.fixedLines} سطر`
               + (re.unknownLines > 0 ? ` · و${re.unknownLines} سطر فضل «تكلفة غير معروفة» (مستبعد من الربح المؤكد)` : '')
@@ -1390,10 +2933,11 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
         : 'النسخة المستوردة مفيهاش كلمة سر أرباح (ملف منقّح/قديم). عيّن كلمة سر جديدة الآن من صفحة الأرباح.';
       return {
         success: true,
-        message: 'تم الاستيراد بنجاح',
+        message: '✓ نجح الاستيراد',
         warnings: [
           ...(passwordNotice ? [passwordNotice] : []),
           ...(costNote ? [costNote] : []),
+          ...reallocWarnings,
           ...prepareWarnings,
           ...(Array.isArray(res?.warnings) ? res.warnings : [])
         ],
@@ -1431,7 +2975,7 @@ export async function importFromJSONAsync(json: string): Promise<{ success: bool
     try {
       writeLocalMirror(webData);
     } catch { /* ignore quota */ }
-    return { success: true, message: 'تم الاستيراد بنجاح', warnings: [...webRe.warnings, ...emptyItemsWarnings], summary };
+    return { success: true, message: '✓ نجح الاستيراد', warnings: [...webRe.warnings, ...emptyItemsWarnings], summary };
   } catch (e: any) {
     return { success: false, message: e.message || 'خطأ في قراءة الملف' };
   }

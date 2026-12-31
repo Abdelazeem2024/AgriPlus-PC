@@ -207,5 +207,5 @@ input, textarea, select, button { pointer-events: auto; }
   color: inherit !important;
 }
 
-/* بطاقة التحديث: نص الأزرار مقروء في الداكن والفاتح (لا أبيض على أبيض) */
-.dark [data-update-banner] button { color: #f1f5f9 !important; background-color: #1e293b !important; border-color: #64748b !important; }
+/* زر التحديث في القائمة: نص الأزرار مقروء في الداكن والفاتح (لا أبيض على أبيض) */
+.dark [data-update-control] button { color: #f1f5f9 !important; background-color: #1e293b !important; border-color: #64748b !important; }

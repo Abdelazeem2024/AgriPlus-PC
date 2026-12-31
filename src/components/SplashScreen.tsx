@@ -27,7 +27,6 @@ export default function SplashScreen({ onFinish, ready = true }: Props) {
           className="w-48 h-48 object-contain mb-6 drop-shadow-2xl"
         />
         <h1 className="text-4xl font-bold text-white mb-2">Agri Plus</h1>
-        <p className="text-lg text-emerald-300 font-medium">إدارة ذكية... ونمو مستمر</p>
         <div className="mt-8 w-48 h-1 bg-white/20 rounded-full overflow-hidden">
           <div className="h-full bg-accent-bg rounded-full animate-pulse" style={{ width: '70%' }} />
         </div>

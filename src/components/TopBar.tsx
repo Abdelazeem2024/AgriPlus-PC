@@ -1,22 +1,17 @@
 import { useState, useMemo, useRef, useEffect } from 'react';
 import { licenseExpiryNotice, licenseBadge, TRIAL_HELP_TEXT } from '../lib/licenseUi';
-import { Search, Moon, Sun, Bell, Plus, Users, Package, FileText, UserCheck, AlertTriangle } from 'lucide-react';
+import { Search, Moon, Sun, Bell, Plus, Users, Package, FileText, UserCheck, AlertTriangle, Wallet, Receipt, RotateCcw, PackagePlus } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { useNavigate } from 'react-router-dom';
-import { includesArabic, formatRemainingDaysAr } from '../lib/utils';
+import { formatRemainingDaysAr } from '../lib/utils';
+import { quickSearch, type QuickSearchType } from '../lib/quickSearch';
 import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
 import { fetchAnnouncements, announcementsEnabled, type Announcement } from '../lib/announcements';
 import { getDesktopUpdates, type UpdateState } from '../lib/desktopUpdates';
 import { notifyNewArrivals } from '../lib/notificationSound';
 import { countUnreadNotifications, markNotificationsRead } from '../lib/notificationBadge';
 
-interface SearchResult {
-  id: string;
-  type: 'customer' | 'product' | 'representative' | 'invoice';
-  label: string;
-  sub: string;
-  go: () => void;
-}
+interface SearchResult { id: string; type: QuickSearchType; label: string; sub: string; go: () => void; }
 
 export default function TopBar() {
   const { darkMode, toggleDarkMode, trialDaysLeft, licenseValid, data } = useApp();
@@ -73,43 +68,10 @@ export default function TopBar() {
     [data.products]
   );
 
-  const results = useMemo<SearchResult[]>(() => {
-    const q = query.trim();
-    if (!q) return [];
-    const out: SearchResult[] = [];
-
-    let cCount = 0;
-    for (const c of data.customers) {
-      if (includesArabic(c.name, q) || includesArabic(c.phone, q)) {
-        out.push({ id: c.id, type: 'customer', label: c.name, sub: c.phone || 'عميل', go: () => navigate(`/customers/${c.id}/statement`) });
-        if (++cCount >= 5) break;
-      }
-    }
-    let rCount = 0;
-    for (const r of data.representatives) {
-      if (includesArabic(r.name, q) || includesArabic(r.phone, q)) {
-        out.push({ id: r.id, type: 'representative', label: r.name, sub: r.phone || 'مندوب', go: () => navigate(`/representatives/${r.id}/statement`) });
-        if (++rCount >= 5) break;
-      }
-    }
-    let pCount = 0;
-    for (const p of data.products) {
-      if (includesArabic(p.name, q) || includesArabic(p.tradeName, q) || includesArabic(p.activeIngredient, q)) {
-        out.push({ id: p.id, type: 'product', label: p.name, sub: p.tradeName || 'صنف', go: () => navigate('/products') });
-        if (++pCount >= 5) break;
-      }
-    }
-    let iCount = 0;
-    for (const inv of data.invoices) {
-      if (includesArabic(inv.number, q) || includesArabic(inv.customerName, q)) {
-        out.push({ id: inv.id, type: 'invoice', label: inv.number, sub: inv.customerName, go: () => navigate(`/invoices/${inv.id}/edit`) });
-        if (++iCount >= 5) break;
-      }
-    }
-
-    return out.slice(0, 15);
-  }, [query, data, navigate]);
-
+  const results = useMemo<SearchResult[]>(
+    () => quickSearch(data, query).map(h => ({ ...h, go: () => navigate(h.route) })),
+    [query, data, navigate]
+  );
   useEffect(() => { setActiveIndex(0); }, [query]);
 
   useEffect(() => {
@@ -162,8 +124,8 @@ export default function TopBar() {
     });
   };
 
-  const typeIcon = { customer: Users, product: Package, representative: UserCheck, invoice: FileText } as const;
-  const typeLabel = { customer: 'عميل', product: 'صنف', representative: 'مندوب', invoice: 'فاتورة' } as const;
+  const typeIcon = { customer: Users, product: Package, representative: UserCheck, invoice: FileText, collection: Wallet, settlement: Wallet, expense: Receipt, return: RotateCcw, repReturn: RotateCcw, purchase: PackagePlus, repPayment: Wallet } as const;
+  const typeLabel = { customer: 'عميل', product: 'صنف', representative: 'مندوب', invoice: 'فاتورة', collection: 'تحصيل', settlement: 'تسوية', expense: 'مصروف', return: 'مرتجع', repReturn: 'مرتجع مندوب', purchase: 'شراء', repPayment: 'دفعة مندوب' } as const;
 
   return (
     <header className="h-16 bg-surface border-b border-slate-200 dark:border-slate-700 flex items-center justify-between px-6 shrink-0">
@@ -176,7 +138,7 @@ export default function TopBar() {
             onChange={e => { setQuery(e.target.value); setOpen(true); }}
             onFocus={() => query && setOpen(true)}
             onKeyDown={handleKeyDown}
-            placeholder="بحث سريع في كل شيء... (عملاء، أصناف، مندوبين، فواتير)"
+            placeholder="بحث سريع: عملاء، أصناف، فواتير، تحصيلات، مصروفات، مرتجعات، شراء"
             autoComplete="off"
             className="w-full pr-10 pl-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 border-0 focus:ring-2 focus:ring-secondary text-sm outline-none"
           />

@@ -8,7 +8,8 @@
 declare const __AGRI_ANNOUNCE_URL__: string;
 declare const __AGRI_ANNOUNCE_PUBKEY_HEX__: string;
 
-export type Announcement = { id: string; title: string; body: string; date: string; imageUrl?: string };
+export type Announcement = { id: string; title: string; body: string; date: string; imageUrl?: string; expiresAt?: string };
+export type AnnouncementMeta = { seq?: number; expiresAt?: string };
 
 export function announceConfig(): { url: string; pubkeyHex: string } {
   const url = typeof __AGRI_ANNOUNCE_URL__ !== 'undefined' ? String(__AGRI_ANNOUNCE_URL__ || '') : '';
@@ -26,7 +27,7 @@ export function isValidAnnouncementImageUrl(value: unknown): boolean {
     && /^https:\/\/abdelazeem2024\.github\.io\/[^\s|]+$/i.test(value);
 }
 
-export function canonicalAnnouncements(list: Announcement[]): string {
+export function canonicalAnnouncements(list: Announcement[], meta?: AnnouncementMeta): string {
   const norm = (list || []).map(a => {
     const item: Record<string, string> = {
       body: String(a.body || ''),
@@ -36,9 +37,78 @@ export function canonicalAnnouncements(list: Announcement[]): string {
     };
     // بيتدخل بس لو موجود، فتوقيع ملف قديم بلا صورة يفضل صالح.
     if (a.imageUrl) item.imageUrl = String(a.imageUrl);
+    if (a.expiresAt) item.expiresAt = String(a.expiresAt);
     return item;
   });
+  // منخفض ٣٤: التسلسل والانتهاء داخل التوقيع نفسه — إعادة ملف قديم موقّع
+  // لا تمرّ، وتبديل seq/expiresAt يكسر التوقيع. بلا meta = صيغة قديمة حرفيًا.
+  if (meta && (meta.seq !== undefined || meta.expiresAt)) {
+    return JSON.stringify({
+      announcements: norm,
+      ...(meta.expiresAt ? { expiresAt: String(meta.expiresAt) } : {}),
+      ...(meta.seq !== undefined ? { seq: Number(meta.seq) } : {})
+    });
+  }
   return JSON.stringify(norm);
+}
+
+const SEQ_KEY = 'agri-announce-seq-v1';
+export function storedAnnouncementSeq(): { seq: number; hash: string } {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SEQ_KEY) || 'null');
+    if (raw && Number.isSafeInteger(raw.seq) && raw.seq > 0) return { seq: raw.seq, hash: String(raw.hash || '') };
+  } catch { /* تخزين غير متاح */ }
+  return { seq: 0, hash: '' };
+}
+
+/** قرار قبول حمولة موقّعة: تسلسل لا يرجع، نفس التسلسل بمحتوى آخر مرفوض،
+ *  منتهي الصلاحية مرفوض/مصفّى، وملف قديم بلا تسلسل لا يمر بعد رؤية تسلسل
+ *  (منع الرجوع) ولا بعد ٩٠ يومًا من تاريخه (حدّ لإعادة القديم). */
+export function acceptAnnouncements(
+  list: Announcement[], meta: AnnouncementMeta | undefined,
+  stored: { seq: number; hash: string }, today: string
+): { ok: boolean; reason: string; list: Announcement[] } {
+  // تسلسل حاضر لكن تالف (كسري/سالب/صفر) لا ينزل لصيغة قديمة قابلة للإعادة.
+  if (meta && meta.seq !== undefined && !(Number.isSafeInteger(meta.seq) && Number(meta.seq) > 0)) {
+    return { ok: false, reason: 'bad-seq', list: [] };
+  }
+  const validDay = (v: unknown) => {
+    const s = String(v || '').slice(0, 10);
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+    if (!m) return '';
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return d.getFullYear() === Number(m[1]) && d.getMonth() === Number(m[2]) - 1 && d.getDate() === Number(m[3]) ? s : '';
+  };
+  if (meta && meta.expiresAt && !validDay(meta.expiresAt)) {
+    return { ok: false, reason: 'bad-expiry', list: [] };
+  }
+  const seq = meta && Number.isSafeInteger(meta.seq) && Number(meta.seq) > 0 ? Number(meta.seq) : 0;
+  if (meta && meta.expiresAt && String(meta.expiresAt).slice(0, 10) < today) {
+    return { ok: false, reason: 'expired', list: [] };
+  }
+  if (seq && seq < stored.seq) return { ok: false, reason: 'replay-old-seq', list: [] };
+  if (!seq && stored.seq > 0) return { ok: false, reason: 'downgrade-no-seq', list: [] };
+  const hash = canonicalAnnouncements(list, meta);
+  if (seq && seq === stored.seq && stored.hash && stored.hash !== hash) {
+    return { ok: false, reason: 'same-seq-different-content', list: [] };
+  }
+  const cutoff = new Date(today + 'T00:00:00'); cutoff.setDate(cutoff.getDate() - 90);
+  const cutoffStr = cutoff.toISOString().slice(0, 10);
+  const fresh = (list || []).filter(a => {
+    if (a.expiresAt && (!validDay(a.expiresAt) || String(a.expiresAt).slice(0, 10) < today)) return false;
+    // قديم بلا تسلسل وبلا تاريخ صالح/بتاريخ مستقبلي = إعادة لا تنتهي، فيُصفّى.
+    if (!seq && (!validDay(a.date) || String(a.date).slice(0, 10) < cutoffStr || String(a.date).slice(0, 10) > today)) return false;
+    return true;
+  });
+  return { ok: true, reason: seq ? 'seq' : 'legacy-bounded', list: fresh };
+}
+
+export function rememberAnnouncementSeq(list: Announcement[], meta: AnnouncementMeta | undefined): void {
+  const seq = meta && Number.isSafeInteger(meta.seq) && Number(meta.seq) > 0 ? Number(meta.seq) : 0;
+  if (!seq) return;
+  try {
+    localStorage.setItem(SEQ_KEY, JSON.stringify({ seq, hash: canonicalAnnouncements(list, meta) }));
+  } catch { /* ignore */ }
 }
 
 function hexToBytes(hex: string): Uint8Array {
@@ -51,7 +121,8 @@ function hexToBytes(hex: string): Uint8Array {
 export async function verifyAnnouncements(
   list: Announcement[],
   signatureHex: string,
-  pubkeyHex: string
+  pubkeyHex: string,
+  meta?: AnnouncementMeta
 ): Promise<boolean> {
   try {
     if (!/^[0-9a-fA-F]{128}$/.test(String(signatureHex || '').trim())) return false;
@@ -59,7 +130,7 @@ export async function verifyAnnouncements(
     const subtle = (globalThis.crypto && globalThis.crypto.subtle) as SubtleCrypto | undefined;
     if (!subtle) return false;
     const key = await subtle.importKey('raw', hexToBytes(pubkeyHex) as BufferSource, { name: 'Ed25519' }, false, ['verify']);
-    const msg = new TextEncoder().encode(canonicalAnnouncements(list));
+    const msg = new TextEncoder().encode(canonicalAnnouncements(list, meta));
     return await subtle.verify({ name: 'Ed25519' }, key, hexToBytes(signatureHex) as BufferSource, msg as BufferSource);
   } catch {
     return false;
@@ -92,11 +163,21 @@ async function fetchAnnouncementsOnce(): Promise<Announcement[]> {
       .map((a: any) => ({
         id: String(a.id), title: String(a.title),
         body: String(a.body || ''), date: String(a.date || ''),
-        ...(a.imageUrl ? { imageUrl: String(a.imageUrl) } : {})
+        ...(a.imageUrl ? { imageUrl: String(a.imageUrl) } : {}),
+        ...(a.expiresAt ? { expiresAt: String(a.expiresAt) } : {})
       }));
     if (!list.length) return [];
-    const ok = await verifyAnnouncements(list, String(payload?.signature || ''), pubkeyHex);
-    return ok ? list : [];
+    const meta: AnnouncementMeta = {
+      ...(payload?.seq !== undefined ? { seq: Number(payload.seq) } : {}),
+      ...(payload?.expiresAt ? { expiresAt: String(payload.expiresAt) } : {})
+    };
+    const ok = await verifyAnnouncements(list, String(payload?.signature || ''), pubkeyHex, meta);
+    if (!ok) return [];
+    const today = new Date(); const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    const accepted = acceptAnnouncements(list, meta, storedAnnouncementSeq(), todayStr);
+    if (!accepted.ok) return [];
+    rememberAnnouncementSeq(list, meta);
+    return accepted.list;
   } catch {
     return [];
   }

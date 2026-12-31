@@ -1,4 +1,3 @@
-import DesktopUpdateBanner from './DesktopUpdateBanner';
 import { damagedInvoicesNotice, damagedNonInvoiceNotice } from '../lib/arabicCount';
 import { useState, useEffect } from 'react';
 import { Outlet, useNavigate } from 'react-router-dom';
@@ -8,6 +7,8 @@ import { MessageCircle, Facebook, X, Copy, Check, ExternalLink, ArrowRight, Aler
 import facebookPageImg from '../assets/brand/facebook-page.png';
 import { useApp } from '../store/AppContext';
 import { setCurrentShopCurrency } from '../lib/utils';
+import { requireFlushedBefore } from '../lib/flushGate';
+import { appAlert, appConfirm } from '../lib/dialogs';
 
 const WHATSAPP_NUMBER_DISPLAY = '01037235921';
 const FACEBOOK_PAGE_NAME = 'برنامج Barnamgak';
@@ -26,6 +27,39 @@ export default function Layout() {
   const [sealBusy, setSealBusy] = useState(false);
   const [sealMessage, setSealMessage] = useState('');
   const [sealDone, setSealDone] = useState(false);
+  const [safeBackupBusy, setSafeBackupBusy] = useState(false);
+  // زر نسخة الوضع الآمن: باب نسخ كامل — تحذير غير المشفر، بوابة مزامنة
+  // (نجاح + طابور فارغ)، فحص نتيجة، ✓ بعد نجاح فعلي فقط، وضغط متكرر ممنوع.
+  const handleSafeModeBackup = async () => {
+    if (safeBackupBusy) return;
+    const api = (window as any).electronAPI;
+    if (!api?.backupExportArchive) {
+      appAlert('تعذّر أخذ النسخة الاحتياطية في الوضع الآمن: قناة النسخ غير متاحة في هذا التشغيل — لم تُكتب نسخة ولم تظهر علامة نجاح.');
+      return;
+    }
+    if (!appConfirm('تحذير: نسخة كاملة غير مشفرة تشمل كل شيء — التكاليف والأرباح وكود التفعيل وكلمة سر البرنامج وتوكنات الربط. أي حد ياخد الملف يقدر يقرأها. متأكد؟')) return;
+    setSafeBackupBusy(true);
+    try {
+      const gate = await requireFlushedBefore('النسخ الاحتياطي');
+      if (!gate.ok) { appAlert(gate.message); return; }
+      const res = await api.backupExportArchive({});
+      if (res?.canceled) return;
+      if (!res?.success) {
+        appAlert('تعذّر أخذ النسخة الاحتياطية في الوضع الآمن: ' + (res?.error || 'سبب غير معروف') + ' — لم تُكتب نسخة ولم تظهر علامة نجاح.');
+        return;
+      }
+      const tc = res.manifest?.tableCounts || {};
+      appAlert(
+        `✓ نجح التصدير: اتعملت النسخة الاحتياطية من قاعدة البيانات في الوضع الآمن ونجح فحصها بعد الكتابة (بصمات SHA-256)\n` +
+        `المسار: ${res.filePath || ''}\n` +
+        `عملاء: ${tc.customers || 0} | أصناف: ${tc.products || 0} | فواتير: ${tc.invoices || 0}`
+      );
+    } catch (e: any) {
+      appAlert('تعذّر أخذ النسخة الاحتياطية في الوضع الآمن: ' + String((e && e.message) || e || 'سبب غير معروف') + ' — لم تُكتب نسخة ولم تظهر علامة نجاح.');
+    } finally {
+      setSafeBackupBusy(false);
+    }
+  };
   const acknowledgeSeal = async () => {
     if (sealBusy) return;
     setSealBusy(true);
@@ -98,7 +132,6 @@ export default function Layout() {
           فالروابط لسه بتوصل بالكيبورد — بس بعد حقول الشاشة مش قبلها. */}
       <div className="order-last flex-1 flex flex-col overflow-hidden min-w-0">
         <TopBar />
-        <DesktopUpdateBanner />
         {saveError && (
           <div className="bg-red-50 dark:bg-red-950/70 border-b border-red-200 dark:border-red-800 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-red-700 dark:text-red-200">
             <div className="flex items-center gap-2 min-w-0">
@@ -225,10 +258,11 @@ export default function Layout() {
             </div>
             <button
               type="button"
-              onClick={() => { void (window as any).electronAPI?.backupExportArchive?.({}); }}
-              className="px-3 py-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 font-medium shrink-0"
+              disabled={safeBackupBusy}
+              onClick={() => { void handleSafeModeBackup(); }}
+              className="px-3 py-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 font-medium shrink-0 disabled:opacity-50"
             >
-              نسخة احتياطية الآن
+              {safeBackupBusy ? 'جارٍ أخذ النسخة…' : 'نسخة احتياطية الآن'}
             </button>
           </div>
         )}

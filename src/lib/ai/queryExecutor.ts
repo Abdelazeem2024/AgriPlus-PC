@@ -1759,7 +1759,7 @@ export function executeParsedClause(
 
       const rep = entities.representative.item;
       const linked = data.customers
-        .filter(c => c.representativeId === rep.id)
+        .filter(c => String(c.representativeId ?? '') === String(rep.id))
         .map(c => ({
           c,
           balance: getIndexedCustomerBalance(c),
@@ -1798,13 +1798,13 @@ export function executeParsedClause(
     case 'purchases_summary': {
       const repFilter = entities.representative?.item;
       const receipts = (data.stockReceipts || []).filter(
-        r => inRange(r.date, dateRange) && (!repFilter || r.representativeId === repFilter.id)
+        r => inRange(r.date, dateRange) && (!repFilter || String(r.representativeId ?? '') === String(repFilter.id))
       );
       const payments = (data.payments || []).filter(
-        p => inRange(p.date, dateRange) && (!repFilter || p.representativeId === repFilter.id)
+        p => inRange(p.date, dateRange) && (!repFilter || String(p.representativeId ?? '') === String(repFilter.id))
       );
       const repRets = (data.representativeReturns || []).filter(
-        rr => inRange(rr.date, dateRange) && (!repFilter || rr.representativeId === repFilter.id)
+        rr => inRange(rr.date, dateRange) && (!repFilter || String(rr.representativeId ?? '') === String(repFilter.id))
       );
 
       // tip25 (بند V): قيمة الاستلام من نفس تعريف الشاشة والكشف — لا من totalValue مباشرة،

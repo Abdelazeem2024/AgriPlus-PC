@@ -1,4 +1,5 @@
 import { formatMoney, roundMoney } from './utils';
+import { invoiceRemaining } from './accounting';
 
 /**
  * تسوية عميل (قرار المالك 2026-12-29): خصم مبلغ من مديونية العميل فقط.
@@ -29,4 +30,42 @@ export function settlementBalancePreview(balanceBefore: number, amount: number):
   const before = roundMoney(Number(balanceBefore) || 0);
   const a = roundMoney(Number(amount) || 0);
   return { before, after: roundMoney(before - a) };
+}
+
+/**
+ * بوابة ربط التسوية بفاتورة (عالٍ ٢، دمج 1.7.67): الربط اختياري، لكن لو وُجد
+ * فالفاتورة لازم تكون موجودة وبتاعة نفس العميل، ومبلغ التسوية ما يعدّيش
+ * متبقي الفاتورة قبلها (إجمالي − تحصيل مربوط − مرتجعات سارية + مسترد
+ * − تسويات مربوطة أخرى). مقاس قبلها: فاتورة عميل آخر/غير موجودة/500 على
+ * متبقي 200 كلها اتحفظت، فالمتبقي بقى سالبًا والخصم اتحسب على فاتورة غيره.
+ * نفس الحكم في المتجر (إنشاء/تعديل) وفي الاستيراد بنوعيه (db.cjs مرآة).
+ */
+export function settlementInvoiceLinkProblem(input: {
+  customerId: string;
+  customerName?: string;
+  amount: number;
+  invoiceId?: string | null;
+  excludeSettlementId?: string;
+  data: { invoices?: any[]; collections?: any[]; returns?: any[]; customerSettlements?: any[] };
+}): string | null {
+  const invoiceId = String(input.invoiceId || '').trim();
+  if (!invoiceId) return null;
+  const invoice = (input.data.invoices || []).find((i: any) => String(i.id) === invoiceId);
+  if (!invoice) {
+    return `الفاتورة المربوطة بالتسوية غير موجودة (${invoiceId}) — التسوية ما اتحفظتش. اختر فاتورة موجودة لنفس العميل أو احفظها من غير ربط.`;
+  }
+  if (String(invoice.customerId) !== String(input.customerId)) {
+    return `الفاتورة ${invoice.number || invoiceId} مش للعميل «${input.customerName || ''}» (هي للعميل «${invoice.customerName || invoice.customerId}») — التسوية ما اتحفظتش. اختر فاتورة من فواتير نفس العميل أو احفظها من غير ربط.`;
+  }
+  const others = (input.data.customerSettlements || [])
+    .filter((x: any) => !input.excludeSettlementId || String(x.id) !== String(input.excludeSettlementId));
+  const remaining = invoiceRemaining(invoice, input.data.collections || [], input.data.returns || [], others).remaining;
+  const amount = roundMoney(Number(input.amount) || 0);
+  if (remaining <= 0.005) {
+    return `الفاتورة ${invoice.number || invoiceId} متبقيها ${roundMoney(remaining)} (مغطاة بالكامل) — تسوية مربوطة بها بمبلغ ${amount} ما اتحفظتش. احفظ التسوية من غير ربط لو هي خصم عام على حساب العميل.`;
+  }
+  if (amount > remaining + 0.005) {
+    return `مبلغ التسوية ${amount} أكبر من متبقي الفاتورة ${invoice.number || invoiceId} (${roundMoney(remaining)}) — التسوية ما اتحفظتش، لأن الزيادة ${roundMoney(amount - remaining)} مش خصمًا على الفاتورة دي. قلّل المبلغ لمتبقي الفاتورة، أو احفظ التسوية من غير ربط لو هي خصم عام على حساب العميل.`;
+  }
+  return null;
 }

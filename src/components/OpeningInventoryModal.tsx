@@ -59,6 +59,7 @@ import {
   readRate,
   rateProblemMessage,
   validateOpeningDocument,
+  isOpeningDocApproved,
   type SpreadsheetImportReport
 } from '../lib/openingInventory';
 import { formatCurrency, formatDate, includesArabic, normalizeArabic, todayLocalDate } from '../lib/utils';
@@ -675,7 +676,7 @@ export default function OpeningInventoryModal(props: Props) {
     }
   });
 
-  const handlePrintOrPdf = async (docToPrint: OpeningInventoryDocument, asPdf: boolean) => {
+  const handlePrintOrPdf = (docToPrint: OpeningInventoryDocument, asPdf: boolean) => submitWrite('openingPrintOrPdf:' + docToPrint.id + ':' + (asPdf ? 'pdf' : 'print'), async () => {
     const { printRtlReport, exportReportPdf } = await import('../lib/pdf');
     const hideCosts = !financialUnlocked; // R-141
     // صفوف الكشف بتتبني في buildOpeningPrintRows — نفس القارئ اللي الشاشة بتقرا بيه.
@@ -683,7 +684,7 @@ export default function OpeningInventoryModal(props: Props) {
 
     const opts = {
       title: `كشف بضاعة أول المدة — ${docToPrint.docNumber}`,
-      subtitle: `تاريخ الجرد: ${formatDate(docToPrint.openingDate)} | الحالة: ${docToPrint.status === 'approved' ? 'معتمد' : 'مسودة'}`,
+      subtitle: `تاريخ الجرد: ${formatDate(docToPrint.openingDate)} | الحالة: ${isOpeningDocApproved(docToPrint) ? 'معتمد' : 'مسودة'}`,
       currency: data.settings.currency,
       companyName: data.settings.name,
       companyPhone: data.settings.phone,
@@ -701,7 +702,7 @@ export default function OpeningInventoryModal(props: Props) {
     } else {
       await printRtlReport(opts);
     }
-  };
+  });
 
   // التسويات اللاحقة
   const selectedAdjProduct = data.products.find(p => p.id === adjProdId);
@@ -1249,7 +1250,7 @@ export default function OpeningInventoryModal(props: Props) {
                     <div>
                       <label className="block text-xs font-medium text-slate-500 mb-1">تاريخ الجرد / بداية النشاط *</label>
                       <input
-                        type="date"
+                        type="date" lang="ar-EG"
                         value={draft.openingDate}
                         onChange={e => setDraft(prev => ({ ...prev, openingDate: e.target.value }))}
                         className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent text-sm outline-none focus:ring-2 focus:ring-secondary"
@@ -1711,7 +1712,7 @@ export default function OpeningInventoryModal(props: Props) {
                             className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent text-xs outline-none"
                           />
                           <input
-                            type="date"
+                            type="date" lang="ar-EG"
                             value={addExpiry}
                             onChange={e => setAddExpiry(e.target.value)}
                             title="تاريخ الصلاحية (اختياري)"
@@ -2517,7 +2518,7 @@ export default function OpeningInventoryModal(props: Props) {
                 <div>
                   <label className="block text-xs text-slate-500 mb-1">التاريخ</label>
                   <input
-                    type="date"
+                    type="date" lang="ar-EG"
                     value={adjDate}
                     onChange={e => setAdjDate(e.target.value)}
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent text-sm"
