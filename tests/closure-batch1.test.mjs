@@ -168,7 +168,13 @@ check('R-141 تكاليف افتتاحي مقفولة افتراضيًا وإق�
 
 // حراس حذف
 {
-  const guards = await import('../src/lib/deleteGuards.ts');
+  // deleteGuards بيستورد './accounting' بلا امتداد (نمط Vite) — Node المباشر ما بيحلّهاش،
+  // فالحارس بيحزم الملف الحقيقي بـesbuild ويشغّله (نفس كود المنتج، مش نسخة).
+  const esbuild = require('esbuild');
+  const os = await import('node:os');
+  const bundlePath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'closure-guards-')), 'deleteGuards.cjs');
+  await esbuild.build({ entryPoints: [path.join(ROOT, 'src/lib/deleteGuards.ts')], bundle: true, format: 'cjs', platform: 'node', outfile: bundlePath, logLevel: 'silent' });
+  const guards = require(bundlePath);
   const usage = guards.productDeleteUsage({
     openingInventoryDocs: [{ status: 'draft', groups: [{ id: 'g1' }], items: [{ productId: 'p1', sourceGroupId: 'g1' }] }],
     openingInventoryAdjustments: [{ items: [{ productId: 'p1' }] }],

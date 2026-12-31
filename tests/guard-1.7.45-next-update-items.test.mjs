@@ -54,7 +54,7 @@ eq(seg.unitCost, 50, 'تقدير الوحدة المسترجع 50 رغم أن س
 const edited = acc.consumeFifoLayers([], 'p1', 2, seg.unitCost, { atSaleTime: true });
 eq(edited.averageCost, 50, 'بعد التعديل يبقى 50 (كان سيصير 70 بسعر اليوم)');
 const ctx = fs.readFileSync(path.join(ROOT, 'src/store/AppContext.tsx'), 'utf8');
-ok(ctx.includes('priorEstimate') && ctx.includes('priorShortQty') && ctx.includes('todayPrice'), 'الأصلي بتقديره والزيادة بسعر اليوم (مزج مرجّح)');
+ok(ctx.includes('priorEstimate') && ctx.includes('priorShortfall') && ctx.includes('todayPrice'), 'الأصلي بتقديره والزيادة بسعر اليوم (مزج مرجّح)');
 // زيادة كمية نفس اليوم: عجز أصلي 2@50 + وحدة جديدة بسعر 70 ⇒ متوسط العجز (100+70)/3
 const blended = acc.consumeFifoLayers([], 'p1', 3, (2*50+70)/3, { atSaleTime: true });
 eq(Math.round(blended.averageCost*100)/100, 56.67, 'زيادة العجز بسعر اليوم لا بسعر الأمس');

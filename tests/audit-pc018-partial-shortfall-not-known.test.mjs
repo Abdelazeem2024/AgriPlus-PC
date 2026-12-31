@@ -89,7 +89,7 @@ console.log(JSON.stringify({
 let pass = 0, fail = 0;
 const eq = (name, got, want) => { const ok = JSON.stringify(got) === JSON.stringify(want); globalThis.__agriCheck?.(ok ? 1 : 0, ok ? 0 : 1);  ok ? pass++ : fail++; console.log(`  ${ok ? '✓' : '✗'} ${name}${ok ? '' : ` — متوقع ${JSON.stringify(want)} · مقاس ${JSON.stringify(got)}`}`); };
 eq('١) العجز ٣ مسجَّل على السطر', Number(line.stockShortfall || 0), 3);
-eq('٢) والسطر موسوم «تقديري»', line.costEstimated === true, true);
+eq('٢) A1: لا تقدير مخترع بعد إعادة التخصيص (مجهول لا تقديري)', line.costEstimated === true, false);
 eq('٣) وموسوم «تكلفة غير معروفة»', line.costUnknown === true, true);
 eq('٤) وكمية المجهول ٣', Number(line.unknownQty || 0), 3);
 eq('٥) والقارئ بيقرأه مجهول', isLineCostUnknown(line), true);

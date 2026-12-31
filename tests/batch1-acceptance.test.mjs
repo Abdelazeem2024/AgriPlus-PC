@@ -164,7 +164,7 @@ const backup = require(path.join(ROOT, 'electron/backup.cjs'));
     encryptAutoBackup: true, autoBackupPasswordEnc: 'enc-test',
     lastBackupDate: backup.todayStr(new Date()), lastBackupAt: new Date().toISOString()
   };
-  check('R-072 بلا كلمة سر برنامج: التلقائي غير مستحق (مرفوض لا منزوع)', backup.isBackupDue({ ...cfg, encryptAutoBackup: false, autoBackupPasswordEnc: '' }, new Date()) === false);
+  check('R-072/متوسط17 بقرار مالك: بلا كلمة سر التلقائي مستحق كاملًا عاديًا مع تنبيه مرة (لا رفض)', backup.isBackupDue({ ...cfg, encryptAutoBackup: false, autoBackupPasswordEnc: '' }, new Date()) === true);
   check('R-072 ختم اليوم بلا ملف = مستحق', backup.isBackupDue(cfg, new Date()) === true);
   fs.writeFileSync(path.join(dir, backup.BACKUP_PREFIX + 'x.agpbackup'), 'x');
   check('R-072 ملف اليوم موجود = غير مستحق', backup.isBackupDue(cfg, new Date()) === false);

@@ -54,7 +54,7 @@ console.log(`  بعد: الرف ${a.shelf} · الأوراكل ${a.oracle} · ا
 eq('١) الرف بعد الاستلام الرجعي = ٢٧٨ (كان ٢٢٢)', a.shelf, 278);
 eq('٢) الرف = الأوراكل (مصدر واحد للحقيقة)', a.shelf, a.oracle);
 eq('٣) الطبقات = ٢×١٣٩ (الفيفو خد الـ٨٣ الأقدم أولاً)', a.layers, ['2×139@2026-12-13']);
-eq('٤) تكلفة السطرين بقت ٨٣ (مش ١٣٩)', a.costs, [83, 83]);
+eq('٤) عالي٤: المجهول اتملى ٨٣ والمختوم المعروف ١١١ ثابت لا يُعاد كتابته', a.costs, [83, 111]);
 eq('٥) الرصيد ٢ (٧ داخل − ٥ خارج)', a.stock, 2);
 for (let i = 0; i < 3; i++) {
   await act(async () => { await api.addStockReceipt({ representativeId: 'r1', representativeName: 'مندوب أ', date: D12, notes: 'حارس ثبات', items: [{ productId: 'p2', productName: 'سماد ب', quantity: 0.0001, unitCost: 0, total: 0 }], total: 0 }); });

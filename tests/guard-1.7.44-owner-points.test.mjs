@@ -19,7 +19,7 @@ eq('صورة الإعلان فوق النص في العرض', !!(top.indexOf('se
 eq('زر إضافة صنف في المصروفات', !!(exp.includes('data-add-expense-item') && exp.includes('إضافة صنف جديد…') && exp.includes('data-new-expense-category')), true);
 eq('التصنيفات المخصصة من المصروفات المسجلة', !!(exp.includes('allCategories') && exp.includes('data.expenses')), true);
 eq('منع صنف فارغ/مكرر', !!(exp.includes('اكتب اسم الصنف الجديد') && exp.includes('allCategories.find')), true);
-eq('تباين بطاقة التحديث داكن/فاتح', !!(banner.includes('dark:bg-slate-800') && css.includes('[data-update-banner] button')), true);
+eq('تباين بطاقة التحديث داكن/فاتح', !!(banner.includes('dark:bg-slate-800') && css.includes('[data-update-control] button')), true);
 eq('زر البحث عن تحديثات بنصوصه', !!(banner.includes('>البحث عن تحديثات</button>') && banner.includes('جاري البحث') && banner.includes('أنت على أحدث نسخة من البرنامج') && banner.includes('يوجد تحديث، هل تريد التحديث الآن؟')), true);
 // منطق العدّاد من الملف نفسه بمخزن وهمي
 const { countUnreadNotifications, markNotificationsRead } = await import('../src/lib/notificationBadge.ts');

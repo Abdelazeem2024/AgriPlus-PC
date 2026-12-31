@@ -60,11 +60,11 @@ const after = db.loadAllData();
 const inv = (after.invoices || []).find(i => i.id === invId);
 console.log(`  بعد التعديل: ${JSON.stringify({ ok, cost: inv?.items?.[0]?.costAtSale, layers: (after.inventoryLayers || []).map(l => ({ q: l.quantity, c: l.unitCost })) })}`);
 eq('٢) التعديل نجح', ok, true);
-eq('٣) تكلفة سطر البيع وصلت ٨٠ (الفرق ما فضلش على الطبقة)', Number(inv?.items?.[0]?.costAtSale || 0), 80);
+eq('٣) عالي٤: تكلفة سطر البيع المختومة ٦٠ ثابتة رغم تعديل الاستلام لـ٨٠', Number(inv?.items?.[0]?.costAtSale || 0), 60);
 eq('٤) الطبقة المتبقية ٣×٨٠', (after.inventoryLayers || []).filter(l => l.productId === 'p1').map(l => [Number(l.quantity), Number(l.unitCost)]), [[3, 80]]);
 const audit = (after.auditLogs || []).filter(a => a.entity === 'stockReceipt' && a.action === 'update').map(a => String(a.details || ''));
 console.log(`  التدقيق: ${JSON.stringify(audit[0] || '').slice(0, 220)}`);
-eq('٥) سطر التدقيق بيقول فرق تكلفة المبيعات (+٤٠)', audit.some(d => d.includes('فرق تكلفة المبيعات المرتبطة: +40')), true);
+eq('٥) عالي٤: لا فرق تكلفة مبيعات لأن الختم لم يتغيّر', audit.some(d => d.includes('فرق تكلفة المبيعات المرتبطة: +40')), false);
 eq('٦) المخزون ٣ والطبقات ٣', [Number((after.products || []).find(p => p.id === 'p1')?.currentStock || 0), (after.inventoryLayers || []).reduce((s, l) => s + Number(l.quantity || 0), 0)], [3, 3]);
 console.log(`\n  خلاصة: ${pass} ✓ / ${fail} ✗`);
 // ١٥ ديسمبر: خروج صريح في الحالتين — التست كان بيطبع النتيجة ويفضل حيّ (مقابض jsdom/مؤقتات مفتوحة)،

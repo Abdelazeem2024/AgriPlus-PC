@@ -91,12 +91,14 @@ export interface InvoiceItem {
   costEstimated?: boolean;
   /** AG-P2-M75: التكلفة غير معروفة (لا رقم مقاس) — تُعدّ وتُسمّى وتخرج من الربح المؤكد */
   costUnknown?: boolean;
+  /** متوسط ١٤: صفر صريح مؤكد (هدية) — تكلفة معروفة قيمتها صفر */
+  costKnownZero?: boolean;
   /** كمية البيع فوق المخزون (بلا طبقة) على سطر بيع، أو كمية مرتجع خُصصت للعجز */
   stockShortfall?: number;
   shortfallQty?: number;
   unknownQty?: number;
   discountSharePi?: number;
-  consumedLayers?: { layerId: string; productId: string; quantity: number; unitCost: number; costUnknown: boolean; date: string; seq?: number; receiptId?: string }[];
+  consumedLayers?: { layerId: string; productId: string; quantity: number; unitCost: number; costUnknown: boolean; costKnownZero?: boolean; estimated?: boolean; futureStock?: boolean; date: string; seq?: number; receiptId?: string }[];
   /** M1/M2: أجزاء مرتجع العميل المخصصة (عجز ← مجهول ← معروف بترتيب الاستهلاك)، بهوية كل جزء */
   returnCostParts?: { quantity: number; unitCost: number | null; unknown?: boolean; estimated?: boolean; shortfall?: boolean; layerCostUnknown?: boolean; layerId?: string; receiptId?: string; date?: string; seq?: number; invoiceLineIndex?: number }[];
   /** الأجزاء اللي رجعت طبقة فعلًا بهويتها — دفتر سحب أثر المرتجع عند تعديله/إلغائه */
@@ -191,6 +193,7 @@ export interface InventoryLayer {
   availableFrom?: string;
   /** AG-P2-M81: كمية رجعت للرف بتكلفة غير معروفة (لا costAtSale على سطرها) — تُعدّ ولا تُقيَّم */
   costUnknown?: boolean;
+  costKnownZero?: boolean;
 }
 
 export interface StockReceiptItem {

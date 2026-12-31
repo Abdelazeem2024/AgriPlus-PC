@@ -682,7 +682,7 @@ await test('9. Auto-backup scheduler respects daily/weekly windows, blocks insta
   const nowMorning = new Date('2026-12-08T08:30:00');
   const nowEvening = new Date('2026-12-08T21:15:00');
   const autoCfg = { encryptAutoBackup: true, autoBackupPasswordEnc: 'enc-test' };
-  assert.equal(backupMod.isBackupDue({ enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'daily', scheduledTime: '20:00', lastBackupDate: '2026-12-07' }, nowEvening), false, 'بلا كلمة مرور النسخ التلقائي مش مستحق');
+  assert.equal(backupMod.isBackupDue({ enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'daily', scheduledTime: '20:00', lastBackupDate: '2026-12-07' }, nowEvening), true, 'متوسط17: بلا كلمة سر النسخة العادية مستحقة');
   assert.equal(backupMod.isBackupDue({ ...autoCfg, enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'daily', scheduledTime: '20:00', lastBackupDate: '2026-12-07' }, nowMorning), false);
   assert.equal(backupMod.isBackupDue({ ...autoCfg, enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'daily', scheduledTime: '20:00', lastBackupDate: '2026-12-07' }, nowEvening), true);
   assert.equal(backupMod.isBackupDue({ ...autoCfg, enabled: true, backupPath: TEST_BACKUP_DIR, frequency: 'weekly', scheduledTime: 'upon_open', lastBackupAt: '2026-12-04T10:00:00Z' }, nowEvening), false);

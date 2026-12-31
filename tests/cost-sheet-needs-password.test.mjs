@@ -37,6 +37,7 @@ export function AppProvider({ children }: any) { return React.createElement(Reac
 fs.writeFileSync(stubPdf, `export const __pdf: any = { calls: [] };
 export async function exportArabicTablePdf(opts: any) { __pdf.calls.push(opts); return { success: true }; }
 export async function exportReportPdf(opts: any) { __pdf.calls.push(opts); return { success: true }; }
+export async function shareReportPdfWhatsapp(opts: any) { __pdf.calls.push(opts); return { success: true }; }
 export async function printRtlReport(opts: any) { __pdf.calls.push(opts); return true; }
 export async function buildReportHtml() { return ''; }
 export function exportExcel() { return true; }

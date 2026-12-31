@@ -49,7 +49,7 @@ check(fullStr.includes(PLANTED), 'full export lost planted purchase price');
 check(!sanStr.includes(PLANTED), 'sanitized leaks planted purchase price (audit details)');
 check(!/سعر الشراء:\s*\{/.test(sanStr), 'sanitized audit details still carry purchase-price pair');
 check(src('electron/backupArchive.cjs').includes('sanitizeSnapshotDatabase') && src('electron/db.cjs').includes('redactSanitizedAuditDetails'), 'sanitized archive does not redact audit details'); // 1.7.56 H1: التنقية الصنفية في db.cjs
-check(src('src/db/storage.ts').includes('redactDetails(a?.details)'), 'browser sanitized export does not redact audit details');
+check(src('src/db/storage.ts').includes('redactSanitizedAuditDetails(v)'), 'browser sanitized export does not redact audit details');
 
 // D1: UI path — prepare authenticates original, full import sends original verbatim
 const storageSrc = src('src/db/storage.ts');
@@ -110,7 +110,7 @@ if (typeof L.repricedInvoiceMoves === 'function') {
 
 // Minor: Reports full export carries uiPreferences; auto needs-password wording
 check(src('src/pages/Reports.tsx').includes("exportToJSONAsync('full', collectUiPreferences(darkMode))"), 'Reports full export drops uiPreferences');
-check(src('electron/backup.cjs').includes('enabled-needs-password') && src('electron/backup.cjs').includes('يحتاج كلمة سر البرنامج — الجدول مش هيشتغل'), 'auto nextScheduledText needs-password wording missing');
+check(src('electron/backup.cjs').includes('enabled-plain') && src('electron/backup.cjs').includes('تنبيه مرة واحدة'), 'متوسط17: plain auto-backup state/notice missing');
 // profitVisible mutation sensitivity: exact locked definition only
 const reportsSrc = src('src/pages/Reports.tsx');
 check(/const profitVisible = costSheetUnlocked \|\| profitGate\.unlocked;/.test(reportsSrc), 'profitVisible definition mutated from locked gate');

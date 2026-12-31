@@ -87,7 +87,7 @@ const recSrc = fs.readFileSync(path.join(process.cwd(), 'electron/licenseRecord.
 check(!recSrc.includes('agri-license-record-machine|'), 'fallback key derivable from record');
 // 6 auto-backup migration state
 const backupSrc = fs.readFileSync(path.join(process.cwd(), 'electron/backup.cjs'), 'utf8');
-check(backupSrc.includes('enabled-needs-password'), 'auto-backup migration state missing');
+check(backupSrc.includes('enabled-plain'), 'متوسط17: plain auto-backup state missing');
 // 5 workflow parity
 const wf = fs.readFileSync(path.join(process.cwd(), '.github/workflows/build-windows.yml'), 'utf8');
 check((wf.match(/inject-update-pubkey/g) || []).length >= 2, 'gate pubkey injection parity missing');

@@ -24,7 +24,7 @@ import { generateId, nextLocalInvoiceNumber, todayLocalDate, formatCurrency } fr
 import { syncInvoiceInput, syncReturnInput, syncCollectionInput, syncFailureMessage } from '../lib/syncApply';
 import { listFieldIssues, fieldIssuesMessage } from '../lib/fieldTexts';
 import { customerUsageCounts, customerRefusalMessage, customerDeleteConfirmMessage } from '../lib/customerDelete';
-import { productDeleteUsage, representativeDeleteUsage } from '../lib/deleteGuards';
+import { productDeleteUsage, representativeDeleteUsage, invoiceDeleteLinks } from '../lib/deleteGuards';
 import { restoreBackupNotice } from '../lib/restoreBackupNotice';
 import { readMoney, readUnitRate, moneyAfterGuard, roundRateValue, ambiguousMoneyMessage, ambiguousRateMessage, unreadableMoneyMessage, unreadableRateMessage, toAmount, type MoneyRead, type RateReadReason } from '../lib/amounts';
 import { isRateField } from '../lib/moneyMarks';
@@ -85,10 +85,10 @@ function invoiceUpdatesAreNoOp(oldInv: Invoice, updates: Partial<Invoice>): bool
   return true;
 }
 import { collectionOverpayGate } from '../lib/collectionGate';
-import { settlementOverBalanceMessage } from '../lib/customerSettlement';
+import { settlementOverBalanceMessage, settlementInvoiceLinkProblem } from '../lib/customerSettlement';
 import { priorReturnsForInvoice } from '../lib/discount';
 import { readPaymentDate } from '../lib/paymentDate';
-import { consumeFifoLayers, pushInventoryLayer, pushRestoredLayer, restoreCostOf, restorableQuantityOf, restoreConsumedLayers, reallocateProductFifo, getCustomerBalance, isLineCostUnknown, getRepresentativeReturnValue, getStockReceiptValue, getReceiptAffectedInvoices, getRepresentativeBalance, collectedOnInvoice, invoiceRemaining, allocateReturnCostParts, allocateCustomerReturnCostParts, customerReturnLedgers, invoiceLineTotalMismatch, repricedInvoiceMoves, returnSegmentsForLine, settleShortfallParts, type ReturnCostPart } from '../lib/accounting';
+import { consumeFifoLayers, pushInventoryLayer, pushRestoredLayer, restoreCostOf, restorableQuantityOf, restoreConsumedLayers, reallocateProductFifo, getCustomerBalance, isLineCostUnknown, getRepresentativeReturnValue, getStockReceiptValue, getReceiptAffectedInvoices, getRepresentativeBalance, collectedOnInvoice, invoiceRemaining, allocateReturnCostParts, allocateCustomerReturnCostParts, customerReturnLedgers, invoiceLineTotalMismatch, repricedInvoiceMoves, returnSegmentsForLine, settleShortfallParts, hasKnownStampedCost, isExplicitZeroCost, mergeReallocatedLineCost, isOpeningDocApproved, assignUnknownLayerInData, stampedLineSegments, stampedSegmentToPart, lineItemFromStampedSegments, type ReturnCostPart } from '../lib/accounting';
 import { customerIsStopped } from '../lib/customerRisk';
 import {
   applyOpeningInventoryToData,
@@ -126,6 +126,8 @@ interface AppContextType {
   addProduct: (p: Omit<Product, 'id' | 'createdAt' | 'updatedAt' | 'currentStock'>) => Promise<boolean>;
   updateProduct: (id: string, p: Partial<Product>) => Promise<boolean>;
   deleteProduct: (id: string) => void;
+  /** متوسط ٢٨: إسناد طبقة مجهولة الصنف/التكلفة من شاشة الأصناف */
+  assignUnknownLayer: (layerId: string, productId: string, unitCost: number, zeroConfirmed?: boolean) => Promise<boolean>;
   // Invoices
   addInvoice: (inv: Omit<Invoice, 'id' | 'number' | 'createdAt' | 'updatedAt'>, paidAmount?: number, raws?: InvoiceInputRaws, opts?: { shortageGate?: (message: string) => boolean; onShortageWarning?: (message: string) => void }) => Promise<boolean>;
   updateInvoice: (id: string, inv: Partial<Invoice>, raws?: InvoiceUpdateRaws) => Promise<boolean>;
@@ -215,7 +217,7 @@ interface AppContextType {
   dismissSaveNotice: () => void;
   storageMode: 'sqlite' | 'localStorage';
   // Restore sync
-  applyRestoredState: (restoredRaw: any, restoredDarkMode?: boolean, dateOpts?: { acceptFuture?: boolean }) => void;
+  applyRestoredState: (restoredRaw: any, restoredDarkMode?: boolean | null, dateOpts?: { acceptFuture?: boolean }) => void;
   /** خطاف اختبار: تطبيق عمليات الطابور من الهيكل (وضع الاختبار بس). */
   applyQueuedSyncOps?: (ops: any[]) => Promise<{ opId: string; ok: boolean }[]>;
   /**
@@ -307,12 +309,24 @@ function normalizeCostFlagsOnItems<T extends any>(items: T[]): T[] {
     const shortfall = Number(it.stockShortfall || 0);
     const future = Number(it.consumedFutureStock || 0);
     const unknownQty = Number(it.unknownQty || 0);
-    const known = Number.isFinite(cost) && cost > 0 && !(shortfall > 0.000001) && !(future > 0.000001)
+    const known = Number.isFinite(cost) && (cost > 0 || isExplicitZeroCost(it, it.costAtSale))
+      && !(shortfall > 0.000001) && !(future > 0.000001)
       && !(unknownQty > 0.000001) && it.costEstimated !== true;
     if (!known) return it;
     const { costUnknown: _u, ...rest } = it;
-    return rest as T;
+    return (cost === 0 ? { ...rest, costKnownZero: true, costUnknown: false } : rest) as T;
   });
+}
+
+/**
+ * عالي ٤/متوسط ١٤ (تحقق 1.7.67) + قرار المالك: الختم رقماً وشرائحَ —
+ * تعديل تكلفة استلام/استلام رجعي/تغيير تاريخ لا يحرّك ربح فاتورة
+ * قائمة (٤٠ يبقى ٤٠، شرائح ٧٠ تبقى ٧٠، هدية ٦٠٠ تبقى ٦٠٠). الحكم
+ * الواحد في `mergeReallocatedLineCost`: المعروف بحرفه، وداخل التطبيق
+ * الجزء غير المعروف وحده يُملأ من FIFO. الصفر الصريح مختوم كالموجب.
+ */
+function applyReallocatedLineCost(it: any, lc: any, forceChronology = false): any {
+  return mergeReallocatedLineCost(it, lc, { fillUnknown: true, forceChronology }).item;
 }
 
 /**
@@ -394,14 +408,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     dataRef.current = data;
   }, [data]);
   const [darkMode, setDarkMode] = useState(() => {
-    // الوضع الداكن افتراضي دائماً عند أول تشغيل / بعد التحديث
-    if (!localStorage.getItem('agri-dark-default-v175')) {
-      localStorage.setItem('agri-dark-default-v175', '1');
-      localStorage.setItem('darkMode', 'true');
-      return true;
-    }
+    // منخفض ٣٩: أول تشغيل يتبع وضع الجهاز؛ المحفوظ يحكم دائمًا.
     const v = localStorage.getItem('darkMode');
-    return v === null ? true : v === 'true';
+    if (v !== null) return v === 'true';
+    try { return !!window.matchMedia?.('(prefers-color-scheme: dark)').matches; }
+    catch { return false; }
   });
   const [trialDaysLeft, setTrialDaysLeft] = useState(getTrialDaysLeft());
   const [licenseValid, setLicenseValid] = useState(isLicenseValid());
@@ -471,6 +482,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     });
     return () => { cancelled = true; if (typeof off === 'function') off(); };
+  }, []);
+
+  // نسخة تانية اتفتحت واتقفلت بقفل النسخة الواحدة ⇒ إشعار صريح هنا،
+  // لا صمت يخلي الموظف يفتكر إن النسختين شغالين على نفس البيانات.
+  useEffect(() => {
+    const api = (window as any).electronAPI;
+    if (!api || typeof api.onSecondInstanceNotice !== 'function') return undefined;
+    const off = api.onSecondInstanceNotice((message: string) => {
+      if (message) setSaveNotice(message);
+    });
+    return () => { if (typeof off === 'function') off(); };
   }, []);
 
   // M06: اكتمال بنود الفواتير يعيد العرض بالأرقام الكاملة.
@@ -554,6 +576,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (state.phase !== 'installing') setUpdateLock(false);
     });
     const unsubUpdateFlush = updates?.onInstallFlush(() => prepareUpdateFlush(hasUnsavedWork, setUpdateLock, flushToSqlite));
+    // النسخ المجدول يطلب مزامنة الشاشة أولًا: النتيجة كما هي (نجاح +
+    // طابور فارغ، أو فشل مسمّى) — العملية الرئيسية تحكم «قديمة» بها.
+    const unsubAutoBackupFlush = typeof window !== 'undefined' && (window as any).electronAPI?.onAutoBackupFlush
+      ? (window as any).electronAPI.onAutoBackupFlush(() => flushToSqlite())
+      : null;
 
     window.addEventListener('beforeunload', onLeave);
     window.addEventListener('pagehide', onLeave);
@@ -567,6 +594,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (unsubCloseFlush) unsubCloseFlush();
       unsubUpdateState?.();
       unsubUpdateFlush?.();
+      unsubAutoBackupFlush?.();
       setUpdateLock(false);
       window.removeEventListener('beforeunload', onLeave);
       window.removeEventListener('pagehide', onLeave);
@@ -605,7 +633,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
-    localStorage.setItem('darkMode', String(darkMode));
+    // لا يُحفظ وضع أول تشغيل (متابعة الجهاز) كأنه اختيار مستخدم — الحفظ
+    // عند التبديل الصريح فقط، فتغيّر وضع الجهاز لاحقًا يظل متبوعًا.
     // A8+B5: آخر تفضيلات حقيقية توصل العملية الرئيسية عند أي تغيير
     // (فئة مصروف/إشعار/كود دعوة/وضع ليلي)، فالنسخة المجدولة ونسخ
     // الأمان تحملها بدل حالة قديمة.
@@ -625,6 +654,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
   }, [darkMode]);
+
+  // منخفض ٣٩: بلا اختيار صريح تتبع السمةُ الجهازَ حيًا (لا عند الفتح
+  // فقط)، والاختيار الصريح لا يحرّكه تغيّر الجهاز.
+  useEffect(() => {
+    let mq: MediaQueryList | null = null;
+    try { mq = window.matchMedia?.('(prefers-color-scheme: dark)') || null; } catch { mq = null; }
+    if (!mq) return;
+    const onDeviceTheme = (e: MediaQueryListEvent) => {
+      try {
+        if (localStorage.getItem('darkMode') === null) setDarkMode(!!e.matches);
+      } catch { /* التخزين غير متاح */ }
+    };
+    if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onDeviceTheme);
+    else if (typeof (mq as any).addListener === 'function') (mq as any).addListener(onDeviceTheme);
+    return () => {
+      if (typeof mq!.removeEventListener === 'function') mq!.removeEventListener('change', onDeviceTheme);
+      else if (typeof (mq as any).removeListener === 'function') (mq as any).removeListener(onDeviceTheme);
+    };
+  }, []);
 
   /**
    * AG-P1-13: الحفظ ينتظر قاعدة البيانات.
@@ -1083,8 +1131,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // AG-P2-ص9 (نفس القاعدة على المندوب): بضاعة أول المدة باسمه فلوس في عهدته — الحذف يشيلها من
     // كشفه ويسيب مستند أول المدة يشير إلى مندوب غير موجود. لا نحذف، ولا ننقلها لمناديب آخرين.
     const repOpening = (cur.openingInventoryDocs || [])
-      .filter(d => d.status === 'approved')
-      .flatMap(d => (d.items || []).filter(it => it.representativeId === id)
+      .filter(d => isOpeningDocApproved(d))
+      .flatMap(d => (d.items || []).filter(it => String(it.representativeId ?? '') === String(id))
         .map(it => {
           const qty = toAmount(it.quantity);
           // ١١ ديسمبر (مراجعة المدقق): `toAmount(it.unitCost ?? 0)` كانت تقرا «غير معروف» صفراً،
@@ -1463,6 +1511,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   };
 
+  /**
+   * متوسط ٢٨ (R4) + منخفض ٤٧ (R5): طبقة بلا صنف أو بتكلفة مجهولة لها طريق
+   * إصلاح واحد من شاشة الأصناف — إسناد لصنف موجود بتكلفة يدخلها صاحب
+   * المحل، في حفظ واحد مع سطر تدقيق. الكمية تدخل رصيد الصنف عند الإسناد
+   * الأول فقط (لم تكن في رصيد أحد)، وتصحيح تكلفة طبقة صنفها معروف لا
+   * يحرّك الرصيد. طبقة صنفها معروف لا تُنقل لصنف آخر من هنا.
+   */
+  const assignUnknownLayer = async (
+    layerId: string, productId: string, unitCost: number, zeroConfirmed = false
+  ): Promise<boolean> => {
+    const result = assignUnknownLayerInData(dataRef.current, layerId, productId, unitCost, zeroConfirmed);
+    if (!result.ok) { appAlert(result.error); return false; }
+    const res = await persist(result.nextData, {
+      action: 'update', entity: 'inventoryLayer', entityId: String(layerId), details: result.details
+    });
+    return !!res.ok;
+  };
+
   // AG-P2-N1: حركتان تبدأان معاً (دبل كليك أو Enter مرتين) كانتا تقرآن نفس الحالة قبل أن يصل أي
   // حفظ، فتُبنى الحمولة الثانية بلا الأولى ويُكتب الأخير وحده. الحركات صارت تصطف: كل واحدة تقرأ
   // الحالة بعد أن تُطبَّق التي قبلها. الطابور لا يزيد زمن الحركة الواحدة: الكتابة نفسها لم تتغيّر.
@@ -1685,6 +1751,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // tip25 (حكم المالك): المعرفة تُقرأ من الاستهلاك نفسه لا من الرقم النهائي — كل طبقة
         // لمسها البيع معروفة؟ الطبقة الواحدة المجهولة تجعل السطر مجهولاً، والمتوسط لا يمحوها.
         ...(consumed.costUnknown ? { costUnknown: true } : {}),
+        ...(!consumed.costUnknown && !consumed.costEstimated && consumed.averageCost === 0
+          && consumed.consumed.length > 0 ? { costKnownZero: true, costUnknown: false } : {}),
         // AG-P2-M75: كمية بلا طبقة اتقيّمت بسعر وقت البيع = **تقدير** — رقمه بيفضل على السطر،
         // ومش داخل الربح المؤكد، ومسمّى على صفحة الأرباح.
         ...(consumed.costEstimated ? { costEstimated: true } : {}),
@@ -2196,17 +2264,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               if (!it || it.productId !== pid) return it;
               const lc = realloc.lineCosts.get(`${inv.id}#${idx}`);
               if (!lc) return it;
-              const { stockShortfall: _sh, costEstimated: _ce, unknownQty: _uq, consumedFutureStock: _cf, ...rest } = it as any;
-              const partial = lc.stockShortfall > 0.000001;
-              return {
-                ...rest,
-                costAtSale: lc.costAtSale,
-                ...(lc.costUnknown || partial ? { costUnknown: true } : { costUnknown: undefined }),
-                ...(partial ? { costEstimated: true, unknownQty: lc.stockShortfall } : { costEstimated: undefined }),
-                ...(partial ? { stockShortfall: lc.stockShortfall } : {}),
-                ...(lc.futureStockQty > 0.000001 ? { consumedFutureStock: lc.futureStockQty } : {}),
-                consumedLayers: lc.consumedLayers
-              };
+              // PC-063: الفرض الزمني على الفاتورة المنقولة تاريخها وحدها؛
+              // باقي الفواتير ختمها ثابت رغم إعادة بناء الطبقات.
+              return applyReallocatedLineCost(it, lc, inv.id === id);
             });
             return { ...inv, items };
           });
@@ -2308,40 +2368,101 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const today = todayLocalDate();
     const newMovements: AppData['stockMovements'] = [];
 
-    // 1) إرجاع كميات وطبقات FIFO الفاتورة القديمة
+    // عالي ٤ (تحقق 1.7.67): تعديل الفاتورة لا يعيد استهلاك الوحدات
+    // القديمة من الرف الحالي — وحداتها بشرائحها المختومة كما هي،
+    // والزيادة وحدها تُستهلك FIFO، والنقص وحده يرجع للرف (آخر
+    // الشرائح أولاً). الإرجاع الكامل ثم الخصم الكامل كان يعيد تسعير
+    // الوحدة القديمة بتكلفة الاستلام المعدَّلة (٦٠←٧٠) فيتحرك الربح.
+    const matchedOldByNewIndex = new Map<number, any>();
+    const keepQtyByOldItem = new Map<any, number>();
+    {
+      const queues = new Map<string, any[]>();
+      for (const oldItem of oldInv.items || []) {
+        if (preservedStoredLines.has(oldItem)) continue;
+        const pid = String((oldItem as any)?.productId || '');
+        if (!queues.has(pid)) queues.set(pid, []);
+        (queues.get(pid) as any[]).push(oldItem);
+      }
+      (updates.items as any[]).forEach((item: any, idx: number) => {
+        if (preservedLineIndexes.has(idx)) return;
+        const queue = queues.get(String(item?.productId || ''));
+        const oldItem = queue && queue.length ? queue.shift() : undefined;
+        if (!oldItem) return;
+        matchedOldByNewIndex.set(idx, oldItem);
+        keepQtyByOldItem.set(oldItem,
+          Math.min(Number(oldItem.quantity) || 0, Number(item.quantity) || 0));
+      });
+    }
+    const splitStampedSegments = (item: any, keepQty: number) => {
+      const kept: any[] = [];
+      const excess: any[] = [];
+      let left = keepQty;
+      for (const seg of stampedLineSegments(item)) {
+        if (left >= seg.quantity - 0.000001) {
+          kept.push(seg);
+          left = Math.round((left - seg.quantity) * 10000) / 10000;
+        } else if (left > 0.000001) {
+          kept.push({ ...seg, quantity: left, ...(seg.part ? { part: { ...seg.part, quantity: left } } : {}) });
+          const rest = Math.round((seg.quantity - left) * 10000) / 10000;
+          excess.push({ ...seg, quantity: rest, ...(seg.part ? { part: { ...seg.part, quantity: rest } } : {}) });
+          left = 0;
+        } else {
+          excess.push(seg);
+        }
+      }
+      return { kept, excess };
+    };
+
+    // 1) إرجاع النقص/السطور المحذوفة فقط للرف؛ الوحدات الباقية في
+    // الفاتورة لا تخرج ولا تعود. حركات المخزون والرصيد كما كانا
+    // (إرجاع قديم كامل ثم خصم جديد كامل) فدفتر الحركات لا يتغيّر.
     for (const item of oldInv.items) {
-      // سطر محفوظ حرفياً: لا يخرج من الرف ولا يعود إليه — لا شيء تغيّر فيه
-      // الحارس بالهوية لا بـ`id`: التطبيق ما بيكتبش `id` على بنود الفواتير (NewInvoice.tsx:115-120)،
-      // فمجموعة الـids كانت فاضية دايماً والحارس ما كانش بيتحققش أبداً — والمخزون كان بيزيد Q كل تعديل.
       if (preservedStoredLines.has(item)) continue;
       products = products.map(p => p.id === item.productId
         ? { ...p, currentStock: p.currentStock + item.quantity }
         : p);
-      // AG-P2-M81: تكلفة السطر وحدها (لا سعر اليوم)؛ مجهولة ⇒ الطبقة ترجع بلا قيمة وموسومة
-      // بند «الطبقات الشبحية»: الوحدات اللي اتباعت من رصيد مش موجود مش بترجع طبقة.
-      const restorable = restorableQuantityOf(item);
-      const parts = (item as any).consumedLayers;
-      if (restorable > 0 && Array.isArray(parts) && parts.length > 0) {
-        // الهوية أولاً: الأجزاء بترجع لطبقاتها بنفس التكلفة والترتيب (زي مرتجع المندوب)،
-        // والكمية القابلة للاسترجاع سقف أمان. الباقي (فاتورة قديمة بلا أجزاء) بيسقط للتقدير.
-        const res = restoreConsumedLayers(layers, parts, oldInv.number, restorable, item.productId);
-        layers = res.layers;
-        const left = restorable - res.restored;
-        if (left > 0.000001) layers = restoreRemainderToOldestLayer(layers, item.productId, left, item, oldInv.date, oldestReceiptIdFor(cur.stockReceipts, item.productId));
-      } else if (restorable > 0) {
-        layers = restoreRemainderToOldestLayer(layers, item.productId, restorable, item, oldInv.date, oldestReceiptIdFor(cur.stockReceipts, item.productId));
+      const keepQty = keepQtyByOldItem.get(item) || 0;
+      const excessQty = Math.round(((Number(item.quantity) || 0) - keepQty) * 10000) / 10000;
+      if (excessQty > 0.000001) {
+        const { kept, excess } = splitStampedSegments(item, keepQty);
+        const keptNonShortfall = kept.filter((sg: any) => !sg.shortfall)
+          .reduce((sum: number, sg: any) => sum + sg.quantity, 0);
+        // بند «الطبقات الشبحية»: وحدات العجز ما كانتش على الرف فلا ترجع طبقة.
+        let restoreLeft = Math.max(0, Math.round(
+          (restorableQuantityOf(item) - keptNonShortfall) * 10000) / 10000);
+        const identityParts = excess.filter((sg: any) => sg.part && !sg.shortfall)
+          .map((sg: any) => ({ ...sg.part, quantity: sg.quantity }));
+        if (restoreLeft > 0.000001 && identityParts.length) {
+          const res = restoreConsumedLayers(layers, identityParts, oldInv.number, restoreLeft, item.productId);
+          layers = res.layers;
+          restoreLeft = Math.round((restoreLeft - res.restored) * 10000) / 10000;
+        }
+        // سطر قديم برقم مختوم بلا شرائح: النقص يرجع طبقة بتكلفته
+        // المختومة نفسها، لا مدموجاً في طبقة بتكلفة اليوم المعدَّلة.
+        for (const sg of excess) {
+          if (!(restoreLeft > 0.000001)) break;
+          if (sg.part || sg.unknown || sg.estimated || sg.shortfall) continue;
+          const take = Math.min(sg.quantity, restoreLeft);
+          const part = {
+            ...stampedSegmentToPart(item, { ...sg, quantity: take }, 0, oldInv.date),
+            receiptId: oldestReceiptIdFor(cur.stockReceipts, item.productId)
+          };
+          const res = restoreConsumedLayers(layers, [part], oldInv.number, take, item.productId);
+          layers = res.layers;
+          restoreLeft = Math.round((restoreLeft - res.restored) * 10000) / 10000;
+        }
+        if (restoreLeft > 0.000001) {
+          layers = restoreRemainderToOldestLayer(layers, item.productId, restoreLeft, item, oldInv.date, oldestReceiptIdFor(cur.stockReceipts, item.productId));
+        }
       }
       newMovements.push({
         id: generateId(), productId: item.productId, productName: item.productName,
-        // TX-08: حركة الإرجاع بترجّع حركة بيع اتسجلت يوم الفاتورة، فبتتسجّل بنفس يومها — مش
-        // «النهاردة». كانت بتتسجّل بتاريخ التعديل، فتقرير مخزون الشهر القديم ينقص والجديد يزيد.
         type: 'in', quantity: item.quantity, reference: oldInv.number, date: oldInv.date || today,
         notes: 'تعديل فاتورة - إرجاع كمية قديمة'
       });
     }
 
-    // 2) خصم الكميات الجديدة واحتساب FIFO الفعلي
-    // tip31: التحقق قبل الـ`map` — الرفض بيرجع من الدالة، مش من الكولباك.
+    // 2) خصم الزيادة/السطور الجديدة فقط FIFO، والقديم بشرائحه.
     const priceByItemIndex: number[] = [];
     for (let i = 0; i < updates.items.length; i++) {
       if (preservedLineIndexes.has(i)) continue;
@@ -2350,27 +2471,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       priceByItemIndex[i] = roundRateValue(priceRead.value);
     }
     const newItems = updates.items.map((item, itemIndex) => {
-      // السطر المحفوظ يُكتب كما هو حرفياً: سعره وإجماليه وتكلفته المخزَّنة، بلا إعادة قراءة
       if (preservedLineIndexes.has(itemIndex)) {
         const stored = storedLineFor(item, itemIndex);
         return {
           ...stored,
-          // سطر لا نضمن رقمه يُوسم، فلا يُقرأ معلوماً على أي سطح
           priceUnreadable: true
         };
       }
       const product = products.find(p => p.id === item.productId);
-      // tip30-mأ: التعديل مش بالضرورة في يوم البيع. لما الكمية تزيد عن المتاح، الجزء الزيادة
-      // كان بيتقيّم بسعر شراء **النهاردة**. الصح: تكلفة وقت البيع من سطر الفاتورة الأصلي
-      // (نفس الصنف)، وإن كانت مجهولة يبقى السطر مجهول — مش سعر يوم تاني.
-      const priorLine = (oldInv.items || []).find((it: any) => it && it.productId === item.productId);
+      const matchedOld = matchedOldByNewIndex.get(itemIndex);
+      const newQty = Number(item.quantity) || 0;
+      const oldQty = matchedOld ? (Number(matchedOld.quantity) || 0) : 0;
+      const keepQty = matchedOld ? Math.min(oldQty, newQty) : 0;
+      const deltaQty = Math.round((newQty - keepQty) * 10000) / 10000;
+      const keptSegs = matchedOld ? splitStampedSegments(matchedOld, keepQty).kept : [];
+      const priorLine = matchedOld
+        || (oldInv.items || []).find((it: any) => it && it.productId === item.productId);
       const priorCost = priorLine ? restoreCostOf(priorLine) : { cost: 0, unknown: true };
-      // «يوم البيع» هو تاريخ الفاتورة الأصلية مقارنةً بالنهاردة — مش تاريخ الفاتورة اللي المستخدم بيعدّله
       const sameDay = todayLocalDate() === oldInv.date;
-      // التكلفة الاحتياطية لازم تكون **تكلفة وقت البيع**: سعر شراء النهاردة لو التعديل في نفس يوم البيع،
-      // وإلا تكلفة سطر الفاتورة الأصلي. لو الأصلية مجهولة يبقى صفر — والسطر يفضل مجهول بدل ما ياخد رقم غلط.
-      // عجز بيع سابق: تقديره بسعر وقت البيع الأصلي لا يُعاد تسعيره بسعر شراء اليوم
-      // ولو كان التعديل في نفس اليوم بعد تغيير السعر (50 ثم 70: التقدير يبقى 50).
       const priorShortfall = priorLine ? returnSegmentsForLine(priorLine, 0, oldInv.date).find(s => s.shortfall) : undefined;
       const priorEstimate = priorShortfall && priorShortfall.unitCost != null && priorShortfall.unitCost > 0 ? priorShortfall.unitCost : null;
       const todayPrice = Number(product?.purchasePrice) || 0;
@@ -2378,17 +2496,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const availableQty = layers.filter((l: any) => l.productId === item.productId && Number(l.quantity) > 0
         && (!cutoff || String(l.availableFrom || l.date || '').slice(0, 10) <= cutoff))
         .reduce((s: number, l: any) => s + Number(l.quantity), 0);
-      const shortfallQty = Math.max(0, Number(item.quantity) - availableQty);
-      const priorShortQty = priorShortfall ? Number(priorShortfall.quantity) : 0;
-      const fallbackCost = priorEstimate != null && sameDay && shortfallQty > priorShortQty && todayPrice > 0
-        ? (Math.min(priorShortQty, shortfallQty) * priorEstimate + (shortfallQty - Math.min(priorShortQty, shortfallQty)) * todayPrice) / shortfallQty
+      const deltaShortfallQty = Math.max(0, deltaQty - availableQty);
+      // تقدير العجز الجديد وحده: سعر اليوم لو التعديل في يوم البيع،
+      // وإلا تقدير/تكلفة السطر الأصلي — القديم المقدَّر لا يُعاد تسعيره.
+      const fallbackCost = sameDay && deltaShortfallQty > 0.000001 && todayPrice > 0
+        ? todayPrice
         : priorEstimate != null
           ? priorEstimate
-          : sameDay && shortfallQty > 0 && todayPrice > 0
-            ? todayPrice
-            : (priorCost.unknown ? 0 : priorCost.cost);
-      // PC-063: نفس قاعدة الإنشاء — التخصيص بيحترم تاريخ الفاتورة بعد التعديل.
-      const consumed = consumeFifoLayers(layers, item.productId, item.quantity, fallbackCost, { atSaleTime: true, notAfterDate: (updates as any).date || oldInv.date });
+          : (priorCost.unknown ? 0 : priorCost.cost);
+      const consumed = deltaQty > 0.000001
+        ? consumeFifoLayers(layers, item.productId, deltaQty, fallbackCost, { atSaleTime: true, notAfterDate: (updates as any).date || oldInv.date })
+        : { layers, averageCost: 0, costUnknown: false, costEstimated: false, shortfall: 0, futureStockQty: 0, consumed: [] as any[] };
       layers = consumed.layers;
       products = products.map(p => p.id === item.productId
         ? { ...p, currentStock: p.currentStock - item.quantity }
@@ -2398,37 +2516,62 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         type: 'out', quantity: item.quantity, reference: oldInv.number, date: updates.date || today,
         notes: 'تعديل فاتورة - كمية جديدة'
       });
-      // PC-063 (قرار ١٤ ديسمبر): الشاشة بتبعت الفاتورة **كاملة** (بسطورها القديمة)، فالسطر الجاي
-      // بيحمل الحقول المشتقة القديمة (`costUnknown` · `unknownQty` · `consumedFutureStock` ·
-      // `stockShortfall` · `consumedLayers`). كانت بتتنسخ كما هي فوق نتيجة الحساب الجديدة،
-      // فسطر تكلفته بقت معروفة (١٠٠) فضل موسوم «مجهول» والربح المؤكد طلع صفر. الحقول المشتقة
-      // بتتبدأ فاضية وبتتملى من الحساب الجديد بس.
       const {
         costAtSale: _prevCost, costUnknown: _prevUnknown, costEstimated: _prevEstimated,
         unknownQty: _prevUnknownQty, stockShortfall: _prevShortfall,
         consumedFutureStock: _prevFuture, consumedLayers: _prevParts,
+        costKnownZero: _prevKnownZero,
         ...baseItem
       } = item as any;
-      return {
+      const pricedItem = {
         ...baseItem,
-        quantity: Number(item.quantity) || 0,
+        quantity: newQty,
         unitPrice: priceByItemIndex[itemIndex],
-        total: roundMoney((Number(item.quantity) || 0) * priceByItemIndex[itemIndex]),
-        costAtSale: consumed.averageCost,
-        // PC-022 (مقاس ١٥ ديسمبر): مسار التعديل كان بيشيل أجزاء الطبقات القديمة **وما بيحطّش
-        // الجديدة**، فالسطر المعدَّل كان بيطلع بلا هوية طبقات (مقاس: الرف صح ٢، والأجزاء ٠).
-        // من غير الهوية، أي تعديل/مرتجع بعده بيرجّع الطبقات بالتقدير مش بالعين.
-        ...(Array.isArray(consumed.consumed) && consumed.consumed.length ? { consumedLayers: consumed.consumed } : {}),
-        // tip25 (حكم المالك): نفس مصدر المعرفة الذي يستخدمه مسار الإنشاء — من الاستهلاك، لا من
-        // الرقم. فاتورة معدَّلة بسطر مجهول كانت تُحفظ بلا وسم فيُقرأ السعر كله ربحاً.
-        ...(consumed.costUnknown ? { costUnknown: true } : {}),
-        // AG-P2-M75: نفس حكم الإنشاء — التقدير بيتوسم تقديراً في المسارين.
-        ...(consumed.costEstimated ? { costEstimated: true } : {}),
-        // نفس سياسة الإنشاء: النقص بيتسجّل على السطر عشان انحراف الطبقات يبقى مفسَّراً.
-        ...(consumed.shortfall > 0 ? { stockShortfall: consumed.shortfall } : {}),
-        // PC-063: نفس وسم «بضاعة لسه ما وصلتش» على مسار التعديل.
-        ...(consumed.futureStockQty > 0 ? { consumedFutureStock: consumed.futureStockQty, costUnknown: true, unknownQty: consumed.futureStockQty } : {})
+        total: roundMoney(newQty * priceByItemIndex[itemIndex])
       };
+      // كمية لم تتغيّر (سعر/وصف فقط): حقول التكلفة بحرفها من السطر
+      // المخزَّن، لا إعادة بناء ولا شرائح ملصقة.
+      if (matchedOld && Math.abs(newQty - oldQty) <= 0.000001) {
+        const {
+          costAtSale, costUnknown, costEstimated, unknownQty,
+          stockShortfall, consumedFutureStock, consumedLayers, costKnownZero
+        } = matchedOld as any;
+        return {
+          ...pricedItem,
+          ...(costAtSale !== undefined ? { costAtSale } : {}),
+          ...(costUnknown !== undefined ? { costUnknown } : {}),
+          ...(costEstimated !== undefined ? { costEstimated } : {}),
+          ...(unknownQty !== undefined ? { unknownQty } : {}),
+          ...(stockShortfall !== undefined ? { stockShortfall } : {}),
+          ...(consumedFutureStock !== undefined ? { consumedFutureStock } : {}),
+          ...(consumedLayers !== undefined ? { consumedLayers } : {}),
+          ...(costKnownZero !== undefined ? { costKnownZero } : {})
+        };
+      }
+      const deltaSegs: any[] = (consumed.consumed || []).map((part: any) => {
+        const future = part.futureStock === true;
+        const known = !future && part.costUnknown !== true
+          && (Number(part.unitCost) > 0 || part.costKnownZero === true);
+        return {
+          quantity: Number(part.quantity) || 0,
+          unitCost: known ? Number(part.unitCost) || 0 : null,
+          unknown: !known, estimated: false, shortfall: false, future, part
+        };
+      });
+      if (consumed.shortfall > 0.000001) {
+        deltaSegs.push({
+          quantity: consumed.shortfall,
+          unitCost: consumed.costEstimated && fallbackCost > 0 ? fallbackCost : null,
+          unknown: !(consumed.costEstimated && fallbackCost > 0),
+          estimated: consumed.costEstimated && fallbackCost > 0,
+          shortfall: true, future: false
+        });
+      }
+      const finalSegs = [...keptSegs, ...deltaSegs];
+      const parts = finalSegs
+        .filter((sg: any) => !sg.shortfall && (sg.part || !sg.unknown))
+        .map((sg: any, i: number) => stampedSegmentToPart(pricedItem, sg, i, oldInv.date));
+      return lineItemFromStampedSegments(pricedItem, finalSegs, parts);
     });
 
     const subtotal = roundMoney(newItems.reduce((s, i) => s + i.total, 0));
@@ -2440,7 +2583,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!appConfirm(`الخصم ${Number(nextDiscount)} أكبر من إجمالي البنود ${subtotal}.\nهيتقيّد الخصم إلى ${clampedDiscount} والإجمالي هيبقى صفر — أكمّل الحفظ كده؟ إلغاء = لا حفظ، عدّل الخصم أو البنود.`)) return false;
     }
     const restampItems = allocateDiscountByLine(newItems, clampedDiscount);
-    const itemsWithShare = normalizeCostFlagsOnItems(newItems.map((it, i) => ({ ...it, discountSharePi: restampItems[i].sharePi })));
+    let itemsWithShare = normalizeCostFlagsOnItems(newItems.map((it, i) => ({ ...it, discountSharePi: restampItems[i].sharePi })));
     // PC-112: نفس البوابة على مسار التعديل.
     {
       const belowCost = belowCostWarningText(itemsWithShare);
@@ -2448,6 +2591,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     assertDiscountSharesSum(itemsWithShare, clampedDiscount);
     const total = Math.max(0, roundMoney(subtotal - clampedDiscount));
+
+    // PC-063 على مسار البنود كمان: تغيير التاريخ مع البنود يعيد التخصيص
+    // الزمني للفاتورة المنقولة وحدها (قبل الطبقة ⇒ مجهول، بعدها ⇒ تكلفتها)؛
+    // بلا تغيير تاريخ الوحدات القديمة مختومة بحرفها كما فوق.
+    const itemsDateTo = String((updates as any).date || '').slice(0, 10);
+    const itemsDateFrom = String(oldInv.date || '').slice(0, 10);
+    let otherInvoicesForSave: any[] | null = null;
+    if (itemsDateTo && itemsDateTo !== itemsDateFrom) {
+      let invoicesForRealloc = cur.invoices.map(i => i.id === id
+        ? { ...i, ...updates, items: itemsWithShare, subtotal, discount: clampedDiscount, total }
+        : i);
+      const pids = Array.from(new Set(itemsWithShare.map((it: any) => String(it?.productId || '')).filter(Boolean)));
+      for (const pid of pids) {
+        const realloc = reallocateProductFifo({
+          productId: pid,
+          invoices: invoicesForRealloc,
+          receipts: cur.stockReceipts || [],
+          openingDocs: cur.openingInventoryDocs || [],
+          returns: liveReturns(cur.returns),
+          adjustments: cur.openingInventoryAdjustments || [],
+          repReturns: cur.representativeReturns || [],
+          layers
+        });
+        const qtySum = (arr: any[]) => arr.filter(l => l && l.productId === pid).reduce((x: number, l: any) => x + (Number(l.quantity) || 0), 0);
+        if (qtySum(realloc.layers as any[]) + 0.0001 < qtySum(layers)) continue;
+        layers = [...layers.filter(l => l.productId !== pid), ...realloc.layers] as InventoryLayer[];
+        invoicesForRealloc = invoicesForRealloc.map(inv => {
+          if (!(inv.items || []).some((it: any) => it && it.productId === pid)) return inv;
+          const items = (inv.items || []).map((it: any, idx: number) => {
+            if (!it || it.productId !== pid) return it;
+            const lc = realloc.lineCosts.get(`${inv.id}#${idx}`);
+            if (!lc) return it;
+            return applyReallocatedLineCost(it, lc, inv.id === id);
+          });
+          return { ...inv, items };
+        });
+      }
+      const editedAfter = invoicesForRealloc.find(i => i.id === id);
+      if (editedAfter) itemsWithShare = normalizeCostFlagsOnItems(editedAfter.items);
+      otherInvoicesForSave = invoicesForRealloc;
+    }
 
     const saved = await persist({
       ...cur,
@@ -2457,7 +2641,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       products,
       inventoryLayers: layers,
       stockMovements: [...newMovements, ...(cur.stockMovements || [])],
-      invoices: cur.invoices.map(i => i.id === id ? {
+      invoices: (otherInvoicesForSave || cur.invoices).map(i => i.id === id ? {
         ...i,
         ...updates,
         items: itemsWithShare,
@@ -2510,17 +2694,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    const linkedCollections = (cur.collections || []).filter(
-      c => c.invoiceId === id || (c.customerId === invoice.customerId && (c.notes || '').trim() === ('تحصيل مع فاتورة البيع ' + invoice.number).trim())
-    );
-    const linkedPaid = linkedCollections.reduce((s, c) => s + c.amount, 0);
-
-    // البند 8: المال الذي قبضه المحل لا يُمسح بحذف الفاتورة — التحصيل يبقى ويظهر كفجوة في التقارير
-    // (تحصيل بلا فاتورة، غير قابل للاسترجاع تلقائياً)، ولا يُختلق صف بديل ليسدّ الفجوة.
-    const linkedDetail = linkedCollections.map((c: any) => `تحصيل ${c.amount} بتاريخ ${c.date}`).join('، ');
-    const confirmMsg = linkedCollections.length > 0
-      ? `⚠️ حذف الفاتورة ${invoice.number}\n\nيوجد تحصيل مرتبط بهذه الفاتورة: ${linkedDetail} (المجموع ${linkedPaid}) — سيبقى التحصيل كما هو ويظهر في التقارير كتحصيل بلا فاتورة (فجوة مقصودة، غير قابل للاسترجاع تلقائياً)، مع إعادة الأصناف إلى المخزون.\nالخطوة التالية لو عايز تسدّ الفجوة: احذف التحصيل نفسه أولاً من شاشة التحصيلات، أو أكمل الحذف وسيب التحصيل على الحساب.\nهل أنت متأكد؟`
-      : '⚠️ حذف الفاتورة\n\nسيتم إعادة كميات الأصناف إلى المخزون وتسجيل حركة الإلغاء.\nهل أنت متأكد؟';
+    // عالٍ ١+٩ (دمج 1.7.67): تحصيل/تسوية مربوطة تمنع حذف الفاتورة — لا يتيم
+    // ولا رصيد مقلوب ولا تصدير يرفض البرنامج استيراده. مقاس: 1000−400=600 ثم
+    // حذف ⇒ −400؛ ومسددة 1000 حُذفت ⇒ تحصيل يتيم ورصيد −1000.
+    const deleteLinks = invoiceDeleteLinks(cur as any, invoice as any);
+    if (deleteLinks.total > 0) {
+      const parts: string[] = [];
+      if (deleteLinks.collections.length) {
+        parts.push(`${deleteLinks.collections.length} تحصيل مربوط بمجموع ${deleteLinks.collectionsTotal} (${deleteLinks.collections.map((c: any) => `تحصيل ${c.amount} بتاريخ ${c.date}`).join('، ')})`);
+      }
+      if (deleteLinks.settlements.length) {
+        parts.push(`${deleteLinks.settlements.length} تسوية عميل مربوطة بمجموع ${deleteLinks.settlementsTotal} (${deleteLinks.settlements.map((x: any) => `تسوية ${x.amount} بتاريخ ${x.date}`).join('، ')})`);
+      }
+      appAlert(`لا يمكن حذف الفاتورة ${invoice.number}: عليها ${parts.join(' و')}.\n`
+        + 'احذف التحصيل من «التحصيلات» و/أو التسوية من «العملاء» الأول (كل حذف بيرجّع رصيد العميل خطوة مسمّاة وبيتسجل في التدقيق)، وبعدها احذف الفاتورة. لم يُحذف شيء.');
+      return;
+    }
+    const confirmMsg = '⚠️ حذف الفاتورة\n\nسيتم إعادة كميات الأصناف إلى المخزون وتسجيل حركة الإلغاء.\nهل أنت متأكد؟';
     if (!appConfirm(confirmMsg)) return;
 
     let products = [...cur.products];
@@ -2569,7 +2759,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       products,
       inventoryLayers: layers,
       stockMovements: [...cancelMovements, ...(cur.stockMovements || [])]
-    }, { action: 'delete', entity: 'invoice', entityId: id, details: `${invoice.number} | العميل: ${invoice.customerName} | معرّف العميل: ${invoice.customerId} | القيمة: ${invoice.total}${linkedPaid > 0 ? ` | تحصيل بلا فاتورة (فجوة): ${linkedPaid}` : ''}` });
+    }, { action: 'delete', entity: 'invoice', entityId: id, details: `${invoice.number} | العميل: ${invoice.customerName} | معرّف العميل: ${invoice.customerId} | القيمة: ${invoice.total}` });
 
   };
 
@@ -2624,9 +2814,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         appAlert(`الفاتورة ${linked.number} مسددة بالكامل (المتبقي ${remainingOnLinked.toFixed(2)}) — التحصيل ما اتحفظش. سجّله دفعة على الحساب من غير ربط، أو اربطه بفاتورة عليها متبقي.`);
         return false;
       }
-      if (roundedAmount > remainingOnLinked + 0.005 && !opts?.overpayConfirmed) {
+      // عالٍ ١٠: الزيادة عن متبقي الفاتورة (بعد التسويات المربوطة) تتقسم دائمًا:
+      // المتبقي على الفاتورة والزيادة دفعة على الحساب — حتى لو الشاشة أكّدت
+      // تجاوز رصيد العميل. قبلها overpayConfirmed كان يلغي التقسيم فيتحصّل
+      // على الفاتورة أكثر من متبقيها (1000 على متبقي 600 بعد تسوية 400).
+      if (roundedAmount > remainingOnLinked + 0.005) {
         const excess = roundMoney(roundedAmount - remainingOnLinked);
-        if (!appConfirm(`المبلغ ${roundedAmount} أكبر من متبقي الفاتورة ${linked.number} (${roundMoney(remainingOnLinked)}).\nالزيادة ${excess} هتتسجل دفعة على الحساب. تحب تحفظ؟`)) return false;
+        if (!opts?.overpayConfirmed
+          && !appConfirm(`المبلغ ${roundedAmount} أكبر من متبقي الفاتورة ${linked.number} (${roundMoney(remainingOnLinked)}).\nالزيادة ${excess} هتتسجل دفعة على الحساب. تحب تحفظ؟`)) return false;
         (c as any).__splitExcess = excess;
       }
     }
@@ -2721,7 +2916,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     customer: Customer,
     amountRaw: unknown,
     date: string,
-    excludeSettlementId?: string
+    excludeSettlementId?: string,
+    invoiceId?: string | null
   ): { amount: number; balanceBefore: number; balanceAfter: number } | null => {
     const dateCheck = checkDocumentDate(date, 'تاريخ التسوية');
     if (!dateCheck.ok) { appAlert(dateCheck.message); return null; }
@@ -2739,6 +2935,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!amountRead.ok) { appAlert(amountRead.message); return null; }
     const amount = roundMoney(amountRead.value);
     if (!(amount > 0)) { appAlert('أدخل مبلغ تسوية أكبر من صفر — التسوية بصفر أو بالسالب ما بتتحفظش.'); return null; }
+    // عالٍ ٢: بوابة ربط واحدة (وجود/ملكية/سقف متبقي) للإنشاء والتعديل.
+    const linkProblem = settlementInvoiceLinkProblem({
+      customerId: customer.id, customerName: customer.name, amount,
+      invoiceId, excludeSettlementId, data: cur as any
+    });
+    if (linkProblem) { appAlert(linkProblem); return null; }
     // رصيد «قبل» عند التعديل يستبعد التسوية القديمة نفسها، فالمعاينة والحارس على الرقم الحقيقي.
     const slice = excludeSettlementId
       ? { ...cur, customerSettlements: (cur.customerSettlements || []).filter(x => x.id !== excludeSettlementId) }
@@ -2754,7 +2956,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const cur = dataRef.current;
     const customer = (cur.customers || []).find(x => x.id === input.customerId);
     if (!customer) { appAlert('اختر العميل أولاً — التسوية ما بتتحفظش من غير عميل.'); return false; }
-    const gate = settlementGate(cur, customer, (input as any).amount, input.date);
+    const gate = settlementGate(cur, customer, (input as any).amount, input.date, undefined, input.invoiceId);
     if (!gate) return false;
     if (!opts?.overBalanceConfirmed) {
       const over = settlementOverBalanceMessage(customer.name, gate.balanceBefore, gate.amount, String((cur.settings as any)?.currency || 'ج.م'));
@@ -2764,7 +2966,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       id: generateId(), customerId: customer.id, customerName: customer.name,
       amount: gate.amount,
       ...(input.invoiceId ? { invoiceId: input.invoiceId } : {}),
-      ...(input.invoiceNumber ? { invoiceNumber: input.invoiceNumber } : {}),
+      ...(input.invoiceId ? { invoiceNumber: String((cur.invoices || []).find(i => String(i.id) === String(input.invoiceId))?.number || input.invoiceNumber || '') } : {}),
       date: input.date, notes: String(input.notes || ''),
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
     };
@@ -2787,7 +2989,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const customer = (cur.customers || []).find(x => x.id === (input.customerId || old.customerId));
     if (!customer) { appAlert('اختر العميل أولاً — التسوية ما بتتحفظش من غير عميل.'); return false; }
     const nextDate = String(input.date || old.date);
-    const gate = settlementGate(cur, customer, (input as any).amount ?? old.amount, nextDate, old.id);
+    const gate = settlementGate(cur, customer, (input as any).amount ?? old.amount, nextDate, old.id, input.invoiceId !== undefined ? input.invoiceId : old.invoiceId);
     if (!gate) return false;
     if (!opts?.overBalanceConfirmed) {
       const over = settlementOverBalanceMessage(customer.name, gate.balanceBefore, gate.amount, String((cur.settings as any)?.currency || 'ج.م'));
@@ -2797,7 +2999,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ...old, customerId: customer.id, customerName: customer.name,
       amount: gate.amount,
       ...(input.invoiceId !== undefined ? { invoiceId: input.invoiceId || undefined } : {}),
-      ...(input.invoiceNumber !== undefined ? { invoiceNumber: input.invoiceNumber || undefined } : {}),
+      ...(() => {
+        const nextInvoiceId = input.invoiceId !== undefined ? input.invoiceId : old.invoiceId;
+        if (!nextInvoiceId) return { invoiceNumber: undefined };
+        const inv = (cur.invoices || []).find(i => String(i.id) === String(nextInvoiceId));
+        return { invoiceNumber: String(inv?.number || input.invoiceNumber || old.invoiceNumber || '') };
+      })(),
       date: nextDate,
       notes: input.notes !== undefined ? String(input.notes || '') : old.notes,
       updatedAt: new Date().toISOString()
@@ -3828,7 +4035,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const shown = names.slice(0, 5).join(' · ') + (names.length > 5 ? ' …' : '');
     return appConfirm(
       `تكلفة ${zeroLines.length} سطر صفر: ${shown}.\n`
-      + 'البضاعة هتتخزن بتكلفة صفر، والربح على بيعها هيتعامل «غير معروف» (الصفر مش تكلفة معروفة).\n'
+      + 'البضاعة هتتخزن بتكلفة صفر صريحة معروفة (هدية/مجانية)، والربح على بيعها هيتحسب كاملاً بتكلفة صفر.\n'
       + 'لو البضاعة مجانية فعلاً كمّل، وإلا اكتب التكلفة الحقيقية.'
     );
   };
@@ -3904,7 +4111,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // ١٥ ديسمبر (مقاس المراجع): استلام بـ`unitCost: 0` كان بيتخزن **بلا وسم** — القارئ يقول
     // «غير معروف» والسطر يطبع صفراً، يعني قارئين لحقل واحد بقاعدتين. الصفر = غير معروف (C-14)،
     // والوسم بيتحفظ على المستند وعلى السطر وقت الحفظ، مش يتستنتج وقت القراءة.
-    const zeroCostLines = itemsWithCost.filter((i: any) => !(Number(i.unitCost) > 0));
+    // متوسط ١٤: الصفر المؤكد فوق هدية معروفة، لا مجهولة.
+    const zeroCostLines: any[] = [];
     const paidRead = moneyAfterGuard(readMoney((s as any).paidAmount), 'المدفوع');
     if (!paidRead.ok) { appAlert(paidRead.message); return false; }
     const paidAmount = Math.max(0, paidRead.value);
@@ -3914,9 +4122,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     const receipt: StockReceipt = {
       ...s,
-      items: zeroCostLines.length
-        ? itemsWithCost.map((i: any) => (Number(i.unitCost) > 0 ? i : { ...i, costUnknown: true }))
-        : itemsWithCost,
+      items: itemsWithCost.map((i: any) => (Number(i.unitCost) === 0
+        ? { ...i, costKnownZero: true, costUnknown: false } : i)),
       totalValue,
       paidAmount,
       id: generateId(),
@@ -3963,8 +4170,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // ١٥ ديسمبر (X-02، مقاس على الهاتف والكمبيوتر): الطبقة كانت بتتسجل `5@0` — التكلفة المجهولة
       // بتتخزن صفراً معروفاً، فأي بيع بيستهلكها بياخد تكلفة صفر والربح يطلع مبالغ فيه. الوسم بيتحفظ
       // على الطبقة زي ما بيتحفظ على سطر الاستلام، من نفس الحقيقة (unitCost = 0 ⇒ غير معروفة، C-14).
-      const lineCostUnknown = !!(item as any).costUnknown || !(Number(item.unitCost) > 0);
-      layers = pushInventoryLayer(layers, item.productId, layerQty, item.unitCost, receipt.id, s.date, lineCostUnknown);
+      const lineCostUnknown = (item as any).costUnknown === true;
+      layers = pushInventoryLayer(layers, item.productId, layerQty, item.unitCost, receipt.id, s.date, lineCostUnknown, Number(item.unitCost) === 0);
       newMovements.push({
         id: generateId(),
         productId: item.productId,
@@ -4068,17 +4275,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (it.productId !== pid) return it;
           const lc = realloc.lineCosts.get(`${inv.id}#${idx}`);
           if (!lc) return it;
-          const { stockShortfall: _sh, costEstimated: _ce, unknownQty: _uq, ...rest } = it as any;
-          // PC-018/PC-021: عجز جزئي ⇒ السطر **مش معروف** كامل، وكمية المجهول على السطر.
-          const partial = lc.stockShortfall > 0.000001;
-          return {
-            ...rest,
-            costAtSale: lc.costAtSale,
-            ...(lc.costUnknown || partial ? { costUnknown: true } : { costUnknown: undefined }),
-            ...(partial ? { costEstimated: true, unknownQty: lc.stockShortfall } : { costEstimated: undefined }),
-            ...(partial ? { stockShortfall: lc.stockShortfall } : {}),
-            consumedLayers: lc.consumedLayers
-          };
+          return applyReallocatedLineCost(it, lc);
         });
         return { ...inv, items };
       });
@@ -4514,7 +4711,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const unitCost = isUnchangedStoredText((item as any).unitCost, storedCost)
         ? (storedCost as any)
         : costByItemIndex[index];
-      return { productId: item.productId, productName: item.productName, quantity: Number(item.quantity), unitCost };
+      return { productId: item.productId, productName: item.productName, quantity: Number(item.quantity), unitCost,
+        ...(Number(unitCost) === 0 ? { costKnownZero: true, costUnknown: false } : {}) };
     });
 
     for (const item of itemsWithCost) {
@@ -4605,8 +4803,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (unconsumedQty > 0.00001) {
         // X-02 على مسار إعادة بناء الطبقات كمان (مش الاستلام الجديد بس): تعديل استلام تكلفته
         // غير معروفة كان بيرجّع الطبقة صفراً معروفاً حتى لو الوسم محفوظ على السطر.
-        const rebuildCostUnknown = !!(item as any).costUnknown || !(Number(item.unitCost) > 0);
-        layers = pushInventoryLayer(layers, item.productId, unconsumedQty, item.unitCost, old.id, s.date, rebuildCostUnknown);
+        const rebuildCostUnknown = (item as any).costUnknown === true;
+        layers = pushInventoryLayer(layers, item.productId, unconsumedQty, item.unitCost, old.id, s.date, rebuildCostUnknown, Number(item.unitCost) === 0);
       }
     }
 
@@ -4618,7 +4816,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // المدفوع في رصيد المندوب. الهدف مجموع واحد = nextPaidAmount: أول صف
     // بيحمل الإجمالي والباقي بيندمج فيه، والدمج مسمّى في معاينة قبل الحفظ.
     const isLinkedPay = (p: any) => p.stockReceiptId === old.id ||
-      (old.paidAmount > 0 && p.representativeId === old.representativeId && String(p.notes || '').includes('سداد مع فاتورة استلام ' + old.id));
+      (old.paidAmount > 0 && String(p.representativeId ?? '') === String(old.representativeId ?? '') && String(p.notes || '').includes('سداد مع فاتورة استلام ' + old.id));
     const linkedPays = payments.filter(isLinkedPay);
     if (linkedPays.length > 1) {
       const linkedTotal = roundMoney(linkedPays.reduce((sum, p) => sum + (Number(p.amount) || 0), 0));
@@ -4741,17 +4939,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             if (!it || it.productId !== pid) return it;
             const lc = realloc.lineCosts.get(`${inv.id}#${idx}`);
             if (!lc) return it;
-            const { stockShortfall: _sh, costEstimated: _ce, unknownQty: _uq, consumedFutureStock: _cf, ...rest } = it as any;
-            const partial = lc.stockShortfall > 0.000001;
-            return {
-              ...rest,
-              costAtSale: lc.costAtSale,
-              ...(lc.costUnknown || partial ? { costUnknown: true } : { costUnknown: undefined }),
-              ...(partial ? { costEstimated: true, unknownQty: lc.stockShortfall } : { costEstimated: undefined }),
-              ...(partial ? { stockShortfall: lc.stockShortfall } : {}),
-              ...(lc.futureStockQty > 0.000001 ? { consumedFutureStock: lc.futureStockQty } : {}),
-              consumedLayers: lc.consumedLayers
-            };
+            return applyReallocatedLineCost(it, lc);
           });
           return { ...inv, items };
         });
@@ -4778,6 +4966,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           // نفس حكم مرتجع المندوب: سطر متوسّم «التكلفة غير معروفة» ما يتسعّرش تلقائياً —
           // إعادة التسعير مش بتخترع قيمة، والوسم غلّاب (حكم المالك ١١ ديسمبر).
           if ((it as any).costUnknown === true) return it;
+          // عالي ٤: تكلفة مرتجع مختومة معروفة لا تُعاد كتابتها بتعديل استلام.
+          if (hasKnownStampedCost(it)) return it;
           const lines = (inv.items || []).filter((l: any) => l && String(l.productId) === pid
             && l.costAtSale !== null && l.costAtSale !== undefined && Number.isFinite(Number(l.costAtSale)));
           if (!lines.length) return it;
@@ -4865,17 +5055,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               if (!it || it.productId !== pid) return it;
               const lc = realloc2.lineCosts.get(`${inv.id}#${idx}`);
               if (!lc) return it;
-              const { stockShortfall: _sh2, costEstimated: _ce2, unknownQty: _uq2, consumedFutureStock: _cf2, ...rest2 } = it as any;
-              const partial2 = lc.stockShortfall > 0.000001;
-              return {
-                ...rest2,
-                costAtSale: lc.costAtSale,
-                ...(lc.costUnknown || partial2 ? { costUnknown: true } : { costUnknown: undefined }),
-                ...(partial2 ? { costEstimated: true, unknownQty: lc.stockShortfall } : { costEstimated: undefined }),
-                ...(partial2 ? { stockShortfall: lc.stockShortfall } : {}),
-                ...(lc.futureStockQty > 0.000001 ? { consumedFutureStock: lc.futureStockQty } : {}),
-                consumedLayers: lc.consumedLayers
-              };
+              return applyReallocatedLineCost(it, lc);
             });
             return { ...inv, items };
           });
@@ -5129,39 +5309,52 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // و**السعر = سعر طبقة الاستلام (FIFO) فقط** — مش سعر حر. كان مرتجع ١٠ من استلام ٥ بسعر ١٠٠
     // بيتحفظ بإجمالي ١٠٠٠ بلا سقف وبلا تأكيد.
     const receivedByProduct: Record<string, number> = {};
+    const receivedTotalByProduct: Record<string, number> = {};
     for (const rec of (cur.stockReceipts || [])) {
       if (String((rec as any).representativeId || '') !== String(r.representativeId)) continue;
-      if (String((rec as any).date || '').slice(0, 10) > String(r.date || '').slice(0, 10)) continue;
+      const afterReturnDate = String((rec as any).date || '').slice(0, 10) > String(r.date || '').slice(0, 10);
       for (const it of ((rec as any).items || [])) {
-        receivedByProduct[it.productId] = (receivedByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
+        receivedTotalByProduct[it.productId] = (receivedTotalByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
+        if (!afterReturnDate) receivedByProduct[it.productId] = (receivedByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
       }
     }
     for (const doc of (cur.openingInventoryDocs || [])) {
-      if ((doc as any).status !== 'approved') continue;
-      if (String((doc as any).date || (doc as any).openingDate || '').slice(0, 10) > String(r.date || '').slice(0, 10)) continue;
+      if (!isOpeningDocApproved(doc)) continue;
+      const afterReturnDate = String((doc as any).date || (doc as any).openingDate || '').slice(0, 10) > String(r.date || '').slice(0, 10);
       for (const it of ((doc as any).items || [])) {
         if (String(it.representativeId || '') !== String(r.representativeId)) continue;
-        receivedByProduct[it.productId] = (receivedByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
+        receivedTotalByProduct[it.productId] = (receivedTotalByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
+        if (!afterReturnDate) receivedByProduct[it.productId] = (receivedByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
       }
     }
     const returnedByProduct: Record<string, number> = {};
+    const returnedTotalByProduct: Record<string, number> = {};
     for (const rr of (cur.representativeReturns || [])) {
       if (replacing && String((rr as any).id || '') === String(replacing.id)) continue;
       if (String((rr as any).representativeId || '') !== String(r.representativeId)) continue;
-      if (String((rr as any).date || '').slice(0, 10) > String(r.date || '').slice(0, 10)) continue;
+      const afterReturnDate = String((rr as any).date || '').slice(0, 10) > String(r.date || '').slice(0, 10);
       for (const it of ((rr as any).items || [])) {
-        returnedByProduct[it.productId] = (returnedByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
+        returnedTotalByProduct[it.productId] = (returnedTotalByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
+        if (!afterReturnDate) returnedByProduct[it.productId] = (returnedByProduct[it.productId] || 0) + (Number(it.quantity) || 0);
       }
     }
     for (const [pid, needed] of Object.entries(qtyByProduct)) {
       const received = receivedByProduct[pid] || 0;
       const already = returnedByProduct[pid] || 0;
-      const available = Math.max(0, received - already);
+      // عالي ٣ (دمج 1.7.67): السقف على المجموع الكلي كمان، مش لحد تاريخ
+      // المرتجع بس — مرتجع رجعي بتاريخ بين الاستلام ومرتجع لاحق كان بيعدّي
+      // لأن اللاحق خارج الحساب: مستلم ١٠ ومرتجعان ١٠+١٠ والمخزون −١٠.
+      // المتاح = الأصغر من (لحد التاريخ) و(المجموع الكلي).
+      const available = Math.max(0, Math.min(
+        received - already,
+        (receivedTotalByProduct[pid] || 0) - (returnedTotalByProduct[pid] || 0)
+      ));
       // 1.7.56: استلام صفر سقفُه صفر — مرتجع لمندوب لم يستلم الصنف كان
       // يعدّي بلا سقف (شرط received>0) فينقص دينه ببضاعة لم تأتِ منه.
       if (needed > available + 0.000001) {
         const pName = r.items.find(i => i.productId === pid)?.productName || pid;
-        appAlert(`المندوب ${repName} استلم ${received} من «${pName}»${already > 0 ? ` وارتجع ${already}` : ''} — المطلوب ${needed}. المتاح للارتجاع ${available}.`);
+        const alreadyTotal = returnedTotalByProduct[pid] || 0;
+        appAlert(`المندوب ${repName} استلم ${received} من «${pName}»${already > 0 ? ` وارتجع ${already}` : ''}${alreadyTotal > already ? ` (وإجمالي مرتجعاته ${alreadyTotal} بمرتجعات بعد تاريخ هذا المرتجع)` : ''} — المطلوب ${needed}. المتاح للارتجاع ${available}.`);
         return false;
       }
     }
@@ -5488,7 +5681,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const current = loadData();
     const existing = current.openingInventoryDocs || [];
     const existingRecord = existing.find(d => d.id === doc.id);
-    if (existingRecord?.status === 'approved') {
+    if (existingRecord && isOpeningDocApproved(existingRecord)) {
       throw new Error('لا يمكن تعديل مستند بضاعة أول المدة بعد اعتماده');
     }
     const totals = recalcOpeningDocTotals(doc.items || []);
@@ -5509,7 +5702,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const deleteOpeningDraft = (id: string) => {
     const current = loadData();
     const target = (current.openingInventoryDocs || []).find(d => d.id === id);
-    if (!target || target.status === 'approved') return;
+    if (!target || isOpeningDocApproved(target)) return;
     persist({
       ...current,
       openingInventoryDocs: (current.openingInventoryDocs || []).filter(d => d.id !== id)
@@ -5524,7 +5717,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // الحماية الفعلية من الضغط المزدوج: الحالة نفسها، مش الـref. `withMutationLock` بيسلسل
     // النداءات فالتاني بيبدأ بعد ما الأول خلص — فلو الأول اعتمد، التاني لازم يلاقي الحالة دي.
     // (الفحص في الشاشة بيقرا `data` وقت الرسم، وده بيبقى قديماً في الضغطة التانية.)
-    if ((dataRef.current.openingInventoryDocs || []).some((d: any) => d && d.status === 'approved')) {
+    if ((dataRef.current.openingInventoryDocs || []).some((d: any) => d && isOpeningDocApproved(d))) {
       return { ok: false, error: 'تم اعتماد مستند بضاعة أول المدة مسبقاً. استخدم خيار التسوية أو إضافة دفعة إضافية.' };
     }
     // م8: تكلفة الوحدة معدَّل لا مبلغ — تُقرأ بأربع خانات (readUnitRate) لا بقرشين، وإلا ضاع نصف قرش
@@ -5723,11 +5916,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           const k = localStorage.key(i);
           if (k && !keep.has(k)) keys.push(k);
         }
+        const keepDark = localStorage.getItem('darkMode');
         keys.forEach((k) => localStorage.removeItem(k));
-        localStorage.setItem('darkMode', 'true');
-        localStorage.setItem('agri-dark-default-v175', '1');
+        if (keepDark !== null) localStorage.setItem('darkMode', keepDark);
       } catch { /* التخزين غير متاح */ }
-      try { void (window as any).electronAPI?.syncUiPreferences?.({ darkMode: true, darkDefaultFlag: '1', expenseCustomCategories: [], readNotificationIds: [], seenNotificationIds: [] }); } catch { /* */ }
+      // سمة الجهاز لا تُزامن كاختيار؛ الصريح المحفوظ وحده يخرج.
+      syncUiPreferencesNow(darkMode);
     };
 
     if (typeof window !== 'undefined' && window.electronAPI?.authClearAllData) {
@@ -5836,9 +6030,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return { ok, message: ok ? 'تم التفعيل' : 'كود غير صالح' };
   };
 
-  const toggleDarkMode = () => setDarkMode(d => !d);
-  const setDarkModeExplicit = (val: boolean) => setDarkMode(!!val);
-  const applyRestoredState = (restoredRaw: any, restoredDarkMode?: boolean, dateOpts?: { acceptFuture?: boolean }) => {
+  const toggleDarkMode = () => setDarkMode(d => {
+    try { localStorage.setItem('darkMode', String(!d)); } catch { /* ignore */ }
+    return !d;
+  });
+  const setDarkModeExplicit = (val: boolean) => {
+    try { localStorage.setItem('darkMode', String(!!val)); } catch { /* ignore */ }
+    setDarkMode(!!val);
+  };
+  const applyRestoredState = (restoredRaw: any, restoredDarkMode?: boolean | null, dateOpts?: { acceptFuture?: boolean }) => {
     // قرار ١٤ ديسمبر: تواريخ الاستعادة بتتطبّع في `setRestoredDataInMemory` — والمستقبلي بيتحفظ
     // بتأكيد المحل الصريح بس (الشاشة بتسأل قبل النداء ده).
     const normalized = setRestoredDataInMemory(restoredRaw, dateOpts || {});
@@ -5847,7 +6047,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTrialDaysLeft(getTrialDaysLeft());
     setLicenseValid(isLicenseValid());
     if (typeof restoredDarkMode === 'boolean') {
+      try { localStorage.setItem('darkMode', String(restoredDarkMode)); } catch { /* ignore */ }
       setDarkMode(restoredDarkMode);
+    } else if (restoredDarkMode === null) {
+      // النسخة بلا اختيار صريح: متابعة جهاز الاستعادة، ومسح اختيار سابق.
+      try { localStorage.removeItem('darkMode'); } catch { /* ignore */ }
+      try { setDarkMode(!!window.matchMedia?.('(prefers-color-scheme: dark)').matches); }
+      catch { setDarkMode(false); }
     }
     // ٤٢(ج): إعداد النسخ التلقائي مش جزء من البيانات المستعادة، فبعد أي استعادة بنقرا حالته
     // الحقيقية من العملية الرئيسية ونقولها. بنقول بس — الإعداد نفسه ما بيتغيّرش.
@@ -5941,10 +6147,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const tag = <T extends object>(obj: T): T => (opId ? ({ ...(obj as any), syncOpId: opId } as T) : obj);
     if (kind === 'invoice.create') {
       const input = syncInvoiceInput(op);
-      return withMutationLock(() => {
+      const applied = await withMutationLock(() => {
         pendingInvoiceNumberRef.current = op && op.invoiceNumber ? String(op.invoiceNumber) : '';
         return addInvoice(tag(input.invoice), input.paidAmount);
       });
+      // متوسط ٣١: تحذير الخصم المقصوص يظهر مقروءاً بعد الحفظ، لا يضيع.
+      if (applied && input.discountWarning) setSaveNotice(input.discountWarning);
+      return applied;
     }
     if (kind === 'return.create') return withMutationLock(() => addReturn(tag(syncReturnInput(op)) as any));
     if (kind === 'collection.create') return withMutationLock(() => addCollection(tag(syncCollectionInput(op)) as any));
@@ -6017,7 +6226,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       data, refresh,
       resolveMoneyMark: serialized(resolveMoneyMark), addCustomer: serialized(addCustomer), updateCustomer: serialized(updateCustomer), deleteCustomer: serialized(deleteCustomer), restoreRepresentative: serialized(restoreRepresentative), reassignOpeningLines: serialized(reassignOpeningLines),
       addRepresentative: serialized(addRepresentative), updateRepresentative: serialized(updateRepresentative), deleteRepresentative: serialized(deleteRepresentative),
-      addProduct: serialized(addProduct), updateProduct: serialized(updateProduct), deleteProduct: serialized(deleteProduct),
+      addProduct: serialized(addProduct), updateProduct: serialized(updateProduct), deleteProduct: serialized(deleteProduct), assignUnknownLayer: serialized(assignUnknownLayer),
       addInvoice: serialized(addInvoice), updateInvoice: serialized(updateInvoice), markInvoicePrinted: serialized(markInvoicePrinted), deleteInvoice: serialized(deleteInvoice),
       addCollection: serialized(addCollection), deleteCollection: serialized(deleteCollection),
       addCustomerSettlement: serialized(addCustomerSettlement), updateCustomerSettlement: serialized(updateCustomerSettlement), deleteCustomerSettlement: serialized(deleteCustomerSettlement),

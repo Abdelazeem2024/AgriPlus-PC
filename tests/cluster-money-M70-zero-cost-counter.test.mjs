@@ -133,7 +133,7 @@ test('الكتابة: استلام بتكلفة صفر بيطلب تأكيداً
   console.log(`      اتسأل؟ ${h.confirms.length} · الحفظ تمّ؟ ${ok} · الإجمالي ${h.ctx().data.stockReceipts[0]?.totalValue}`);
   assert.equal(h.confirms.length, 1, 'مافيش تأكيد صريح — الصفر بيدخل بصامت');
   assert.match(msg, /مبيد/, 'التأكيد مش بيسمّي البند: ' + msg);
-  assert.match(msg, /غير معروف/, 'التأكيد مش بيقول أثر الصفر على الربح: ' + msg);
+  assert.match(msg, /هدية|معروفة/, 'التأكيد مش بيقول أثر الصفر المعروف على الربح: ' + msg);
   assert.equal(ok, true, 'التأكيد بالموافقة ما كمّلش الحفظ');
   assert.equal(h.ctx().data.stockReceipts[0].totalValue, 0, 'الصفر المكتوب بيد المحل ما اتحفظش صفراً');
 });

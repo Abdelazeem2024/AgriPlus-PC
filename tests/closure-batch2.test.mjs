@@ -99,7 +99,7 @@ has('R-011 سقف مرتجع المندوب = المستلم منه', 'src/store
 
 // ── R-013 مزامنة paidAmount ──
 has('R-013 مزامنة paidAmount عند تعديل/حذف/نقل الدفعة', 'src/store/AppContext.tsx', 'syncReceiptPaidAmounts(afterUpdate');
-has('R-013 حذف الاستلام لا يمسح دفعة مندوب آخر', 'src/store/AppContext.tsx', "p.representativeId === old.representativeId && String(p.notes || '').includes('سداد مع فاتورة استلام ' + old.id)");
+has('R-013 حذف الاستلام لا يمسح دفعة مندوب آخر', 'src/store/AppContext.tsx', "String(p.representativeId ?? '') === String(old.representativeId ?? '') && String(p.notes || '').includes('سداد مع فاتورة استلام ' + old.id)"); // المقارنة بقت نصية صريحة (أقوى: 5 و'5' نفس المندوب)
 
 // ── إعادة التخصيص R-014..R-019/N2-04/R-125/R-128/R-133 ──
 {

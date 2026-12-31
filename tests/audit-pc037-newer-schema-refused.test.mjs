@@ -12,9 +12,9 @@ db.initDatabase();
 const D = '2026-12-13';
 db.saveAllData({ customers: [], representatives: [], products: [], invoices: [], collections: [], returns: [], stockReceipts: [], inventoryLayers: [], representativeReturns: [], payments: [], stockMovements: [], openingInventoryDocs: [], openingInventoryAdjustments: [], auditLogs: [], settings: { name: 'محل', phone: '', address: '', currency: 'ج.م', profitPassword: '' }, license: { activated: false, type: 'trial', machineId: '', state: 'trial', canWrite: true }, trialStart: D });
 db.closeDb();
-// اكتب علامة مخطط أحدث (٥) مباشرة على الملف
+// اكتب علامة مخطط أحدث (٦؛ الحالي ٥ منذ extra_json) مباشرة على الملف
 const raw = new DatabaseSync(dbPath);
-raw.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5')");
+raw.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')");
 raw.close();
 let threw = null, opened = null;
 try { opened = db.initDatabase(); } catch (e) { threw = e; }
@@ -26,7 +26,7 @@ try { db.closeDb(); } catch { /* ignore */ }
 const after = new DatabaseSync(dbPath);
 const marker = String(after.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value || '');
 after.close();
-eq('٣) العلامة فضلت ٥ (ما اتكتبتش)', marker, '5');
+eq('٣) العلامة فضلت ٦ (ما اتكتبتش)', marker, '6');
 assert.equal(fail, 0, 'في فحوصات فاشلة');
 console.log(`\nالنتيجة: ${pass} ناجح · ${fail} فاشل`);
 process.exit(fail ? 1 : 0);
