@@ -395,14 +395,50 @@ eq(xlsxLock.version, '0.20.3', '٤٨: إصدار مقفل لا عائم');
   eq(httpDeps.join(','), 'xlsx', '٤٨: xlsx وحده من خارج npm وبقرار مسمى');
 }
 
-// ── ٤٩: مفتاح تحديث فارغ — جزئي صريح ──────────────────────────────────
-eq(fs.readFileSync(path.join(ROOT, 'electron/update-pubkey.txt'), 'utf8').trim(), '',
-  '٤٩ جزئي: المفتاح العام فارغ — ينتظر مفتاح المالك، لم يُخترع');
+// ── ٤٩: مفتاح تحديث — حالتان شرعيتان فقط ──────────────────────────────
+// CI يحقن AGRI_UPDATE_PUBKEY_HEX (متغير بناء) قبل الحراس، فالشجرة وقت
+// القياس قد تحمل مفتاحًا عامًا محقونًا شرعيًا؛ وبلا متغير تبقى فارغة
+// والقناة معطلة بأمان. افتراض الفراغ وحده أسقط بوابة 1.7.68 (809 أخضر/
+// ١ أحمر) رغم سلامة البرنامج — فالحارس يقيس الاتساق لا الحالة.
+const pub49 = fs.readFileSync(path.join(ROOT, 'electron/update-pubkey.txt'), 'utf8');
 const trust = require(path.join(ROOT, 'electron/updates/trust.cjs'));
-eq(trust, null, '٤٩ جزئي: trust.cjs null متسق مع الفراغ');
 const keyGate = spawnSync(process.execPath, [path.join(ROOT, 'scripts/update-key-gate.cjs'), '--require'], { cwd: ROOT, encoding: 'utf8' });
-ok(keyGate.status !== 0 && (keyGate.stdout + keyGate.stderr).includes('Public update key is missing'),
-  '٤٩: بناء إصدار بلا مفتاح مالك يقف بالاسم');
+if (pub49.trim() === '') {
+  eq(trust, null, '٤٩: بلا حقن trust.cjs null متسق مع الفراغ');
+  ok(keyGate.status !== 0 && (keyGate.stdout + keyGate.stderr).includes('Public update key is missing'),
+    '٤٩: بناء إصدار بلا مفتاح مالك يقف بالاسم');
+} else {
+  eq(pub49, trust, '٤٩: المفتاح المحقون في CI يطابق trust.cjs حرفيًا');
+  eq(crypto.createPublicKey(pub49).asymmetricKeyType, 'ed25519', '٤٩: المحقون مفتاح Ed25519 عام صالح');
+  eq(keyGate.status, 0, '٤٩: بوابة المفتاح تعدّي بالمفتاح المحقون الشرعي');
+}
+// ضابط سلبي للفئة: عدم تطابق الملف وtrust مرفوض في الحالتين — يُقاس
+// على نسخة مؤقتة بحقن حقيقي ثم عبث، لا بافتراض حالة الشجرة.
+{
+  const tmp49 = fs.mkdtempSync(path.join(os.tmpdir(), 'hl49-'));
+  fs.mkdirSync(path.join(tmp49, 'scripts')); fs.mkdirSync(path.join(tmp49, 'electron/updates'), { recursive: true });
+  for (const f of ['scripts/inject-update-pubkey.cjs', 'electron/license.cjs']) {
+    fs.copyFileSync(path.join(ROOT, f), path.join(tmp49, f));
+  }
+  fs.writeFileSync(path.join(tmp49, 'electron/updates/trust.cjs'),
+    "'use strict';\n// Public Ed25519 key for Agri Plus updates; this is not a license key.\nmodule.exports = null;\n");
+  fs.writeFileSync(path.join(tmp49, 'electron/update-pubkey.txt'), '');
+  const { publicKey } = crypto.generateKeyPairSync('ed25519');
+  const der49 = publicKey.export({ type: 'spki', format: 'der' });
+  const hex49 = der49.subarray(der49.length - 32).toString('hex');
+  const inj49 = spawnSync(process.execPath, ['scripts/inject-update-pubkey.cjs'],
+    { cwd: tmp49, env: { ...process.env, AGRI_UPDATE_PUBKEY_HEX: hex49 }, encoding: 'utf8' });
+  eq(inj49.status, 0, '٤٩ ضابط: حقن مفتاح عام شرعي ينجح');
+  const pubTmp = fs.readFileSync(path.join(tmp49, 'electron/update-pubkey.txt'), 'utf8');
+  const trustTmp = fs.readFileSync(path.join(tmp49, 'electron/updates/trust.cjs'), 'utf8');
+  ok(pubTmp.includes('BEGIN PUBLIC KEY') && trustTmp.includes(JSON.stringify(pubTmp)),
+    '٤٩ ضابط: بعد الحقن الملف وtrust متطابقان غير فارغين');
+  fs.writeFileSync(path.join(tmp49, 'electron/update-pubkey.txt'), '');
+  const trustAfter = fs.readFileSync(path.join(tmp49, 'electron/updates/trust.cjs'), 'utf8');
+  ok(!trustAfter.includes('module.exports = null'),
+    '٤٩ ضابط سلبي: فراغ الملف مع trust محقون عدم تطابق مكشوف لا حالة شرعية');
+  fs.rmSync(tmp49, { recursive: true, force: true });
+}
 
 console.log(`guard-1767-high12-14-low33-41-43-45-48-49: ${checks} checks passed`);
 process.exit(0);

@@ -88,6 +88,27 @@ await test('حقن AGRI_UPDATE_PUBKEY_HEX ينتج PEM غير فارغ يطاب�
     const guard = fs.readFileSync(path.join(ROOT, 'tests/guard-xlsx33-1763.test.mjs'), 'utf8');
     assert.ok(!guard.includes("update-pubkey.txt')).size === 0"), 'الحارس رجع يفترض ملفًا فارغًا');
     assert.ok(guard.includes('does not match injected trust.cjs'), 'الحارس بلا فحص تطابق');
+    // فئة كاملة (بوابة 1.7.68: 809 أخضر/١ أحمر): أي حارس جديد يفترض
+    // فراغ المفتاح المحقون أو trust=null بلا شرط يسقط CI الشرعي وحده.
+    // المسح على كل الحراس، لا الحارس الذي سقط فقط.
+    const emptyAssumptions = [
+      /update-pubkey\.txt['"]\)[^\n]*\.(size|length)\s*===\s*0/,
+      /update-pubkey\.txt['"][^\n]*trim\(\)[^\n]*,\s*''/,
+      /update-pubkey\.txt['"][^\n]*trim\(\)\s*===\s*''/,
+    ];
+    for (const name of fs.readdirSync(path.join(ROOT, 'tests'))) {
+      if (!/\.(mjs|cjs)$/.test(name) || name === 'guard-1767-ci-five-reds.test.mjs') continue;
+      const body = fs.readFileSync(path.join(ROOT, 'tests', name), 'utf8');
+      for (const pat of emptyAssumptions) {
+        assert.ok(!pat.test(body), `حارس يفترض فراغ مفتاح CI المحقون: ${name} ~ ${pat}`);
+      }
+      // trust=null مؤكدًا بلا نفي في نفس السطر = افتراض فراغ (النفي ضابط سلبي شرعي)
+      for (const line of body.split('\n')) {
+        if (/includes\(["']module\.exports = null["']\)/.test(line) && !line.includes('!')) {
+          assert.fail(`حارس يفترض trust=null بلا شرط: ${name}: ${line.trim()}`);
+        }
+      }
+    }
     // وترتيب CI هو سبب الفئة: الحقن قبل الحراس، فيُحرس الترتيب نفسه
     const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/build-windows.yml'), 'utf8');
     assert.ok(wf.indexOf('inject-update-pubkey') < wf.indexOf('verify:guards'), 'ترتيب الحقن/الحراس اتغيّر بلا مراجعة');

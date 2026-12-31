@@ -538,13 +538,23 @@
     },
     {
       "version": "1.7.68",
-      "commit": "unknown-not-yet-uploaded",
+      "commit": "3ac0fe05ac4ab3f357d97edd3f7bd5795b8961c0",
       "zip": "agri-plus-src-1.7.68-modified-only.zip",
+      "sha256": "c6ab39312d6297ff88631a188b4c17ab612e550da43048428df71eaba2a7f2d2",
+      "bytes": 1528544,
+      "buildId": "1.7.68-d8f97ea5f778",
+      "status": "delivered-uploaded-ci-red",
+      "note": "رُفعت إلى AgriPlus-PC main في 7 دفعات آخرها 3ac0fe0. بوابة CI: 809 أخضر/1 أحمر — حارس guard-1767-high12-14 افترض فراغ مفتاح التحديث بينما CI يحقنه من vars قبل الحراس. الإصلاح في 1.7.69."
+    },
+    {
+      "version": "1.7.69",
+      "commit": "unknown-not-yet-uploaded",
+      "zip": "agri-plus-src-1.7.69-modified-only.zip",
       "sha256": "unknown-pending-packaging-see-file-list",
       "bytes": "unknown-pending-packaging-see-file-list",
-      "buildId": "1.7.68-d8f97ea5f778",
+      "buildId": "1.7.69-5b11f2c83904",
       "status": "pending-packaging",
-      "note": "حزمة معدلة فقط تراكمية مقابل 1.7.67 الفعلية في ريبو AgriPlus-PC (b736b405، تحقق byte-for-byte). تشمل إصلاحات الشيت المدمج 50 + شيت التحديثات القديم 9 + عيبين إضافيين: تعديل مرتجع العميل لا يترك حركتي مخزون، وقفل مثيل على مجلد القاعدة + رفض الحفظ القديم بلا كتابة صامتة. لا رفع ولا نشر حتى يقول المالك."
+      "note": "إصلاح جذري لفشل بوابة 1.7.68: حارس بند 49 يقبل حالتي مفتاح التحديث الشرعيتين (فارغ معطل بأمان أو محقون CI مطابق trust.cjs وEd25519) ويرفض عدم التطابق بضابط سلبي؛ مسح كل الحراس ضد افتراض الفراغ. تراكمية مقابل 1.7.68 الفعلية في الريبو (3ac0fe0)."
     }
   ]
 }
