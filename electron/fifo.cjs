@@ -102,6 +102,14 @@ function parseAmount(input) {
   }
   const trimmed = raw.trim();
   if (!trimmed) return { value: 0, raw };
+  // عالي ١٣: مرآة amounts.ts — عائلة الأقواس/إشارة RTL غير مقروءة،
+  // لا تُجرَّد حروفها فتخرج +1000. «(1500)» وحدها سالب مخزَّن قديم.
+  const plainSigned = /^[+-]?(?:[\d\u0660-\u0669\u06F0-\u06F9][\d.,\u066B\u066C\u0660-\u0669\u06F0-\u06F9]*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed);
+  if (/[\u200E\u200F\u202A-\u202E\u2066-\u2069\u061C\u2212\u2010-\u2015\uFE58\uFE63\uFF0D]/.test(trimmed)
+    || (/[+-]/.test(trimmed) && !plainSigned)
+    || (/[()（）]/.test(trimmed) && !/^\([^()（）]*\)$/.test(trimmed))) {
+    return { value: null, raw };
+  }
   const paren = /^\((.*)\)$/.test(trimmed);
   const body = paren ? trimmed.slice(1, -1).trim() : trimmed;
   if (paren && (/^[+-]/.test(body) || body === '')) return { value: null, raw };
@@ -146,8 +154,22 @@ function restoreCostOf(item) {
   if (raw === null || raw === undefined) return { cost: 0, unknown: true };
   if (isAmountUnreadable(raw)) return { cost: 0, unknown: true };
   const n = toAmount(raw);
-  if (!(n > 0)) return { cost: 0, unknown: true };
+  if (!(n > 0) && !isExplicitZeroCost(item, raw)) return { cost: 0, unknown: true };
   return { cost: n, unknown: false };
+}
+// متوسط ١٤: صفر صريح بدليله تكلفة معروفة (مرآة accounting.ts).
+function isExplicitZeroCost(item, raw) {
+  if (!item || item.costUnknown === true) return false;
+  const value = raw !== undefined ? raw : (item.costAtSale !== undefined ? item.costAtSale : item.unitCost);
+  if (value === null || value === undefined || String(value).trim() === '') return false;
+  if (toAmount(value) !== 0) return false;
+  return item.costKnownZero === true || item.costUnknown === false;
+}
+function costValueIsKnown(item, raw) {
+  if (!item || item.costUnknown === true) return false;
+  const value = raw !== undefined ? raw : (item.costAtSale !== undefined ? item.costAtSale : item.unitCost);
+  if (value === null || value === undefined || String(value).trim() === '') return false;
+  return toAmount(value) > 0 || isExplicitZeroCost(item, value);
 }
 function currentReceiptPartCost(receipts, part, productId) {
   const rid = String((part && part.receiptId) || '');
@@ -187,7 +209,7 @@ function reallocateProductFifo(params) {
       const cost = toAmount(it?.unitCost);
       const openingDocDate = String(d.openingDate || d.date || '').trim();
       // R-016: مفتاح سطر فريد لكل مصدر (أول مدة/مرتجع/تسوية/يتيم) لا للاستلام فقط.
-      addIn(openingDocDate, -2, String(d.id || ''), toAmount(it?.quantity), cost, it?.costUnknown === true || !(cost > 0), 'o' + li, String(d.createdAt || ''));
+      addIn(openingDocDate, -2, String(d.id || ''), toAmount(it?.quantity), cost, !costValueIsKnown(it, cost), 'o' + li, String(d.createdAt || ''));
     }
   }
   for (const r of params.receipts || []) {
@@ -196,7 +218,7 @@ function reallocateProductFifo(params) {
       const it = rItems[li];
       if (String(it?.productId || '') !== pid) continue;
       const cost = toAmount(it?.unitCost);
-      addIn(r.date, -1, String(r.id || ''), toAmount(it?.quantity), cost, it?.costUnknown === true || !(cost > 0), 'l' + li, String(r.createdAt || ''));
+      addIn(r.date, -1, String(r.id || ''), toAmount(it?.quantity), cost, !costValueIsKnown(it, cost), 'l' + li, String(r.createdAt || ''));
     }
   }
   // R-014/N2-04: الملغي لا يدخل إعادة التخصيص أبدًا — الفلترة داخل الدالة نفسها.
@@ -217,7 +239,7 @@ function reallocateProductFifo(params) {
             String(part.receiptId || '') || `ret-${String(ret.id || '')}`,
             toAmount(part.quantity),
             currentReceiptPartCost(params.receipts, part, pid) ?? toAmount(part.unitCost),
-            part.layerCostUnknown === true || !((currentReceiptPartCost(params.receipts, part, pid) ?? toAmount(part.unitCost)) > 0),
+            part.layerCostUnknown === true || (!((currentReceiptPartCost(params.receipts, part, pid) ?? toAmount(part.unitCost)) > 0) && !isExplicitZeroCost(part, currentReceiptPartCost(params.receipts, part, pid) ?? toAmount(part.unitCost))),
             `r${li}-${pi}`, String(ret.createdAt || ''),
             origDate || undefined,
             origDate ? String(ret.date || '').slice(0, 10) : undefined);
@@ -239,7 +261,7 @@ function reallocateProductFifo(params) {
       const qty = toAmount(it?.deltaQuantity);
       if (!(qty > 0)) continue;
       const cost = toAmount(it?.unitCost);
-      const unknown = it?.costUnknown === true || !(cost > 0);
+      const unknown = !costValueIsKnown(it, cost);
       addIn(adj.date, -0.5, `adj-${String(adj.id || '')}`, qty, cost, unknown, 'a' + li, String(adj.createdAt || ''));
     }
   }
@@ -255,7 +277,7 @@ function reallocateProductFifo(params) {
       const qty = toAmount(l?.quantity);
       if (!(qty > 0)) continue;
       addIn(String(l?.date || ''), -0.9, rawRid || String(l?.id || ''), qty, cost,
-        l?.costUnknown === true || !(cost > 0), 'x' + String(l?.id || ''), String(l?.createdAt || ''), undefined,
+        !costValueIsKnown(l, cost), 'x' + String(l?.id || ''), String(l?.createdAt || ''), undefined,
         l?.availableFrom ? String(l.availableFrom).slice(0, 10) : undefined);
     }
   }
@@ -374,4 +396,323 @@ function reallocateProductFifo(params) {
   return { layers, lineCosts };
 }
 
-module.exports = { reallocateProductFifo, restoreCostOf, currentReceiptPartCost, toAmount, liveReturns };
+// عالي ٤/متوسط ١٤ (تحقق 1.7.67): مرآة accounting.ts — الختم رقماً
+// وشرائحَ، والمجهول الصريح لا يُملأ FIFO عند الاستيراد.
+
+const SEG_EPS = 0.000001;
+const roundSegQty = (n) => Math.round((Number(n) || 0) * 10000) / 10000;
+
+function stampedLineSegments(item) {
+  const qty = Math.max(0, toAmount(item && item.quantity));
+  if (!item || !(qty > SEG_EPS)) return [];
+  const segs = [];
+  const parts = (Array.isArray(item.consumedLayers) ? item.consumedLayers : [])
+    .filter((p) => p && toAmount(p.quantity) > SEG_EPS);
+  let accounted = 0;
+  for (const part of parts) {
+    if (accounted >= qty - SEG_EPS) break;
+    const q = Math.min(toAmount(part.quantity), qty - accounted);
+    const future = part.futureStock === true;
+    const known = costValueIsKnown(part, part.unitCost);
+    segs.push({
+      quantity: roundSegQty(q),
+      unitCost: known ? toAmount(part.unitCost) : null,
+      unknown: future || !known,
+      estimated: known && !future && part.estimated === true,
+      shortfall: false,
+      future,
+      part
+    });
+    accounted = roundSegQty(accounted + q);
+  }
+  let remainder = roundSegQty(qty - accounted);
+  if (!(remainder > SEG_EPS)) return segs;
+  const scalarPresent = item.costAtSale !== null && item.costAtSale !== undefined
+    && String(item.costAtSale).trim() !== '';
+  const scalarUnreadable = scalarPresent && isAmountUnreadable(item.costAtSale);
+  const scalar = scalarPresent && !scalarUnreadable ? toAmount(item.costAtSale) : 0;
+  const scalarValueKnown = scalarPresent && !scalarUnreadable
+    && (scalar > 0 || isExplicitZeroCost(item, item.costAtSale)
+      || (scalar === 0 && item.costKnownZero === true));
+  const shortfallQty = Math.min(remainder, Math.max(0, toAmount(item.stockShortfall)));
+  if (shortfallQty > SEG_EPS) {
+    // العجز المقدَّر: وحدته باقي قيمة السطر بعد أجزائه المعروفة (متوسط
+    // شامل التقدير وقت البيع) — ولا يُخترع تقدير لسطر موسوم مجهولاً.
+    let estUnit = null;
+    if (item.costEstimated === true && scalar > 0) {
+      const knownValue = segs.filter((s) => !s.unknown)
+        .reduce((sum, s) => sum + s.quantity * (s.unitCost || 0), 0);
+      const residual = (qty * scalar - knownValue) / shortfallQty;
+      estUnit = residual > SEG_EPS ? Math.round(residual * 1e10) / 1e10 : scalar;
+    }
+    segs.push({
+      quantity: roundSegQty(shortfallQty), unitCost: estUnit,
+      unknown: estUnit === null, estimated: estUnit !== null,
+      shortfall: true, future: false
+    });
+    remainder = roundSegQty(remainder - shortfallQty);
+  }
+  if (!(remainder > SEG_EPS)) return segs;
+  const futurePartsQty = segs.filter((s) => s.future).reduce((sum, s) => sum + s.quantity, 0);
+  const futureQty = Math.min(remainder,
+    Math.max(0, toAmount(item.consumedFutureStock) - futurePartsQty));
+  if (futureQty > SEG_EPS) {
+    segs.push({ quantity: roundSegQty(futureQty), unitCost: null, unknown: true, estimated: false, shortfall: false, future: true });
+    remainder = roundSegQty(remainder - futureQty);
+  }
+  if (!(remainder > SEG_EPS)) return segs;
+  const unknownPartsQty = segs.filter((s) => s.unknown).reduce((sum, s) => sum + s.quantity, 0);
+  const unknownFieldQty = Math.min(remainder,
+    Math.max(0, toAmount(item.unknownQty) - unknownPartsQty));
+  if (unknownFieldQty > SEG_EPS) {
+    segs.push({ quantity: roundSegQty(unknownFieldQty), unitCost: null, unknown: true, estimated: false, shortfall: false, future: false });
+    remainder = roundSegQty(remainder - unknownFieldQty);
+  }
+  if (!(remainder > SEG_EPS)) return segs;
+  // الباقي: بلا شرائح، الرقم المختوم يحكم (والوسم المجهول بلا كمية
+  // مجهولة تفسّره يغلّب على السطر كله). مع شرائح ناقصة: مجهول، لا قيمة مخترعة.
+  const flagExplained = shortfallQty > SEG_EPS || toAmount(item.unknownQty) > SEG_EPS
+    || toAmount(item.consumedFutureStock) > SEG_EPS;
+  if (parts.length === 0 && scalarValueKnown && (item.costUnknown !== true || flagExplained)) {
+    segs.push({
+      quantity: remainder, unitCost: scalar, unknown: false,
+      estimated: item.costEstimated === true, shortfall: false, future: false
+    });
+  } else {
+    segs.push({ quantity: remainder, unitCost: null, unknown: true, estimated: false, shortfall: false, future: false });
+  }
+  return segs;
+}
+
+function stampedSegmentToPart(item, seg, index, date = '') {
+  if (seg.part) return { ...seg.part, quantity: seg.quantity };
+  return {
+    layerId: `stamped:${String(item?.productId || '')}:${index}`,
+    productId: String(item?.productId || ''),
+    quantity: seg.quantity,
+    unitCost: seg.unitCost || 0,
+    costUnknown: seg.unknown,
+    ...(seg.unitCost === 0 && !seg.unknown ? { costKnownZero: true } : {}),
+    ...(seg.estimated ? { estimated: true } : {}),
+    ...(seg.future ? { futureStock: true } : {}),
+    date
+  };
+}
+
+function scalarFromSegments(segs, qty) {
+  const covered = segs.filter((s) => !s.unknown);
+  const coveredQty = covered.reduce((sum, s) => sum + s.quantity, 0);
+  const value = covered.reduce((sum, s) => sum + s.quantity * (s.unitCost || 0), 0);
+  const unknownQty = segs.filter((s) => s.unknown).reduce((sum, s) => sum + s.quantity, 0);
+  if (unknownQty > SEG_EPS) return coveredQty > SEG_EPS ? Math.round((value / coveredQty) * 1e10) / 1e10 : 0;
+  return qty > SEG_EPS ? Math.round((value / qty) * 1e10) / 1e10 : 0;
+}
+
+function lineItemFromStampedSegments(item, segs, parts) {
+  const qty = Math.max(0, toAmount(item && item.quantity));
+  const unknownQty = roundSegQty(segs.filter((s) => s.unknown).reduce((sum, s) => sum + s.quantity, 0));
+  const estimatedQty = roundSegQty(segs.filter((s) => s.estimated).reduce((sum, s) => sum + s.quantity, 0));
+  const shortfallQty = roundSegQty(segs.filter((s) => s.shortfall).reduce((sum, s) => sum + s.quantity, 0));
+  const futureQty = roundSegQty(segs.filter((s) => s.future).reduce((sum, s) => sum + s.quantity, 0));
+  const {
+    costUnknown: _u, costEstimated: _e, unknownQty: _uq,
+    stockShortfall: _sh, consumedFutureStock: _cf, costKnownZero: _kz, ...rest
+  } = item;
+  const scalar = scalarFromSegments(segs, qty);
+  return {
+    ...rest,
+    costAtSale: scalar,
+    ...(parts.length ? { consumedLayers: parts } : {}),
+    ...(unknownQty > SEG_EPS ? { costUnknown: true, unknownQty } : {}),
+    ...(estimatedQty > SEG_EPS ? { costEstimated: true } : {}),
+    ...(shortfallQty > SEG_EPS ? { stockShortfall: shortfallQty } : {}),
+    ...(futureQty > SEG_EPS ? { consumedFutureStock: futureQty } : {}),
+    ...(unknownQty <= SEG_EPS && estimatedQty <= SEG_EPS && scalar === 0 && qty > SEG_EPS
+      ? { costKnownZero: true, costUnknown: false } : {})
+  };
+}
+
+/**
+ * دمج نتيجة إعادة تخصيص FIFO على سطر بيع بلا كسر الختم.
+ * `fillUnknown: true` داخل التطبيق (استلام رجعي/تعديل استلام): الجزء
+ * غير المعروف وحده يُملأ. `false` عند الاستيراد: المجهول الصريح يبقى
+ * مجهولاً كما في الملف، والغياب وحده (ملف منقّح بلا تكلفة) يُملأ.
+ */
+function mergeReallocatedLineCost(item, lc, opts) {
+  const qty = Math.max(0, toAmount(item && item.quantity));
+  const segs = stampedLineSegments(item);
+  const knownSegs = segs.filter((s) => !s.unknown && !s.estimated);
+  const knownQty = knownSegs.reduce((sum, s) => sum + s.quantity, 0);
+  const estimatedQty = segs.filter((s) => s.estimated).reduce((sum, s) => sum + s.quantity, 0);
+  const unknownQty = segs.filter((s) => s.unknown).reduce((sum, s) => sum + s.quantity, 0);
+  const scalarPresent = item && item.costAtSale !== null && item.costAtSale !== undefined
+    && String(item.costAtSale).trim() !== '';
+  const scalarUnreadable = scalarPresent && isAmountUnreadable(item.costAtSale);
+  const bareZero = scalarPresent && !scalarUnreadable && toAmount(item.costAtSale) === 0
+    && !isExplicitZeroCost(item, item.costAtSale);
+
+  // مختوم معروف بالكامل: السطر بحرفه — لا رقم ولا شرائح تُستبدل،
+  // ولا شرائح جديدة تُلصق بسطر رقمه وحده هو الختم.
+  if (!opts.forceChronology && qty > SEG_EPS && knownQty >= qty - SEG_EPS && unknownQty <= SEG_EPS
+    && estimatedQty <= SEG_EPS && item.costUnknown !== true) {
+    // A-02: قطع كمية استلام تحت المستهلك (بيع ٨ واستلام بقى ٦) — الوحدتان
+    // بلا بضاعة أصلاً، فذيل العجز مجهول تقديري، والمغطى يفضل مختوماً
+    // بحرفه (٦×١٠٠). تعديل التكلفة وحده لا يصنع عجزاً فلا يمس الربح.
+    const lcShortfall = opts.fillUnknown ? Math.min(qty, toAmount(lc?.stockShortfall)) : 0;
+    const lcFuture = opts.fillUnknown ? Math.min(qty - lcShortfall, toAmount(lc?.futureStockQty)) : 0;
+    if (lcShortfall > SEG_EPS || lcFuture > SEG_EPS) {
+      let coveredLeft = roundSegQty(qty - lcShortfall - lcFuture);
+      const coveredSegs = [];
+      for (const seg of knownSegs) {
+        if (!(coveredLeft > SEG_EPS)) break;
+        const take = Math.min(seg.quantity, coveredLeft);
+        coveredSegs.push(take >= seg.quantity - SEG_EPS ? seg
+          : { ...seg, quantity: take, part: seg.part ? { ...seg.part, quantity: take } : seg.part });
+        coveredLeft = roundSegQty(coveredLeft - take);
+      }
+      const mergedSegs = [...coveredSegs];
+      if (lcFuture > SEG_EPS) mergedSegs.push({
+        quantity: lcFuture, unitCost: null, unknown: true, estimated: false, shortfall: false, future: true
+      });
+      if (lcShortfall > SEG_EPS) mergedSegs.push({
+        quantity: lcShortfall, unitCost: null, unknown: true, estimated: true, shortfall: true, future: false
+      });
+      const parts = mergedSegs
+        .filter((s) => s.part || !s.unknown)
+        .map((s, i) => stampedSegmentToPart(item, s, i));
+      return {
+        item: lineItemFromStampedSegments(item, mergedSegs, parts),
+        unknown: true, filled: true
+      };
+    }
+    const out = { ...item };
+    delete out.costUnknown;
+    if (!scalarPresent) out.costAtSale = scalarFromSegments(segs, qty);
+    if (Number(out.costAtSale) === 0) { out.costKnownZero = true; out.costUnknown = false; }
+    return { item: out, unknown: false, filled: false };
+  }
+
+  const explicitUnknownEvidence = item.costUnknown === true
+    || toAmount(item.unknownQty) > SEG_EPS
+    || toAmount(item.stockShortfall) > SEG_EPS
+    || toAmount(item.consumedFutureStock) > SEG_EPS
+    || estimatedQty > SEG_EPS
+    || scalarUnreadable || bareZero
+    || segs.some((s) => s.unknown && s.part)
+    || (knownQty > SEG_EPS && unknownQty > SEG_EPS);
+  if (!opts.forceChronology && !opts.fillUnknown && explicitUnknownEvidence) {
+    const out = { ...item };
+    if (unknownQty > SEG_EPS || scalarUnreadable || bareZero) out.costUnknown = true;
+    return {
+      item: out,
+      unknown: unknownQty > SEG_EPS || scalarUnreadable || bareZero,
+      filled: false
+    };
+  }
+
+  // جزء معروف مختوم + جزء غير معروف، والملء مسموح: المعروف بحرفه،
+  // والملء من شرائح FIFO بعد تخطّي كمية المعروف (وحداته الأقدم).
+  if (!opts.forceChronology && opts.fillUnknown && knownQty > SEG_EPS && knownQty < qty - SEG_EPS) {
+    let skip = knownQty;
+    let fillLeft = qty - knownQty;
+    const fillSegs = [];
+    for (const part of (Array.isArray(lc?.consumedLayers) ? lc.consumedLayers : [])) {
+      if (!(fillLeft > SEG_EPS)) break;
+      let q = toAmount(part && part.quantity);
+      if (skip >= q - SEG_EPS) { skip = roundSegQty(skip - q); continue; }
+      q = roundSegQty(q - skip); skip = 0;
+      const take = Math.min(q, fillLeft);
+      if (!(take > SEG_EPS)) continue;
+      const future = part.futureStock === true;
+      const known = costValueIsKnown(part, part.unitCost);
+      fillSegs.push({
+        quantity: take, unitCost: known ? toAmount(part.unitCost) : null,
+        unknown: future || !known, estimated: false, shortfall: false, future,
+        part: { ...part, quantity: take }
+      });
+      fillLeft = roundSegQty(fillLeft - take);
+    }
+    const mergedSegs = [...knownSegs, ...fillSegs];
+    if (fillLeft > SEG_EPS) {
+      const priorShortfall = segs.some((s) => s.shortfall);
+      mergedSegs.push({
+        quantity: fillLeft, unitCost: null, unknown: true, estimated: false,
+        shortfall: priorShortfall || toAmount(lc?.stockShortfall) > SEG_EPS, future: false
+      });
+    }
+    const parts = mergedSegs
+      .filter((s) => s.part || !s.unknown)
+      .map((s, i) => stampedSegmentToPart(item, s, i));
+    return {
+      item: lineItemFromStampedSegments(item, mergedSegs, parts),
+      unknown: mergedSegs.some((s) => s.unknown),
+      filled: true
+    };
+  }
+
+  // لا ختم معروف: نتيجة FIFO كما هي (غياب التكلفة في ملف منقّح،
+  // أو مجهول داخل التطبيق وصلت بضاعته).
+  const partial = toAmount(lc?.stockShortfall) > SEG_EPS;
+  const isUnknown = lc?.costUnknown === true || partial;
+  const {
+    stockShortfall: _sh, costEstimated: _ce, unknownQty: _uq,
+    consumedFutureStock: _cf, costKnownZero: _kz, ...rest
+  } = item;
+  return {
+    item: {
+      ...rest,
+      costAtSale: toAmount(lc?.costAtSale),
+      ...(isUnknown ? { costUnknown: true } : { costUnknown: undefined }),
+      ...(!isUnknown && toAmount(lc?.costAtSale) === 0
+        ? { costKnownZero: true, costUnknown: false } : {}),
+      ...(partial ? { costEstimated: true, unknownQty: lc.stockShortfall, stockShortfall: lc.stockShortfall } : {}),
+      ...(toAmount(lc?.futureStockQty) > SEG_EPS
+        ? { consumedFutureStock: lc.futureStockQty, costUnknown: true, unknownQty: lc.futureStockQty } : {}),
+      consumedLayers: Array.isArray(lc?.consumedLayers) ? lc.consumedLayers : []
+    },
+    unknown: isUnknown,
+    filled: true
+  };
+}
+
+/**
+ * تصنيف سطر بيع عند استيراد غير كامل (fillUnknown:false) بنفس فروع
+ * mergeReallocatedLineCost: مختوم معروف/مجهول صريح لا يتغيران بإعادة
+ * التخصيص، والغياب وحده قابل للملء FIFO. يسمح بتخطي تحميل كل فواتير
+ * الصنف في الذاكرة لما لا سطر قابل للملء ولا طبقات تُبنى.
+ */
+function classifyImportLineCost(item) {
+  const qty = Math.max(0, toAmount(item && item.quantity));
+  if (!(qty > SEG_EPS)) return { kind: 'skip', unknown: false, touch: false };
+  const segs = stampedLineSegments(item);
+  const knownQty = segs.filter((x) => !x.unknown && !x.estimated)
+    .reduce((sum, x) => sum + x.quantity, 0);
+  const estimatedQty = segs.filter((x) => x.estimated).reduce((sum, x) => sum + x.quantity, 0);
+  const unknownQty = segs.filter((x) => x.unknown).reduce((sum, x) => sum + x.quantity, 0);
+  const scalarPresent = item && item.costAtSale !== null && item.costAtSale !== undefined
+    && String(item.costAtSale).trim() !== '';
+  const scalarUnreadable = scalarPresent && isAmountUnreadable(item.costAtSale);
+  const bareZero = scalarPresent && !scalarUnreadable && toAmount(item.costAtSale) === 0
+    && !isExplicitZeroCost(item, item.costAtSale);
+  if (knownQty >= qty - SEG_EPS && unknownQty <= SEG_EPS
+    && estimatedQty <= SEG_EPS && item.costUnknown !== true) {
+    const touch = !scalarPresent || 'costUnknown' in item
+      || (toAmount(item.costAtSale) === 0 && item.costKnownZero !== true);
+    return { kind: 'stamped', unknown: false, touch };
+  }
+  const explicitUnknownEvidence = item.costUnknown === true
+    || toAmount(item.unknownQty) > SEG_EPS
+    || toAmount(item.stockShortfall) > SEG_EPS
+    || toAmount(item.consumedFutureStock) > SEG_EPS
+    || estimatedQty > SEG_EPS
+    || scalarUnreadable || bareZero
+    || segs.some((x) => x.unknown && x.part)
+    || (knownQty > SEG_EPS && unknownQty > SEG_EPS);
+  if (explicitUnknownEvidence) {
+    const unknown = unknownQty > SEG_EPS || scalarUnreadable || bareZero;
+    return { kind: 'explicit', unknown, touch: unknown && item.costUnknown !== true };
+  }
+  return { kind: 'fillable', unknown: false, touch: false };
+}
+
+module.exports = { reallocateProductFifo, restoreCostOf, currentReceiptPartCost, toAmount, liveReturns, mergeReallocatedLineCost, stampedLineSegments, classifyImportLineCost };

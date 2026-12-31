@@ -47,6 +47,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   dbImportJsonFile: (opts) => ipcRenderer.invoke('db-import-json-file', opts || {}),
   dbArchivePreview: (year) => ipcRenderer.invoke('db-archive-preview', year),
   dbArchiveOldYears: (opts) => ipcRenderer.invoke('db-archive-old-years', opts || {}),
+  dbArchivePaidOld: (opts) => ipcRenderer.invoke('db-archive-paid-old', opts || {}),
+  dbMergeArchiveFile: (opts) => ipcRenderer.invoke('db-merge-archive-file', opts || {}),
   dbImportJson: (json, absentFromFile, opts) => ipcRenderer.invoke('db-import-json', json, absentFromFile, opts || undefined),
   // (ب-٢): تحضير الاستيراد بلا كتابة — الواجهة تعيد تخصيص التكلفة في الذاكرة ثم تحفظ مرة واحدة.
   dbPrepareImportJson: (json, absentFromFile) => ipcRenderer.invoke('db-prepare-import-json', json, absentFromFile),
@@ -76,6 +78,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('db-changed-external', handler);
   },
 
+  // محاولة فتح نسخة تانية اتقفلت — إشعار صريح في النافذة المفتوحة.
+  onSecondInstanceNotice: (callback) => {
+    const handler = (_event, payload) => callback(payload && payload.message ? String(payload.message) : '');
+    ipcRenderer.on('second-instance-notice', handler);
+    return () => ipcRenderer.removeListener('second-instance-notice', handler);
+  },
+
   // Close flush coordination
   onRequestFlushBeforeClose: (callback) => {
     const handler = () => callback();
@@ -83,6 +92,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('app-request-flush-before-close', handler);
   },
   notifyFlushComplete: () => ipcRenderer.send('app-flush-complete'),
+
+  // مزامنة الشاشة قبل النسخ المجدول: النتيجة الصريحة (نجاح + طابور فارغ)
+  // ترجع للعملية الرئيسية، والفشل/الاستثناء يرجع فشلًا مسمّى لا نجاحًا.
+  onAutoBackupFlush: (callback) => {
+    const listener = (_event, token) => {
+      Promise.resolve().then(callback).then(
+        (result) => ipcRenderer.send('agri-auto-backup:flush-result', token, result || { success: false, drained: false }),
+        (e) => ipcRenderer.send('agri-auto-backup:flush-result', token,
+          { success: false, drained: false, error: String((e && e.message) || e || 'فشلت مزامنة الشاشة') })
+      );
+    };
+    ipcRenderer.on('agri-auto-backup:flush', listener);
+    return () => ipcRenderer.removeListener('agri-auto-backup:flush', listener);
+  },
 
   // Backup & Restore (.agpbackup + Auto Backup)
   backupConfigGet: () => ipcRenderer.invoke('backup-config-get'),
@@ -115,6 +138,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // التقارير التانية بتبعت من غير البارامتر ده، فبتاخد A4 زي الأول.
   exportHtmlToPdf: (html, suggestedFileName, pageSpec) => ipcRenderer.invoke('export-html-to-pdf', html, suggestedFileName, pageSpec),
   printHtmlReport: (html, pageSpec) => ipcRenderer.invoke('print-html-report', html, pageSpec),
+  saveReportBinary: (base64, suggestedFileName) => ipcRenderer.invoke('save-report-binary', base64, suggestedFileName),
+  revealFile: (filePath) => ipcRenderer.invoke('reveal-file', filePath),
   showMessageSync: (message) => ipcRenderer.sendSync('show-message-sync', message),
   showConfirmSync: (payload) => ipcRenderer.sendSync('show-confirm-sync', payload),
 

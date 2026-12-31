@@ -45,20 +45,41 @@ let dbInitError = null;
 let allowWindowClose = false;
 let pendingCloseFlush = null;
 
-// منع تشغيل أكثر من نسخة واحدة من البرنامج في الوقت نفسه لحماية SQLite والنسخ الاحتياطي
+// منع تشغيل أكثر من نسخة واحدة من البرنامج في الوقت نفسه لحماية SQLite والنسخ الاحتياطي.
+// قفل Electron مربوط بمجلد userData وحده: نسخة بحساب تاني أو مجلد تاني
+// تقدر توصل لنفس ملف القاعدة. لذلك قفل ثانٍ على مجلد القاعدة نفسه
+// (instanceLease.cjs): الثانية تُرفض برسالة عربية وتقفل قبل أي كتابة.
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
+let instanceLease = null;
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
+  try {
+    const dbDir = path.join(app.getPath('userData'), 'data');
+    instanceLease = require('./instanceLease.cjs').acquireInstanceLease(dbDir);
+  } catch (e) {
+    instanceLease = { acquired: false, message: 'تعذّر التحقق إن البرنامج مش مفتوح أصلًا على نفس قاعدة البيانات: ' + String(e && e.message || e) + ' — النسخة دي هتقفل عشان ما تحفظش فوق نسخة تانية.' };
+  }
+  if (!instanceLease.acquired) {
+    try { dialog.showErrorBox('أجري بلس مفتوح أصلًا', instanceLease.message); } catch { /* الحوار مش شرط للإغلاق */ }
+    app.quit();
+  }
   app.on('second-instance', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
       mainWindow.webContents.focus();
+      // إشعار صريح في النافذة المفتوحة: حد حاول يفتح نسخة تانية واتقفلت.
+      try {
+        mainWindow.webContents.send('second-instance-notice', {
+          message: 'اتفتحت نسخة تانية من البرنامج واتقفلت تلقائيًا — الشغل بيكمل هنا على نفس قاعدة البيانات، ومفيش حاجة اتحفظت من النسخة التانية.'
+        });
+      } catch { /* الإشعار مش شرط لسلامة البيانات */ }
     }
   });
 }
+const gotInstanceLease = !!(instanceLease && instanceLease.acquired);
 
 // فحص سلامة ملفات التفعيل عند الإقلاع — راجع electron/integrity.cjs للتفاصيل.
 // سياسة الفشل متدرجة (البند 36): ثلاث محاولات قراءة، وآخر حالة موثوقة محفوظة في مجلد
@@ -77,7 +98,7 @@ integrityMod.invalidateIntegrityCache();
 let integrityResult = { checked: false, ok: false, degraded: true, mismatches: [], message: 'pending' };
 function runBootIntegrityCheck() {
   const t = Date.now();
-  integrityResult = integrityMod.checkIntegrityCached({ boot: gotSingleInstanceLock });
+  integrityResult = integrityMod.checkIntegrityCached({ boot: gotSingleInstanceLock && gotInstanceLease });
   startupTimings.integrityMs = Date.now() - t;
   if (integrityResult.checked && !integrityResult.ok) {
     console.error('⚠️ فشل فحص سلامة الملفات! الملفات المتأثرة:', integrityResult.mismatches.join(', '));
@@ -318,6 +339,54 @@ function getDb() {
   return dbModule;
 }
 
+/**
+ * مزامنة الشاشة قبل النسخ المجدول: نطلب من الواجهة تفريغ طابور الحفظ
+ * وننتظر نتيجتها الصريحة (success + drained). لا نافذة/لا رد في المهلة
+ * = غير متاحة بالاسم، لا نجاح مفترض — وحكم «قديمة/وضع آمن» في backup.cjs.
+ */
+let autoBackupFlushSeq = 0;
+function requestRendererFlush(timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    if (!mainWindow || mainWindow.isDestroyed()
+      || !mainWindow.webContents || mainWindow.webContents.isDestroyed()) {
+      resolve({ success: false, drained: false, unavailable: true,
+        error: 'واجهة البرنامج غير متاحة لمزامنة آخر التغييرات' });
+      return;
+    }
+    const token = 'auto-backup-flush-' + (++autoBackupFlushSeq) + '-' + Date.now();
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ipcMain.removeListener('agri-auto-backup:flush-result', onResult);
+      resolve(result);
+    };
+    const onResult = (event, gotToken, result) => {
+      if (gotToken !== token) return;
+      if (event && event.sender && !ipcSenderIsTrusted(event)) return;
+      const r = result && typeof result === 'object' ? result : {};
+      finish({
+        success: r.success === true,
+        drained: r.drained === true,
+        safeMode: r.safeMode === true,
+        ...(r.error ? { error: String(r.error) } : {})
+      });
+    };
+    const timer = setTimeout(() => finish({
+      success: false, drained: false, unavailable: true, timedOut: true,
+      error: 'واجهة البرنامج لم ترد على طلب مزامنة آخر التغييرات في المهلة'
+    }), Math.max(1000, Number(timeoutMs) || 20000));
+    ipcMain.on('agri-auto-backup:flush-result', onResult);
+    try {
+      mainWindow.webContents.send('agri-auto-backup:flush', token);
+    } catch {
+      finish({ success: false, drained: false, unavailable: true,
+        error: 'واجهة البرنامج غير متاحة لمزامنة آخر التغييرات' });
+    }
+  });
+}
+
 function getBackupContext() {
   let appInstallDir = '';
   try {
@@ -328,7 +397,8 @@ function getBackupContext() {
     licenseMod,
     userDataDir: app.getPath('userData'),
     appVersion: app.getVersion(),
-    appInstallDir
+    appInstallDir,
+    requestRendererFlush
   };
 }
 
@@ -569,7 +639,7 @@ app.on('web-contents-created', (_event, contents) => {
   });
 });
 
-if (gotSingleInstanceLock) {
+if (gotSingleInstanceLock && gotInstanceLease) {
   app.whenReady().then(async () => {
    try {
     try { if (!isDev) Menu.setApplicationMenu(null); } catch { /* بلا قائمة */ }
@@ -698,7 +768,10 @@ if (gotSingleInstanceLock) {
           console.warn('⚠️ تنبيه النسخ الاحتياطي التلقائي:', result.error);
           // ص8: فشل النسخ التلقائي كان بيتكتب في اللوج وبس — مفيش شاشة بتقراه. المحل يمشي
           // شهور من غير نسخة وهو فاكر إن فيه. الحالة بتتخزَّن في إعداد النسخ نفسه، والداشبورد بيقراها.
-          try { backupMod.recordAutoBackupFailure(app.getPath('userData'), result.error); } catch { /* الحالة مش حرجة زي الفشل نفسه */ }
+          // حالة «قديمة» من فشل مزامنة الشاشة مكتوبة أصلًا باسمها وتاريخها — لا تُطمس.
+          if (!result.stale) {
+            try { backupMod.recordAutoBackupFailure(app.getPath('userData'), result.error); } catch { /* الحالة مش حرجة زي الفشل نفسه */ }
+          }
         }
       } catch (e) {
         console.error('خطأ في النسخ الاحتياطي التلقائي:', e.message);
@@ -720,7 +793,12 @@ if (gotSingleInstanceLock) {
 
 app.on('window-all-closed', () => {
   try { if (dbModule) dbModule.closeDb(); } catch (_) {}
+  try { if (instanceLease && instanceLease.release) instanceLease.release(); } catch (_) {}
   if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('will-quit', () => {
+  try { if (instanceLease && instanceLease.release) instanceLease.release(); } catch (_) {}
 });
 
 // ── IPC: System ──
@@ -886,7 +964,9 @@ handle('print-to-pdf', async (_event, pageSpec) => {
     });
     if (canceled || !filePath) return { success: false, canceled: true };
     fs.writeFileSync(filePath, pdf);
-    return { success: true, path: filePath };
+    const verified = verifyWrittenReportFile(filePath, 'pdf');
+    if (!verified.ok) return { success: false, message: verified.error };
+    return { success: true, path: filePath, fileSize: verified.fileSize, verified: true };
   } catch (e) {
     return { success: false, error: safeErrorMessage(e) };
   }
@@ -916,6 +996,42 @@ function withReportCsp(html) {
   const csp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; font-src data:">';
   return /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + csp) : csp + html;
 }
+// متوسط ٢٢: تحقق بنيوي حقيقي من ملف تقرير مكتوب على القرص (PDF: ترويسة/
+// EOF/startxref/كتالوج/صفحة — Excel: دليل ZIP ومصنف وورقة مقروءة)،
+// لا بصمة صيغة فقط. بلا هذا لا علامة نجاح ولا واتساب.
+const { verifyWrittenReportFile } = require('./reportFileVerify.cjs');
+// حفظ ملف تقرير ثنائي (Excel) بحوار نظام + كتابة + تحقق قبل النجاح.
+handle('save-report-binary', async (_event, base64, suggestedFileName) => {
+  const refusal = licenseExportRefusal();
+  if (refusal) return refusal;
+  try {
+    const name = String(suggestedFileName || 'تقرير.xlsx').replace(/[\\/:*?"<>|]/g, '-');
+    if (!/\.xlsx$/i.test(name)) return { success: false, message: 'صيغة ملف غير مسموحة — Excel فقط.' };
+    const buf = Buffer.from(String(base64 || ''), 'base64');
+    if (!buf.length || buf.length > 64 * 1024 * 1024) {
+      return { success: false, message: 'حجم ملف الإكسل غير صالح — لم يُصدَّر شيء.' };
+    }
+    const { filePath, canceled } = await dialog.showSaveDialog(mainWindow, {
+      defaultPath: name,
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    if (canceled || !filePath) return { success: false, canceled: true };
+    fs.writeFileSync(filePath, buf);
+    const verified = verifyWrittenReportFile(filePath, 'xlsx');
+    if (!verified.ok) return { success: false, message: verified.error };
+    return { success: true, path: filePath, fileSize: verified.fileSize, verified: true };
+  } catch (e) {
+    return { success: false, message: safeErrorMessage(e) };
+  }
+});
+handle('reveal-file', async (_event, filePath) => {
+  try {
+    const target = String(filePath || '');
+    if (!target || !fs.existsSync(target)) return { success: false, error: 'الملف مش موجود.' };
+    shell.showItemInFolder(target);
+    return { success: true };
+  } catch (e) { return { success: false, error: safeErrorMessage(e) }; }
+});
 handle('export-html-to-pdf', async (_event, htmlContent, suggestedFileName, pageSpec) => {
   const refusal = licenseExportRefusal();
   if (refusal) return refusal;
@@ -954,7 +1070,10 @@ handle('export-html-to-pdf', async (_event, htmlContent, suggestedFileName, page
       margins: { top: 0, bottom: 0, left: 0, right: 0 }
     });
     fs.writeFileSync(filePath, pdfBuffer);
-    return { success: true, path: filePath };
+    // متوسط ٢٢: لا نجاح قبل إعادة قراءة الملف من القرص (%PDF + حجم).
+    const verified = verifyWrittenReportFile(filePath, 'pdf');
+    if (!verified.ok) return { success: false, message: verified.error };
+    return { success: true, path: filePath, fileSize: verified.fileSize, verified: true };
   } catch (e) {
     return { success: false, message: e.message };
   } finally {
@@ -1613,8 +1732,28 @@ handle('db-archive-preview', async (_, year) => {
   try { return getDb().archivePreview(year); } catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 handle('db-archive-old-years', async (_, opts) => {
-  try { return getDb().archiveOldYears(opts && opts.cutoffYear, { confirmed: !!(opts && opts.confirmed) }); }
+  try { return getDb().archiveOldYears(opts && opts.cutoffYear, { confirmed: !!(opts && opts.confirmed), password: String((opts && opts.password) || '') }); }
   catch (err) { return { success: false, error: safeErrorMessage(err) }; }
+});
+handle('db-archive-paid-old', async (_, opts) => {
+  try { return getDb().archivePaidOldInvoices({ confirmed: !!(opts && opts.confirmed), password: String((opts && opts.password) || '') }); }
+  catch (err) { return { success: false, error: safeErrorMessage(err) }; }
+});
+handle('db-merge-archive-file', async (_, opts) => {
+  try {
+    let filePath = opts && typeof opts.filePath === 'string' ? opts.filePath : '';
+    if (!filePath) {
+      const picked = await dialog.showOpenDialog(mainWindow, {
+        title: 'اختر ملف أرشيف للدمج (إدخال الناقص فقط)',
+        properties: ['openFile'],
+        filters: [{ name: 'ملف أرشيف', extensions: ['json', 'enc'] }]
+      });
+      if (picked.canceled || !picked.filePaths[0]) return { success: false, canceled: true };
+      filePath = picked.filePaths[0];
+    }
+    const res = getDb().mergeArchiveFile(filePath, { password: String((opts && opts.password) || '') });
+    return { ...res, filePath };
+  } catch (err) { return { success: false, error: safeErrorMessage(err) }; }
 });
 handle('db-import-json-file', async (_, opts) => {
   try {

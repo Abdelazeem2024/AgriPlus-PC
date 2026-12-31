@@ -191,6 +191,16 @@ function validateOp(database, op) {
       ? ['currentStock', 'id', 'createdAt', 'updatedAt']
       : ['id', 'createdAt', 'updatedAt'];
     const hasAllowed = Object.keys(incoming).some((k) => store.UPDATE_FIELDS[entity].includes(k));
+    // متوسط ٢٩ (و): نزع currentStock لم يعد صامتًا. رصيد الهاتف المختلف
+    // عن رصيد الكمبيوتر يُسجَّل تعارضًا مسمّى (الصنف والرقمان، الكمبيوتر
+    // يكسب) يظهر في صفحة المزامنة للمراجعة، والحقل المشروع يمرّ كما هو.
+    // الرصيد المطابق صدى سليم لا تعارض.
+    const stockEcho = entity === 'product' && hasAllowed
+      && incoming.currentStock !== undefined && incoming.currentStock !== null
+      && num(incoming.currentStock) !== null
+      && Math.abs(num(incoming.currentStock) - (Number(row.current_stock) || 0)) > 0.0001
+      ? { localValue: String(Number(row.current_stock) || 0), remoteValue: String(num(incoming.currentStock)) }
+      : null;
     for (const [key, value] of Object.entries(incoming)) {
       if (!store.UPDATE_FIELDS[entity].includes(key)) {
         if (hasAllowed && echoFields.includes(key)) continue;
@@ -209,6 +219,7 @@ function validateOp(database, op) {
       ok: true,
       entity,
       row,
+      ...(stockEcho ? { stockEcho } : {}),
       payload: { [idField]: String(row.id), fields, baseUpdatedAt: isIsoDate(payload.baseUpdatedAt) ? String(payload.baseUpdatedAt) : null }
     };
   }
@@ -364,7 +375,17 @@ function enqueueOps(database, device, ops, now) {
         const conflictExists = database.prepare(
           'SELECT id FROM sync_conflicts WHERE entity = ? AND entity_id = ? AND field = ? AND local_value = ? AND remote_value = ? AND winner = ? LIMIT 1'
         );
-        for (const c of resolved.conflicts) {
+        const allConflicts = [...resolved.conflicts];
+        if (validated.stockEcho) {
+          allConflicts.push({
+            id: 'conf-' + crypto.randomUUID(), entity: 'product', entityId: String(validated.row.id),
+            field: 'currentStock', localValue: validated.stockEcho.localValue,
+            remoteValue: validated.stockEcho.remoteValue,
+            localAt: String(validated.row.updated_at || ''), remoteAt: String(raw.at || stamp),
+            winner: 'local', deviceId: device.id, deviceLabel: device.label
+          });
+        }
+        for (const c of allConflicts) {
           const already = conflictExists.get(c.entity, c.entityId, c.field, c.localValue, c.remoteValue, c.winner);
           if (already) continue;
           insertConflict.run(c.id, c.entity, c.entityId, c.field, c.localValue, c.remoteValue, c.localAt, c.remoteAt, c.winner, c.deviceId, c.deviceLabel, stamp);
@@ -485,7 +506,16 @@ function listConflicts(database, onlyOpen = true) {
     localValue: r.local_value, remoteValue: r.remote_value, localAt: r.local_at, remoteAt: r.remote_at,
     winner: String(r.winner), deviceLabel: String(r.device_label || ''), detectedAt: String(r.detected_at),
     reviewedAt: r.reviewed_at || null,
-    message: 'الحقل ده اتعدّل من جهازين — راجع'
+    message: String(r.field) === 'currentStock'
+      ? (() => {
+          let name = String(r.entity_id);
+          try {
+            const pr = database.prepare('SELECT name FROM products WHERE id = ?').get(String(r.entity_id));
+            if (pr && pr.name) name = String(pr.name);
+          } catch { /* الاسم لا يمنع العرض */ }
+          return 'رصيد «' + name + '» من الهاتف (' + r.remote_value + ') مختلف عن الكمبيوتر (' + r.local_value + ') — لم يُطبَّق رصيد الهاتف، راجع المخزون';
+        })()
+      : 'الحقل ده اتعدّل من جهازين — راجع'
   }));
 }
 

@@ -16,43 +16,82 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const SRC = path.join(ROOT, 'src');
-const ELECTRON = path.join(ROOT, 'electron');
-// ١٥ ديسمبر (قرار المالك): `tests/` داخل البصمة كمان. زيبين اتبعتوا بنفس الاسم وبصمتين مختلفين
-// لأن التستات اتغيّرت بعد البناء — أي حد بيراجع بعد كده مش قادر يعرف أنهي شجرة طلعت أنهي زيب.
-const TESTS = path.join(ROOT, 'tests');
-// ملفات الختم نفسه: بتتغيّر مع كل توليد، فلو دخلت البصمة يبقى الختم بيولّد نفسه للأبد.
-const EXCLUDE = new Set(['electron/build-id.json', 'electron/integrity-manifest.json']);
+// عالٍ ١٤: الختم يغطي الشجرة المسلمة كلها (جذر+scripts+public+tools+docs…)
+// لا src/electron/tests فقط — تغيير package.json أو سكربت حزم كان يمر بلا
+// تحريك الختم فلا يطابق الختمُ الشجرة.
+//
+// تعريف واحد للشحنة يشاركه الختم وبوابة الزيب (verify-zip-contents) وسكربت
+// الحزم (build-release-zip.sh يطابقه باستثناءات tar): الاستثناء بالاسم على
+// أي عمق لا يجوز إلا لما لا يُشحن فعلًا على أي عمق (node_modules/.git/
+// release/evidence/license-generator/tests/reviewer ومخلفات القياس/المؤقت
+// والأسرار .env*/*.pem/*.key). ما عدا ذلك يُشحن ويُختم على أي عمق:
+// dist المتداخلة (src/dist/…) والمخفي كله (.eslintrc وsrc/.hidden و
+// src/.gitignore) وروابط رمزية ومجلدات فارغة — كانت تُشحن ولا تحرّك الختم.
+// المستثنى من الختم وحده: dist الجذر (مشتق يحمل الختم نفسه، دائرة) وملفا
+// الختم/البيان وسجل التسليمات (يحمل الختم وبصمة الزيب، يُكتب بعد الحزم).
+const EXCLUDE = new Set(['electron/build-id.json', 'electron/integrity-manifest.json', 'release-versions.json']);
+const EXCLUDED_DIRS_ANY_DEPTH = new Set(['node_modules', '.git', 'release', 'license-generator', 'evidence']);
+const EXCLUDED_FILE_ANY_DEPTH = /(\.orig|\.rej|\.zip|\.pem|\.key)$|^\.env($|\.)|^\.(paper|jsdom-app|tmp|ssr-shell|print-truth)-|^__|^zz_probe/i;
 
-function walk(dir, out) {
+/** هل هذا المسار خارج الشحنة أصلًا (على أي عمق)؟ مصدر الحقيقة الواحد. */
+function isExcludedFromShipment(rel) {
+  const parts = String(rel).split('/');
+  const name = parts[parts.length - 1];
+  if (parts.some((p) => EXCLUDED_DIRS_ANY_DEPTH.has(p))) return true;
+  // tests/reviewer على أي عمق: tar يستثنيه كذلك، فلا يُشحن ولا يُختم.
+  for (let i = 0; i + 1 < parts.length; i++) {
+    if (parts[i] === 'tests' && parts[i + 1] === 'reviewer') return true;
+  }
+  if (rel === 'electron/.security-src' || rel.startsWith('electron/.security-src/')) return true;
+  return EXCLUDED_FILE_ANY_DEPTH.test(name);
+}
+
+function walkEntries(dir, out, rootDir = ROOT) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    // ١٥ ديسمبر: التستات بتكتب ملفات مؤقتة داخل `tests/` (`.tmp-costlock-*`) وفي جذر الشجرة —
-    // فبصمة المصدر كانت بتتغيّر بمجرد تشغيل السويت، والزيب يطلع «مش من المصدر» بلا سبب حقيقي.
-    if (entry.name.startsWith('.')) continue;
     const full = path.join(dir, entry.name);
-    // ١٥ ديسمبر (AGP-175): `tests/reviewer` مش بيتشحن في الزيب (أدوات مراجعة محلية)، فما يدخلش
-    // البصمة — وإلا الختم بيتحسب على ملفات مش في الشحنة والزيب يطلع «مش مطابق للمصدر».
-    if (entry.isDirectory() && path.relative(ROOT, full).split(path.sep).join('/') === 'tests/reviewer') continue;
-    if (entry.isDirectory()) walk(full, out);
-    else if (entry.isFile()) out.push(full);
+    const rel = path.relative(rootDir, full).split(path.sep).join('/');
+    if (isExcludedFromShipment(rel)) continue;
+    // dist الجذر وحده مشتق خارج الختم؛ dist متداخلة مصدر مشحون مختوم.
+    if (rel === 'dist') continue;
+    if (entry.isSymbolicLink()) {
+      out.push({ rel, full, kind: 'symlink' });
+    } else if (entry.isDirectory()) {
+      out.push({ rel, full, kind: 'dir' });
+      walkEntries(full, out, rootDir);
+    } else if (entry.isFile()) {
+      out.push({ rel, full, kind: 'file' });
+    } else {
+      // FIFO/جهاز/سوكت: لا يُقرأ محتواه، لكن وجوده في الشجرة يحرّك الختم.
+      out.push({ rel, full, kind: 'special' });
+    }
   }
   return out;
 }
 
-/** sha256 على كل ملفات src + electron: المسار النسبي + المحتوى، مرتّبة بالمسار. */
-function srcHash() {
-  const files = [...walk(SRC, []), ...walk(ELECTRON, []), ...walk(TESTS, [])]
-    .filter((f) => !EXCLUDE.has(path.relative(ROOT, f).split(path.sep).join('/')))
-    .sort();
+function walk(dir, out, rootDir = ROOT) {
+  for (const e of walkEntries(dir, [], rootDir)) {
+    if (e.kind === 'file' || e.kind === 'symlink') out.push(e.full);
+  }
+  return out;
+}
+
+/** sha256 على الشجرة المسلمة كلها: المسار + النوع + المحتوى، مرتّبة. */
+function srcHash(rootDir = ROOT) {
+  const entries = walkEntries(rootDir, [], rootDir)
+    .filter((e) => !EXCLUDE.has(e.rel))
+    .sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   const h = crypto.createHash('sha256');
-  for (const f of files) {
-    h.update(path.relative(ROOT, f).split(path.sep).join('/'));
+  for (const e of entries) {
+    h.update(e.rel);
     h.update('\0');
-    // 1.7.53 (CRLF class): هوية البناء ما تتغيّرش بنهايات سطور الشيك أوت —
-    // .gitattributes بيفرض LF، والتطبيع هنا حزام تاني: نص CRLF ونفسه LF
-    // بصمة واحدة، فختم البوابة = ختم الشحنة. الثنائي (فيه NUL) خام كما هو.
-    const bytes = fs.readFileSync(f);
-    h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8'));
+    h.update(e.kind);
+    h.update('\0');
+    if (e.kind === 'file') {
+      const bytes = fs.readFileSync(e.full);
+      h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8'));
+    } else if (e.kind === 'symlink') {
+      h.update(fs.readlinkSync(e.full));
+    }
     h.update('\0');
   }
   return h.digest('hex');
@@ -158,4 +197,4 @@ if (require.main === module) {
   console.log('[build-stamp] ' + writeBuildId());
 }
 
-module.exports = { computeBuildId, writeBuildId, srcHash, validateReleaseRecord };
+module.exports = { computeBuildId, writeBuildId, srcHash, validateReleaseRecord, walkShippedTree: walk, isExcludedFromShipment };

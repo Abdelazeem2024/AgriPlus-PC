@@ -24,6 +24,7 @@ import Collections from './pages/Collections';
 import Expenses from './pages/Expenses';
 import RepresentativeReturns from './pages/RepresentativeReturns';
 import RepresentativeStatement from './pages/RepresentativeStatement';
+import Rewards from './pages/Rewards';
 import { SavingGate } from './components/SavingGate';
 import { ItemsGate } from './components/ItemsGate';
 import * as licenseLockMod from './lib/licenseLock';
@@ -285,6 +286,7 @@ function AppRoutes() {
           <Route path="/reports" element={<ItemsGate label="التقارير"><Reports /></ItemsGate>} />
           <Route path="/profits" element={<ItemsGate label="الأرباح"><Profits /></ItemsGate>} />
           <Route path="/settings" element={<Settings />} />
+          <Route path="/rewards" element={<Rewards />} />
           <Route path="/sync" element={<Sync />} />
           <Route path="/customer-returns" element={<CustomerReturns />} />
           <Route path="/invoices/:id/edit" element={<ItemsGate label="تعديل الفاتورة" scope="invoice"><SavingGate><EditInvoice /></SavingGate></ItemsGate>} />

@@ -109,7 +109,7 @@ export default function CustomerSettlementModal({ onClose }: { onClose: () => vo
           </div>
           <div>
             <label className="text-xs text-slate-500 block mb-1">تاريخ التسوية *</label>
-            <input type="date" value={date} onChange={e => setDate(e.target.value)} required
+            <input type="date" lang="ar-EG" value={date} onChange={e => setDate(e.target.value)} required
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary" />
           </div>
           <input value={notes} onChange={e => setNotes(e.target.value)} placeholder="ملاحظات (اختياري)"

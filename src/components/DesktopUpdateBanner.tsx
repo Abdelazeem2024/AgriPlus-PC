@@ -7,10 +7,15 @@ import { updateErrorText } from '../lib/updateErrorText';
  * الضغط: «جاري البحث»؛ أحدث نسخة: «أنت على أحدث نسخة من البرنامج»؛
  * نسخة أحدث: «يوجد تحديث، هل تريد التحديث الآن؟» موافق/لاحقًا،
  * وموافق = تنزيل وتثبيت مباشرة. بلا شرح.
+ *
+ * منخفض ٤٠: لا شريط دائم — زر واحد في القائمة الجانبية، والحالة
+ * (بحث/أحدث نسخة/سؤال التحديث/خطأ/تقدم) تظهر عند طلب المستخدم
+ * بالضغط فقط، وتختفي بـ«لاحقًا» أو إخفاء الحالة. فحص تلقائي في
+ * الخلفية لا يفرض نصًا على الشاشة.
  */
 export default function DesktopUpdateBanner() {
   const [state, setState] = useState<UpdateState>({ phase: 'disabled' });
-  const [manualPrompt, setManualPrompt] = useState(false);
+  const [demanded, setDemanded] = useState(false);
   const [manualChecking, setManualChecking] = useState(false);
   const api = getDesktopUpdates();
   useEffect(() => {
@@ -24,28 +29,30 @@ export default function DesktopUpdateBanner() {
     return () => { active = false; off(); window.removeEventListener('online', online); };
   }, [api]);
   if (!api || state.phase === 'disabled') return null;
-  const { phase, banner, percent = 0, error } = state;
+  const { phase, percent = 0, error } = state;
   const busy = phase === 'checking' || phase === 'installing' || phase === 'downloading';
-  const prompt = (phase === 'available' || phase === 'ready') && (banner === true || manualPrompt);
-  const btn = 'rounded-md border border-slate-400 bg-white px-2.5 py-1 font-medium text-[#0f172a] dark:border-slate-500 dark:bg-slate-800 dark:text-[#f1f5f9] disabled:opacity-50';
+  const prompt = demanded && (phase === 'available' || phase === 'ready');
+  const statusText = !demanded ? '' :
+    (phase === 'checking' || manualChecking) ? 'جاري البحث' :
+    phase === 'current' ? 'أنت على أحدث نسخة من البرنامج' :
+    prompt ? 'يوجد تحديث، هل تريد التحديث الآن؟' : '';
+  const showStatus = demanded && (!!statusText || !!error || phase === 'downloading' || phase === 'installing');
+  const btn = 'rounded-md border border-white/30 bg-white/10 dark:bg-slate-800 px-2.5 py-1 font-medium text-white disabled:opacity-50';
   const act = (action: 'check' | 'dismiss' | 'approve') => {
-    if (action === 'check') { setManualPrompt(true); setManualChecking(true); }
-    if (action === 'dismiss') setManualPrompt(false);
+    if (action === 'check') { setDemanded(true); setManualChecking(true); }
+    if (action === 'dismiss') setDemanded(false);
     void api[action]().then(value => { setState(value); setManualChecking(false); })
-      .catch(() => { setManualChecking(false); setState(prev => ({ ...prev, error: action === 'dismiss' ? 'savePreference' : action })); });
+      .catch(() => { setManualChecking(false); if (action === 'dismiss') setDemanded(true); setState(prev => ({ ...prev, error: action === 'dismiss' ? 'savePreference' : action })); });
   };
-  return <section dir="rtl" aria-label="البحث عن تحديثات" className="shrink-0 border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-[#0f172a] dark:border-slate-700 dark:bg-slate-900 dark:text-[#f1f5f9]" data-update-banner="1">
-    <div className="flex flex-wrap items-center gap-2">
-      <button type="button" className={btn} disabled={busy} onClick={() => act('check')}>البحث عن تحديثات</button>
-      <span role="status" aria-live="polite">
-        {(phase === 'checking' || manualChecking) ? 'جاري البحث' :
-          phase === 'current' ? 'أنت على أحدث نسخة من البرنامج' :
-          prompt ? 'يوجد تحديث، هل تريد التحديث الآن؟' : ''}
-      </span>
+  return <div dir="rtl" aria-label="البحث عن تحديثات" className="shrink-0 px-3 py-2 text-xs text-white/80" data-update-control="1">
+    <button type="button" className={btn} disabled={busy && demanded} onClick={() => act('check')}>البحث عن تحديثات</button>
+    {showStatus && <div className="mt-2 flex flex-wrap items-center gap-2" data-update-status="1">
+      {statusText && <span role="status" aria-live="polite">{statusText}</span>}
       {phase === 'downloading' && <><progress aria-label="تقدم تنزيل التحديث" value={percent} max={100} /><span dir="ltr">{percent}%</span></>}
-      {error && <span role="alert" className="text-red-700 dark:text-red-300">{updateErrorText(error)}</span>}
+      {error && <span role="alert" className="text-red-300">{updateErrorText(error)}</span>}
       {prompt && <button type="button" className={btn} disabled={busy} onClick={() => act('approve')}>موافق</button>}
       {prompt && <button type="button" className={btn} disabled={busy} onClick={() => act('dismiss')}>لاحقًا</button>}
-    </div>
-  </section>;
+      {!prompt && !busy && <button type="button" className={btn} aria-label="إخفاء حالة التحديث" onClick={() => setDemanded(false)}>إخفاء</button>}
+    </div>}
+  </div>;
 }

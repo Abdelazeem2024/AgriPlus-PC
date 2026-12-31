@@ -69,7 +69,39 @@ const dirty = git(['status', '--porcelain']).split('\n').filter(Boolean).length;
 // فالبيان بقى يوثّق لحظة الاختبار مش لحظة التسليم — وأي تعديل على electron/*.cjs بعد البناء
 // كان بيتشهد له بالسلامة (بيلغي حماية PC-031). الاختبارات **بتتحقق** من البيان من غير ما تكتبه،
 // ولو فيه فرق بتفشل وتقول: أعد البناء.
-if (existsSync('scripts/assert-integrity-manifest.cjs')) {
+// منخفض ٤٣: زيب مصدر بلا dist — البوابة تبني الباندل أولًا (ختم ثم vite ثم
+// بيان) فتصبح حراس dist ممكنة، أو تتخطاها بالاسم والسبب إن تعذّر البناء
+// (لا node_modules). لا أحمر لغياب باندل ولا تخطٍّ صامت.
+// كل حارس يقرأ dist فعلًا (مسح مصدره) لا قائمة يدوية تنسى الجديد.
+const DIST_GUARDS = [...new Set([
+  'tests/phase4-trial-expiry-midwork.test.mjs',
+  'tests/tip30-dark-follows-class.test.mjs',
+  'tests/tip30-dist-freshness-gate.test.mjs',
+  'tests/tip30-font-fallback-warning.test.mjs',
+  ...files.filter((f) => {
+    try { return /dist\/(assets|index\.html)/.test(readFileSync(f, 'utf8')); } catch { return false; }
+  })
+])];
+let distReady = existsSync('dist/assets');
+if (!distReady && existsSync('node_modules/vite/bin/vite.js')) {
+  console.log('# dist غائب — بناء الباندل قبل الحراس (منخفض ٤٣)');
+  let buildOk = true;
+  for (const step of [['scripts/build-stamp.cjs'], ['node_modules/vite/bin/vite.js', 'build'], ['scripts/build-integrity-manifest.cjs']]) {
+    const r = spawnSync(process.execPath, step, { encoding: 'utf8' });
+    if (r.status !== 0) { console.error((r.stdout || '') + (r.stderr || '')); buildOk = false; break; }
+  }
+  // بناء فاشل جزئيًا لا يُقاس كأنه باندل: حراس dist تُتخطى بالاسم.
+  distReady = buildOk && existsSync('dist/assets');
+}
+const distSkips = [];
+if (!distReady) {
+  for (const f of DIST_GUARDS) {
+    const i = files.indexOf(f);
+    if (i >= 0) { files.splice(i, 1); distSkips.push({ file: f, reason: 'dist غائب وتعذّر بناؤه (لا node_modules/vite) — حارس باندل متخطى بالاسم' }); }
+  }
+  skipped.push(...distSkips);
+}
+if (existsSync('scripts/assert-integrity-manifest.cjs') && distReady) {
   const verify = spawnSync('node', ['scripts/assert-integrity-manifest.cjs'], { encoding: 'utf8', env: { ...process.env, AGRI_MANIFEST_ONLY: '1' } });
   if (verify.status !== 0) {
     // التشخيص بالكود اللي رجع من الفحص، مش تخمين: ٢ = الباندل مش متبني، غيره = بيان/بصمات.

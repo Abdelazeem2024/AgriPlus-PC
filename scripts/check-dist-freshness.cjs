@@ -65,41 +65,9 @@ function newestMtime(dir) {
 // قديم وبعدين اتلمس توقيته بيبان حديث وهو غلط. الفحص الحقيقي: بصمة `src` في `build-id.json`
 // لازم تساوي بصمة `src` الحالية — نفس الحساب اللي `scripts/build-stamp.cjs` بيكتبه.
 function srcContentHash() {
-  // ١٥ ديسمبر: البصمة بتتحسب بتعريف **مطابق** لـ`scripts/build-stamp.cjs`، بما فيه `tests/`.
-  // التعريف القديم هنا كان بيسيب `tests/` بره، فالبصمة في build-id.json ما كانتش هتطابق
-  // عمرها لو التستات اتغيّرت — البوابة كانت هتفضل حمرا على باندل مبني من نفس المصدر.
-  const crypto = require('crypto');
-  // ١٥ ديسمبر: نفس استثناءات `scripts/build-stamp.cjs` بالحرف — الملفات المخفية (التستات بتكتب
-  // `.tmp-*` جوه tests/ وفي الجذر) و`tests/reviewer` (مش بيتشحن في الزيب). من غيرها البوابة
-  // بتحسب بصمة مختلفة عن اللي الختم كتبها، فتفضل حمرا على باندل مبني من نفس المصدر بالظبط.
-  const walk = (dir, out) => {
-    if (!fs.existsSync(dir)) return out;
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (e.name.startsWith('.')) continue;
-      const full = path.join(dir, e.name);
-      if (e.isDirectory()) {
-        if (path.relative(ROOT, full).split(path.sep).join('/') === 'tests/reviewer') continue;
-        walk(full, out);
-      } else if (e.isFile()) out.push(full);
-    }
-    return out;
-  };
-  const base = path.dirname(SRC);
-  const TESTS = path.join(base, 'tests');
-  const skip = new Set(['electron/build-id.json', 'electron/integrity-manifest.json']);
-  const files = [...walk(SRC, []), ...walk(ELECTRON, []), ...walk(TESTS, [])]
-    .filter((f) => !skip.has(path.relative(base, f).split(path.sep).join('/')))
-    .sort();
-  const h = crypto.createHash('sha256');
-  for (const f of files) {
-    h.update(path.relative(base, f).split(path.sep).join('/'));
-    h.update('\u0000');
-    // 1.7.53: نفس تطبيع نهايات السطور في build-stamp.cjs بالحرف (CRLF=LF هوية واحدة)
-    const bytes = fs.readFileSync(f);
-    h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8'));
-    h.update('\u0000');
-  }
-  return h.digest('hex');
+  // عالٍ ١٤: تعريف واحد مشترك مع الختم (الشجرة المسلمة كلها) — نسختان
+  // من الحساب كانتا تنحرفان فيحمرّ باندل سليم أو يمرّ ختم غريب.
+  return require('./build-stamp.cjs').srcHash(path.dirname(SRC));
 }
 
 const fails = [];

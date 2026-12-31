@@ -12,6 +12,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 
 const args = process.argv.slice(2);
 const zipPath = args.find((a) => !a.startsWith('--'));
@@ -23,27 +24,22 @@ if (!zipPath || !fs.existsSync(zipPath)) {
   process.exit(2);
 }
 
-// نفس استثناءات بناء الزيب بالحرف (scripts/build-release-zip.sh)
-const EXCLUDED_DIRS = new Set(['node_modules', '.git', 'license-generator', 'evidence', 'release']);
-// ١٣ ديسمبر (قرار القائد): أدوات المراجعة الداخلية (tests/reviewer) مستبعدة من الأرشيف —
-// لازم تتستثنى من المقارنة كمان، وإلا الزيب يبان «مش مطابق للمصدر» وهو صح.
-const EXCLUDED_REL_DIRS = new Set(['tests/reviewer']);
-const EXCLUDED_PATTERNS = [/\.orig$/, /\.rej$/, /^\.paper-/, /^\.jsdom-app-/, /^\.tmp-/, /^\.ssr-shell-/, /^\.print-truth-/, /\.zip$/];
+// تعريف شحنة واحد مع الختم (scripts/build-stamp.cjs) وبناء الزيب
+// (scripts/build-release-zip.sh): ما يُستثنى على أي عمق لا يُشحن ولا
+// يُختم، وما عدا ذلك — dist متداخلة ومخفي على أي عمق — يُشحن ويُختم.
+// dist الجذر مشتق مشحون هنا (متوقع في الزيب) وخارج الختم وحده.
+const { createRequire: createRequireTop } = await import('node:module');
+const { isExcludedFromShipment } = createRequireTop(import.meta.url)('./build-stamp.cjs');
 
 function sourceFiles(dir, base = '') {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const rel = base ? base + '/' + entry.name : entry.name;
+    if (isExcludedFromShipment(rel)) continue;
     if (entry.isDirectory()) {
-      if (EXCLUDED_DIRS.has(entry.name)) continue;
-      if (EXCLUDED_REL_DIRS.has(rel)) continue;
-      if (EXCLUDED_PATTERNS.some((re) => re.test(entry.name))) continue;
       out.push(...sourceFiles(path.join(dir, entry.name), rel));
       continue;
     }
-    // `.git` ملف مش مجلد في نسخ العمل (worktree) — بيتستثنى بالاسم برضه
-    if (entry.name === '.git') continue;
-    if (EXCLUDED_PATTERNS.some((re) => re.test(entry.name))) continue;
     out.push(rel);
   }
   return out;
@@ -58,8 +54,56 @@ try {
   process.exit(2);
 }
 
+// عالٍ ١٢: غياب .gitattributes من المصدر أو الزيب يوقف التسليم بالاسم.
+{
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const problem = req('./gitattributes-gate.cjs').gitattributesProblem(sourceDir);
+  if (problem) { console.error('✖ ' + problem); process.exit(1); }
+}
 const expected = new Set(sourceFiles(sourceDir));
 const actual = new Set(zipEntries);
+// عالٍ ١٢/١٤: قائمة الأسماء وحدها لا تكفي — زيب بمحتوى قديم لنفس الأسماء
+// كان يمر. يُفك الزيب ويُقارن محتوى كل ملف بالمصدر بايتًا ببايت، ويُفحص
+// .gitattributes والختم من داخل الزيب نفسه لا من المصدر فقط.
+const unsafe = zipEntries.filter((e) => e.startsWith('/') || e.split('/').includes('..'));
+if (unsafe.length) { console.error('✖ مسارات خطرة في الزيب: ' + unsafe.join(' · ')); process.exit(1); }
+const extractDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agri-zip-verify-'));
+try {
+  execFileSync('unzip', ['-o', '-q', zipPath, '-d', extractDir], { encoding: 'utf8' });
+} catch (e) {
+  console.error('✖ تعذّر فك الزيب للتحقق من محتواه: ' + (e && e.message));
+  process.exit(2);
+}
+{
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const problem = req('./gitattributes-gate.cjs').gitattributesProblem(extractDir);
+  if (problem) { console.error('✖ داخل الزيب: ' + problem); process.exit(1); }
+}
+const contentDiff = [];
+for (const rel of expected) {
+  const inZip = path.join(extractDir, rel);
+  if (!fs.existsSync(inZip)) continue; // الغياب يُسمّى في missing تحت
+  if (!fs.readFileSync(path.join(sourceDir, rel)).equals(fs.readFileSync(inZip))) contentDiff.push(rel);
+}
+if (contentDiff.length) {
+  console.error(`✖ محتوى الزيب مختلف عن المصدر (${contentDiff.length}):`);
+  for (const f of contentDiff.slice(0, 40)) console.error('   ~ ' + f);
+  console.error('✖ أعد الحزم من الشجرة الحالية — متتسلّمش.');
+  process.exit(1);
+}
+try {
+  const zipBuildId = JSON.parse(fs.readFileSync(path.join(extractDir, 'electron', 'build-id.json'), 'utf8'));
+  const srcBuildId = JSON.parse(fs.readFileSync(path.join(sourceDir, 'electron', 'build-id.json'), 'utf8'));
+  if (zipBuildId.srcHash !== srcBuildId.srcHash || zipBuildId.buildId !== srcBuildId.buildId) {
+    console.error('✖ ختم الزيب لا يطابق ختم المصدر — أعد توليد الختم آخر خطوة وأعد الحزم.');
+    process.exit(1);
+  }
+} catch (e) {
+  if (e && /ختم الزيب/.test(e.message)) throw e;
+  // غياب build-id يُسمّى في missing/فحص الختم تحت إن كان متوقعًا
+}
 const missing = [...expected].filter((f) => !actual.has(f));
 const extra = [...actual].filter((f) => !expected.has(f));
 
@@ -96,7 +140,9 @@ function embeddedStamps(dir) {
 }
 
 const buildIdPath = path.join(sourceDir, 'electron', 'build-id.json');
-if (fs.existsSync(buildIdPath)) {
+// زيب مصدر بلا dist: لا ختم باندل يُقاس (ختم الشجرة يُفحص تحت)؛ dist حاضر
+// بلا ختم مطابق يفشل كالمعتاد.
+if (fs.existsSync(buildIdPath) && fs.existsSync(path.join(sourceDir, 'dist', 'assets'))) {
   const buildId = JSON.parse(fs.readFileSync(buildIdPath, 'utf8')).buildId;
   const stamps = embeddedStamps(sourceDir);
   const mismatch = [...stamps].filter((x) => x !== buildId);
@@ -117,6 +163,26 @@ if (fs.existsSync(buildIdPath)) {
 // ١٥ ديسمبر (ملاحظة المشرف): زيب مسلَّم كان جواه `__measure-invoice.html` و`dist/__measure-invoice.html`
 // — صفحة قياس بيكتبها حارس في `public/`، ولو التشغيل اتقطع تفضل وبتتشحن. الحارس ده بيوقف أي زيب
 // فيه أثر قياس، وبيقف بالاسم.
+if (!actual.has('.gitattributes')) {
+  console.error('✖ .gitattributes غائب من الزيب — الحزمة مرفوضة (عالٍ ١٢).');
+  process.exit(1);
+}
+// عالٍ ١٤: الختم داخل الشحنة لازم يطابق إعادة حساب الشجرة المسلمة نفسها.
+try {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const stampMod = req(path.join(sourceDir, 'scripts', 'build-stamp.cjs'));
+  const live = stampMod.srcHash(sourceDir);
+  const recorded = JSON.parse(fs.readFileSync(buildIdPath, 'utf8'));
+  if (live !== recorded.srcHash) {
+    console.error(`✖ ختم الشحنة ${String(recorded.srcHash || '').slice(0, 12)} لا يطابق الشجرة ${live.slice(0, 12)} — ولّد الختم آخر خطوة وأعد الحزم.`);
+    process.exit(1);
+  }
+  console.log('✔ ختم الشحنة يطابق الشجرة المسلمة (' + live.slice(0, 12) + ').');
+} catch (e) {
+  console.error('✖ تعذّر التحقق من ختم الشحنة: ' + ((e && e.message) || e));
+  process.exit(1);
+}
 const artifacts = [...actual].filter((p) => {
   const base = String(p).split('/').pop() || '';
   if (base.startsWith('__')) return true;

@@ -96,11 +96,14 @@ function repairLayerData(input) {
       const cost = Number(layer.unitCost);
       const sameCost = [...new Set(cands.filter((c) => Number.isFinite(cost) && Math.abs(c.unitCost - cost) < 0.000001).map((c) => c.productId))];
       const all = [...new Set(cands.map((c) => c.productId))];
-      if (sameCost.length === 1) inferred = sameCost[0];
+      if (sameCost.length === 1) { inferred = sameCost[0]; layer.__costCorroborated = true; }
       else if (all.length === 1) inferred = all[0];
     }
     if (inferred) {
       layer.productId = inferred;
+      // تكلفة مؤيدة بدليل الاستلام بنفس الرقم ليست مجهولة بعد اليوم؛
+      // بلا تأييد يبقى الوسم كما هو ولا يُختلق رقم.
+      if (layer.__costCorroborated) { delete layer.costUnknown; delete layer.__costCorroborated; }
       report.repairedLayers += 1;
     } else if (!validPid(layer.productId) || (productIds.size && !productIds.has(validPid(layer.productId)))) {
       // لا دليل وحيد: لا نسبة لصنف بالتخمين. الكمية تبقى، والقيمة مجهولة ومسمّاة.
@@ -108,6 +111,7 @@ function repairLayerData(input) {
         // صنف تاريخي محذوف قد يكون شرعيًا — لا نمسّه هنا؛ بوابات الاستيراد تسمّيه.
         continue;
       }
+      delete layer.__costCorroborated;
       layer.productId = '';
       layer.costUnknown = true;
       report.unresolved += 1;
@@ -164,7 +168,11 @@ function repairLayerData(input) {
           if (typeof part.seq !== 'number' && layer && typeof layer.seq === 'number') patch.seq = layer.seq;
           if (!part.receiptId && layer && layer.receiptId) patch.receiptId = layer.receiptId;
           if (!Object.keys(patch).length) return part;
-          changed = true; report.repairedParts += 1;
+          changed = true;
+          // منخفض ٤٦ (R3): العدّاد للهوية الناقصة فعلًا (صنف/معرّف طبقة)؛
+          // استكمال seq/receiptId الاختياري لجزء سليم لا يُحسب «مستهلكًا
+          // اكتملت هويته» (كان ١٢ سليمًا + طبقة = تنبيه يقول ١٣).
+          if (patch.productId !== undefined || patch.layerId !== undefined) report.repairedParts += 1;
           return { ...part, ...patch };
         });
         if (changed) { next = { ...next, [key]: parts }; rowChanged = true; }

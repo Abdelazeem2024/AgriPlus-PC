@@ -20,6 +20,9 @@ function assertIntegrityManifest(context) {
       [path.join(__dirname, 'update-key-gate.cjs'), '--require'], { stdio: 'inherit' }); // R-152: كل مسارات الحزم
   }
 const ROOT = path.resolve(__dirname, '..');
+// عالٍ ١٢/١٤: بوابة الحزم نفسها ترفض غياب .gitattributes وختمًا لا يطابق الشجرة.
+try { require('./gitattributes-gate.cjs').assertGitattributes(ROOT); }
+catch (e) { console.error('✖ الحزم متوقف: ' + e.message); process.exit(1); }
 const manifestPath = path.join(ROOT, 'electron', 'integrity-manifest.json');
 const licenseSources = ['electron/license.cjs', 'electron/licenseState.cjs', 'electron/main.cjs'];
 
@@ -88,6 +91,18 @@ let buildId = '';
 try { buildId = String(JSON.parse(fs.readFileSync(buildIdFile, 'utf8')).buildId || ''); } catch { buildId = ''; }
 if (!buildId) {
   console.error('✖ الحزم متوقف: electron/build-id.json مش موجود أو مش مقروء — مفيش ختم بناء.');
+  process.exit(1);
+}
+try {
+  const liveStamp = require('./build-stamp.cjs').computeBuildId();
+  const recorded = JSON.parse(fs.readFileSync(buildIdFile, 'utf8'));
+  if (liveStamp.srcHash !== recorded.srcHash) {
+    console.error(`✖ الحزم متوقف: ختم البناء ${String(recorded.srcHash || '').slice(0, 12)} لا يطابق الشجرة المسلمة ${liveStamp.srcHash.slice(0, 12)} — ولّد الختم آخر خطوة (npm run build) قبل الحزم.`);
+    process.exit(1);
+  }
+} catch (e) {
+  if (e && /ختم البناء/.test(e.message)) throw e;
+  console.error('✖ الحزم متوقف: تعذّر إعادة حساب ختم الشجرة — ' + ((e && e.message) || e));
   process.exit(1);
 }
 const distAssets = path.join(ROOT, 'dist', 'assets');

@@ -388,7 +388,13 @@ function parseTopLevelJson(source, handlers) {
         keys.push(key);
         parser.expect(':');
         parser.skipWs();
-        if (arraySections.has(key)) {
+        if (h.streamUnknownArrays === true && !arraySections.has(key)
+          && !nestedSections.has(key) && parser.peek() === '[') {
+          // قائمة كيانات مستقبلية مجهولة: تُبث صفًا صفًا كأي قسم معروف،
+          // فلا تُحمَّل كاملة في الذاكرة ولا تسقط عند الحفظ المحفوظ.
+          const count = parser.parseRowArray(key, h.onRow || (() => {}), maxRowChars);
+          sections[key] = { kind: 'array', count };
+        } else if (arraySections.has(key)) {
           const count = parser.parseRowArray(key, h.onRow || (() => {}), maxRowChars);
           sections[key] = { kind: 'array', count };
         } else if (nestedSections.has(key) && parser.peek() === '{') {

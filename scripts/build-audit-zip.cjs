@@ -55,12 +55,23 @@ fs.mkdirSync(stageDir, { recursive: true });
 // ١٥ ديسمبر: `dist/` بقى **جوه** الزيب. من غيره البوابة ما بتبدأش على الزيب («الباندل مش متبني»)،
 // فالحزمة اللي بتتسلّم مستحيل يتحقق منها حد — و`assert-integrity-manifest` بيفحص ختم البناء في
 // `dist/assets` نفسه. اللي بيتستثنى: `node_modules` و`.tmp` واللوجات وبقايا jsdom.
-execFileSync('rsync', ['-a', '--exclude', 'node_modules', '--exclude', '.tmp', '--exclude', '*.log', ROOT + '/', stageDir + '/'], { stdio: 'inherit' });
-// استثناء صريح: أي اسم في الجذر بيبدأ بنقطة بيتشال، ما عدا `.github` و`.gitignore`.
-// مش اعتماد على النضافة — الزيب نفسه بيتفلتر.
-const KEEP_DOT = new Set(['.github', '.gitignore']);
+// تعريف الشحنة الواحد (build-stamp.cjs): المستثنى على أي عمق لا يُشحن —
+// أسرار ومخلفات وtests/reviewer وevidence/release/license-generator —
+// والمخفي المشحون (.gitattributes…) يبقى، فالزيب يطابق الختم.
+execFileSync('rsync', ['-a',
+  '--exclude', 'node_modules', '--exclude', '.git', '--exclude', 'release',
+  '--exclude', 'evidence', '--exclude', 'license-generator', '--exclude', 'tests/reviewer',
+  '--exclude', '*.orig', '--exclude', '*.rej', '--exclude', '*.zip',
+  '--exclude', '*.pem', '--exclude', '*.key', '--exclude', '.env', '--exclude', '.env.*',
+  '--exclude', '.paper-*', '--exclude', '.jsdom-app-*', '--exclude', '.tmp-*',
+  '--exclude', '.ssr-shell-*', '--exclude', '.print-truth-*',
+  '--exclude', '__*', '--exclude', 'zz_probe*', '--exclude', 'electron/.security-src',
+  '--exclude', '.tmp', '--exclude', '*.log', ROOT + '/', stageDir + '/'], { stdio: 'inherit' });
+const KEEP_DOT = new Set(['.github', '.gitignore', '.gitattributes', '.npmrc', '.nvmrc', '.editorconfig']);
+// مخلفات حرّاس الجذر المعروفة فقط تُحذف؛ مخفي مشحون آخر يبقى ويطابق الختم.
+const ROOT_JUNK = /^\.(sg|sg-dark|paper|jsdom-app|v|open|render|profits|tx01|tmp-costlock|hl)-/;
 for (const junk of fs.readdirSync(stageDir)) {
-  if (junk.startsWith('.') && !KEEP_DOT.has(junk)) fs.rmSync(path.join(stageDir, junk), { recursive: true, force: true });
+  if (ROOT_JUNK.test(junk)) fs.rmSync(path.join(stageDir, junk), { recursive: true, force: true });
 }
 
 // ٣) الزيب باسم المعرّف
@@ -95,7 +106,7 @@ for (const rel of required) {
   const bad = listing.filter((entry) => {
     const rel = entry.replace(/^AgriPlus-PC-1\.7\.40-audit\//, '');
     if (!rel || rel.includes('/')) return false; // الجذر بس
-    return rel.startsWith('.') && !KEEP_DOT.has(rel);
+    return ROOT_JUNK.test(rel);
   });
   if (bad.length) {
     console.error('✖ guard-zip-has-no-test-artifacts: الزيب فيه نفايات تست في الجذر: ' + bad.join(' · '));
