@@ -28,7 +28,7 @@ let db = null;
 let writeLocked = false;
 let streamImportApplying = false; // Band A: معاملة الاستيراد الخارجية مفتوحة
 let beforeSchemaMigrateHook = null;
-const CURRENT_SCHEMA_VERSION = '4';
+const CURRENT_SCHEMA_VERSION = '5'; // v5: extra_json لكل كيان — الحقول المستقبلية تنجو حرفيًا
 // قصّ رقم الفاتورة في SQL بنفس أحرف JS trim() (مسافات يونيكود كلها).
 const TRIM_NUMBER_EXPR = "trim(number, char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279))";
 /** PC-031/PC-027: نتيجة آخر تحقق من ختم القاعدة (يتحسب عند الفتح وعند كل حفظ). */
@@ -322,7 +322,10 @@ function ensureBaseTables(database) {
       profit_password TEXT DEFAULT '',
       -- PC-073 (مقاس ١٤ ديسمبر): مقاس ورق الفاتورة كان بيتكتب من الإعدادات (Settings.tsx)
       -- ويتقرأ في invoicePrint.ts، ومكانش في الجدول — فبيرجع A4 بعد كل تشغيل.
-      invoice_paper_size TEXT DEFAULT ''
+      invoice_paper_size TEXT DEFAULT '',
+      -- تصدير حرفي: أي حقل إعدادات مخصص/مستقبلي لا عمود له يُحفظ هنا JSON
+      -- ويعود في التحميل والتصدير كما هو، لا يسقط صامتًا.
+      extra_json TEXT DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS license (
@@ -389,6 +392,17 @@ function ensureBaseTables(database) {
       created_at TEXT NOT NULL,
       items_json TEXT NOT NULL DEFAULT '[]',
       notes TEXT DEFAULT ''
+    );
+
+    -- أقسام علوية مستقبلية/مجهولة (كائن أو قائمة كيانات) وإضافات الترخيص/
+    -- الواجهة: تُحفظ حرفيًا صفًا صفًا ولا تُطبَّق، فلا تضيع عند تصدير كامل
+    -- لاحق ولا تُحمَّل كلها في الذاكرة عند التصدير المتدفق.
+    CREATE TABLE IF NOT EXISTS preserved_unknown_sections (
+      section TEXT NOT NULL,
+      idx INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      value_json TEXT NOT NULL,
+      PRIMARY KEY (section, idx)
     );
 
     INSERT OR IGNORE INTO settings (id, name, currency, profit_password) VALUES (1, 'شركة المبيدات الزراعية', 'ج.م', '');
@@ -674,6 +688,12 @@ function storeSchemaFingerprint(database) {
   } catch { /* البصمة تسريع فتح فقط */ }
 }
 
+function ensurePreservedUnknownTable(database) {
+  database.exec(`CREATE TABLE IF NOT EXISTS preserved_unknown_sections (
+    section TEXT NOT NULL, idx INTEGER NOT NULL, kind TEXT NOT NULL,
+    value_json TEXT NOT NULL, PRIMARY KEY (section, idx))`);
+}
+
 function applySchemaAndMigrations(database) {
   // R-032: بوابة إصدار في كل مسار (فتح/استعادة/معاينة) — مخطط أحدث لا يُخفض صامتًا.
   try {
@@ -711,8 +731,10 @@ function applySchemaAndMigrations(database) {
           }
         } catch { /* إعدادات غائبة */ }
         baseline = syncStore.ensureStockBaseline(database);
+        ensurePreservedUnknownTable(database);
       });
       fastTx();
+      storeSchemaFingerprint(database);
       return { moneyBackfill: summary, stockBaseline: baseline, schemaFastPath: true };
     }
   } catch (e) {
@@ -764,6 +786,12 @@ function applySchemaAndMigrations(database) {
     addColumnIfMissing(database, 'invoices', 'printed_at', 'TEXT DEFAULT ""');
     // PC-073: مقاس ورق الفاتورة في التثبيتات الموجودة. '' = ما اتحددش (الافتراضي في الواجهة A4).
     addColumnIfMissing(database, 'settings', 'invoice_paper_size', 'TEXT DEFAULT ""');
+    addColumnIfMissing(database, 'settings', 'extra_json', 'TEXT DEFAULT ""');
+    // v5: حقول مستقبلية/مجهولة لكل كيان في extra_json (نمط الإعدادات) — لا تسقط عند الحفظ.
+    for (const t of ENTITY_EXTRA_TABLES) {
+      addColumnIfMissing(database, t, 'extra_json', 'TEXT DEFAULT ""');
+      try { database.exec(`CREATE INDEX IF NOT EXISTS idx_${t}_extra ON ${t}(id) WHERE extra_json IS NOT NULL AND extra_json <> ''`); } catch { /* جدول غائب */ }
+    }
     addColumnIfMissing(database, 'representative_returns', 'paid_amount', 'REAL');
     addColumnIfMissing(database, 'license', 'license_code', 'TEXT DEFAULT ""');
     // PC-003ب: وسم عملية المزامنة في التثبيتات الموجودة — من غيره الفحص بيموت مع إعادة التشغيل.
@@ -1037,6 +1065,11 @@ function num(value) {
     .replace(FA_DIGITS, (d) => String(d.charCodeAt(0) - 0x06f0))
     .replace(/\u066B/g, '.')
     .replace(/[\u066C\u060C,\u00A0\u202F\u2009]/g, '');
+  // تحقق لاحق ١٣: إشارة ليست ملتصقة برقم صريح وحده («-1000 ج.م»
+  // و«1000 -» و«ج.م -1000») غير مقروءة — لا تُخترع لها قيمة هنا
+  // ولا تخرج +1000 من قارئ آخر. «(1000)» و«-1000» و«1000 ج.م» كما كانت.
+  const plainSigned = /^[+-]?(?:\d[\d.,]*|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.replace(/[\u0660-\u0669\u06F0-\u06F9]/g, '0'));
+  if (/[+-]/.test(raw) && !plainSigned && !/^\([^()]*\)$/.test(raw)) return 0;
   const negative = /^\(.*\)$/.test(latin) || latin.includes('-');
   const digits = latin.replace(/[^\d.]/g, '');
   if (!/\d/.test(digits)) return 0;
@@ -1333,6 +1366,7 @@ function normalizeLoadedAmounts(d) {
 
 function rowToCustomer(r) {
   return {
+    ...parseEntityExtra('customers', r.extra_json),
     id: r.id, ...(r.sync_op_id ? { syncOpId: String(r.sync_op_id) } : {}), name: r.name, phone: r.phone || '', address: r.address || '',
     region: r.region || '', notes: r.notes || '', status: r.status || 'active',
     representativeId: r.representative_id || undefined,
@@ -1344,6 +1378,7 @@ function rowToCustomer(r) {
 
 function rowToRep(r) {
   return {
+    ...parseEntityExtra('representatives', r.extra_json),
     id: r.id, name: r.name, phone: r.phone || '', company: r.company || '',
     region: r.region || '', notes: r.notes || '', createdAt: r.created_at, updatedAt: r.updated_at,
     openingBalance: moneyOrNull(r.opening_balance) ?? 0,
@@ -1353,6 +1388,7 @@ function rowToRep(r) {
 
 function rowToProduct(r) {
   return {
+    ...parseEntityExtra('products', r.extra_json),
     id: r.id, ...(r.sync_op_id ? { syncOpId: String(r.sync_op_id) } : {}), name: r.name, tradeName: r.trade_name || '', activeIngredient: r.active_ingredient || '',
     concentration: r.concentration || '', company: r.company || '', unit: r.unit || 'عبوة',
     purchasePrice: moneyOrNull(r.purchase_price), salePrice: moneyOrNull(r.sale_price),
@@ -1897,8 +1933,8 @@ function staleRevisionRefusal(data, options = {}) {
     retryable: false,
     loadRevision: Math.floor(expected),
     currentRevision: current,
-    error: 'البيانات على القرص اتغيّرت بعد ما الشاشة دي حمّلت (رقم المراجعة معاك ' + Math.floor(expected) +
-      ' واللي على القرص ' + current + '). لم يُكتب أي شيء. أعد تحميل الشاشة وشوف آخر البيانات قبل الحفظ.'
+    error: 'نسخة أو نافذة تانية من البرنامج حفظت بعد ما الشاشة دي حمّلت (رقم المراجعة معاك ' + Math.floor(expected) +
+      ' واللي على القرص ' + current + '). لم يُحفظ تغييرك ولم يُكتب أي شيء فوق الأحدث. أعد تحميل الشاشة وشوف آخر البيانات، وبعدها سجّل التغيير من جديد.'
   };
 }
 
@@ -1911,6 +1947,7 @@ const IMPORT_LINK_CHECKS = [
   { table: 'collections', sqlTable: 'collections', column: 'invoice_id', field: 'invoiceId', parent: 'invoices', parentSql: 'invoices', label: 'التحصيلات' },
   { table: 'collections', sqlTable: 'collections', column: 'customer_id', field: 'customerId', parent: 'customers', parentSql: 'customers', label: 'التحصيلات' },
   { table: 'customerSettlements', sqlTable: 'customer_settlements', column: 'customer_id', field: 'customerId', parent: 'customers', parentSql: 'customers', label: 'تسويات العملاء' },
+  { table: 'customerSettlements', sqlTable: 'customer_settlements', column: 'invoice_id', field: 'invoiceId', parent: 'invoices', parentSql: 'invoices', label: 'تسويات العملاء' },
   { table: 'returns', sqlTable: 'returns', column: 'invoice_id', field: 'invoiceId', parent: 'invoices', parentSql: 'invoices', label: 'المرتجعات' },
   { table: 'returns', sqlTable: 'returns', column: 'customer_id', field: 'customerId', parent: 'customers', parentSql: 'customers', label: 'المرتجعات' },
   { table: 'payments', sqlTable: 'payments', column: 'stock_receipt_id', field: 'stockReceiptId', parent: 'stockReceipts', parentSql: 'stock_receipts', label: 'الدفعات' },
@@ -1921,6 +1958,58 @@ const IMPORT_LINK_CHECKS = [
   { table: 'stockMovements', sqlTable: 'stock_movements', column: 'product_id', field: 'productId', parent: 'products', parentSql: 'products', label: 'حركات المخزون' },
   { table: 'inventoryLayers', sqlTable: 'inventory_layers', column: 'product_id', field: 'productId', parent: 'products', parentSql: 'products', label: 'طبقات المخزون' }
 ];
+
+/**
+ * عالٍ ٢ (دمج 1.7.67) — مرآة بوابة المتجر في الاستيراد: تسوية مربوطة بفاتورة
+ * غير موجودة/لعميل آخر/أكبر من متبقي الفاتورة (إجمالي − تحصيل مربوط −
+ * مرتجعات سارية + مسترد، والتسويات المربوطة تراكميًا) تُرفض بالاسم قبل
+ * الكتابة. مقاس قبلها: الثلاثة اتقبلوا (500 على متبقي 200).
+ * تُستدعى على صفوف الملف في التحققين، وعلى الحالة النهائية (ملف+محفوظ
+ * للأقسام الغائبة) في فحصي الروابط المعلّقة — فغياب قسم لا يفتح بابًا.
+ */
+function settlementLinkProblems(data) {
+  const problems = [];
+  const amountOf = (v) => {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+    const read = moneyReadingStrict(v);
+    return read && Number.isFinite(read.value) ? read.value : 0;
+  };
+  const invoices = Array.isArray(data && data.invoices) ? data.invoices : [];
+  const invoiceById = new Map(invoices.map((r) => [String(r && r.id), r]));
+  const linkedCollections = new Map();
+  for (const c of (Array.isArray(data && data.collections) ? data.collections : [])) {
+    const invId = String((c && c.invoiceId) || '').trim();
+    if (invId) linkedCollections.set(invId, (linkedCollections.get(invId) || 0) + amountOf(c.amount));
+  }
+  const linkedReturnsNet = new Map();
+  for (const r of (Array.isArray(data && data.returns) ? data.returns : [])) {
+    if (!r || r.cancelled === true || r.cancelled === 1 || String(r.cancelledAt || r.cancelled_at || '').trim() || String(r.notes || '').includes('[ملغي')) continue;
+    const invId = String(r.invoiceId || '').trim();
+    if (invId) linkedReturnsNet.set(invId, (linkedReturnsNet.get(invId) || 0) + amountOf(r.total) - amountOf(r.refundAmount));
+  }
+  const cumulative = new Map();
+  for (const st of (Array.isArray(data && data.customerSettlements) ? data.customerSettlements : [])) {
+    const invId = String((st && st.invoiceId) || '').trim();
+    if (!invId) continue;
+    const inv = invoiceById.get(invId);
+    if (!inv) {
+      problems.push({ id: String((st && st.id) || ''), message: `تسوية عميل ${st.id || ''} مربوطة بفاتورة غير موجودة (${invId})` });
+      continue;
+    }
+    if (String(inv.customerId) !== String(st.customerId)) {
+      problems.push({ id: String(st.id || ''), message: `تسوية عميل ${st.id || ''} عميلها لا يطابق عميل فاتورتها ${inv.number || invId}` });
+      continue;
+    }
+    const remaining = roundMoney2(amountOf(inv.total)
+      - (linkedCollections.get(invId) || 0) - (linkedReturnsNet.get(invId) || 0));
+    const total = roundMoney2((cumulative.get(invId) || 0) + amountOf(st.amount));
+    cumulative.set(invId, total);
+    if (total > remaining + 0.005) {
+      problems.push({ id: String(st.id || ''), message: `تسوية عميل ${st.id || ''} بمبلغ ${amountOf(st.amount)} (تراكمي مربوط ${total}) أكبر من متبقي فاتورتها ${inv.number || invId} (${remaining})` });
+    }
+  }
+  return problems;
+}
 
 function danglingRefsAfterImport(data, absentTables) {
   const absent = new Set(Array.isArray(absentTables) ? absentTables : []);
@@ -1987,6 +2076,43 @@ function danglingRefsAfterImport(data, absentTables) {
       count: bad.length, inFile: true,
       sample: bad.slice(0, 3).map((r) => String(r && r.id))
     });
+  }
+  // عالٍ ٢: الحالة النهائية بعد الاستيراد (قسم غائب = محفوظ يبقى) — تسوية
+  // محفوظة أو جاية في الملف مربوطة بفاتورة عميل آخر/فوق متبقيها تُرفض هنا
+  // حتى لو قسم التحصيلات/المرتجعات/التسويات نفسه غائب من الملف.
+  {
+    const storedRows = (sql, mapRow) => {
+      try { return database.prepare(sql).all().map(mapRow); } catch { return []; }
+    };
+    const finalRows = (key, stored) => absent.has(key)
+      ? stored
+      : (Array.isArray(data && data[key]) ? data[key] : []);
+    const finalData = {
+      invoices: finalRows('invoices', storedRows(
+        'SELECT id, number, customer_id, total FROM invoices',
+        (r) => ({ id: r.id, number: r.number, customerId: r.customer_id, total: r.total }))),
+      collections: finalRows('collections', storedRows(
+        'SELECT invoice_id, amount FROM collections',
+        (r) => ({ invoiceId: r.invoice_id || '', amount: r.amount }))),
+      returns: finalRows('returns', storedRows(
+        'SELECT invoice_id, total, refund_amount, cancelled, cancelled_at FROM returns',
+        (r) => ({ invoiceId: r.invoice_id || '', total: r.total, refundAmount: r.refund_amount, cancelled: r.cancelled, cancelledAt: r.cancelled_at }))),
+      customerSettlements: finalRows('customerSettlements', storedRows(
+        'SELECT id, customer_id, amount, invoice_id FROM customer_settlements',
+        (r) => ({ id: r.id, customerId: r.customer_id, amount: r.amount, invoiceId: r.invoice_id || '' })))
+    };
+    // الوجود نفسه غطّاه فحص الروابط فوق؛ هنا الملكية والسقف فقط حتى لا يتضاعف العدّ.
+    const linkProblems = settlementLinkProblems(finalData)
+      .filter((pr) => !/غير موجودة/.test(pr.message));
+    if (linkProblems.length) {
+      orphans += linkProblems.length;
+      problems.push({
+        source: 'file', table: 'customerSettlements', field: 'invoiceId', parent: 'invoices',
+        count: linkProblems.length, inFile: true,
+        sample: linkProblems.slice(0, 3).map((pr) => pr.id),
+        detail: linkProblems.slice(0, 3).map((pr) => pr.message).join('؛ ')
+      });
+    }
   }
   return { problems, checkedRows, orphans };
 }
@@ -2455,6 +2581,339 @@ function verifyDbSeal(database, opts) {
   }
 }
 
+
+// ── حقول مستقبلية/مجهولة لكل كيان (extra_json) ─────────────────────────────
+// المعروف له عمود، والمجهول يُحفظ حرفيًا في extra_json ويُدمج تحت المعروف عند
+// القراءة (المعروف يكسب دائمًا). غياب المجهول في تعديل لا يمسحه، وundefined
+// الصريح وحده يحذفه، وnull قيمة محفوظة. مفاتيح السلطة/السر لا تدخل extra أبدًا
+// فلا يغيّر حقل مجهول كلمة سر أو تفعيلًا أو بصمة، والمنقّح ينزع السرّي الاسم.
+const ENTITY_EXTRA_TABLES = ['customers','representatives','products','invoices','collections',
+  'customer_settlements','returns','stock_receipts','representative_returns','payments','expenses',
+  'stock_movements','inventory_layers','audit_logs','opening_inventory_docs','opening_inventory_adjustments'];
+const ENTITY_EXTRA_SQL = { customers:'customers', representatives:'representatives', products:'products',
+  invoices:'invoices', collections:'collections', customerSettlements:'customer_settlements', returns:'returns',
+  stockReceipts:'stock_receipts', representativeReturns:'representative_returns', payments:'payments',
+  expenses:'expenses', stockMovements:'stock_movements', inventoryLayers:'inventory_layers',
+  auditLogs:'audit_logs', openingInventoryDocs:'opening_inventory_docs',
+  openingInventoryAdjustments:'opening_inventory_adjustments' };
+const ENTITY_KNOWN_KEYS = {
+  customers: ['id','syncOpId','name','phone','address','region','notes','status','representativeId','openingBalance','openingBalanceDate','createdAt','updatedAt'],
+  representatives: ['id','name','phone','company','region','notes','createdAt','updatedAt','openingBalance','openingBalanceDate'],
+  products: ['id','syncOpId','name','tradeName','activeIngredient','concentration','company','unit','purchasePrice','salePrice','minStock','currentStock','category','notes','createdAt','updatedAt'],
+  invoices: ['id','number','customerId','customerName','items','subtotal','discount','total','notes','date','createdAt','updatedAt','printedAt','syncOpId'],
+  collections: ['id','customerId','customerName','amount','invoiceId','date','notes','createdAt','syncOpId'],
+  customerSettlements: ['id','customerId','customerName','amount','invoiceId','invoiceNumber','date','notes','createdAt','updatedAt'],
+  returns: ['id','invoiceId','customerId','customerName','items','total','totalCost','refundAmount','discount','date','notes','createdAt','cancelled','cancelReason','cancelledAt','cashNotReturned','costUnknown','costKnownZero','syncOpId'],
+  stockReceipts: ['id','representativeId','representativeName','items','totalValue','paidAmount','date','notes','createdAt'],
+  representativeReturns: ['id','representativeId','representativeName','items','totalValue','paidAmount','date','notes','createdAt'],
+  payments: ['id','representativeId','representativeName','amount','stockReceiptId','date','notes','createdAt'],
+  expenses: ['id','category','amount','date','notes','representativeId','representativeName','createdAt','updatedAt'],
+  stockMovements: ['id','productId','productName','type','quantity','reference','date','notes'],
+  inventoryLayers: ['id','productId','quantity','unitCost','costUnknown','costKnownZero','receiptId','date','availableFrom','seq','createdAt'],
+  auditLogs: ['id','action','entity','entityId','details','timestamp'],
+  openingInventoryDocs: ['id','docNumber','openingDate','createdAt','updatedAt','approvedAt','createdBy','approvedBy','status','entryMode','groups','items','itemCount','totalQuantity','totalValuedAmount','unknownCostCount','notes'],
+  openingInventoryAdjustments: ['id','docId','docNumber','adjustmentType','reason','adjustedBy','date','createdAt','items','notes']
+};
+const ENTITY_KNOWN_SETS = Object.fromEntries(Object.entries(ENTITY_KNOWN_KEYS).map(([k,v])=>[k,new Set(v)]));
+const EXTRA_FORBIDDEN_KEYS = new Set(['__proto__','constructor','prototype','extra_json','dataDamaged','itemsLoaded',
+  'profitPassword','profit_password','settingsPasswordHash','hasProfitPassword','licenseCode','license_code',
+  'hwFingerprint','hw_fingerprint','machineId','machine_id','machineIdHash','machine_id_hash','autoBackupPasswordEnc']);
+function extraKeyAllowed(section, k) {
+  return !ENTITY_KNOWN_SETS[section].has(k) && !EXTRA_FORBIDDEN_KEYS.has(k) && !k.startsWith('__');
+}
+function parseEntityExtra(section, text) {
+  if (!text) return {};
+  try {
+    const v = JSON.parse(text);
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    const out = {};
+    for (const [k, val] of Object.entries(v)) if (extraKeyAllowed(section, k)) out[k] = val;
+    return out;
+  } catch { return {}; }
+}
+function entityExtraJsonForWrite(section, row, existingText) {
+  const extra = parseEntityExtra(section, existingText);
+  if (row && typeof row === 'object') {
+    for (const k of Object.keys(row)) {
+      if (!extraKeyAllowed(section, k)) continue;
+      if (row[k] === undefined) delete extra[k]; else extra[k] = row[k];
+    }
+  }
+  return Object.keys(extra).length ? JSON.stringify(extra) : '';
+}
+// extra الموجود للصفوف الواردة فقط، وقبل أي حذف استبدالي. لا extra في الجدول
+// كله (الحالة الشائعة والاستيراد الكبير) = فحص مفهرس واحد بلا قراءة صفوف.
+function readExistingExtras(database, rowsBySection) {
+  const out = {};
+  for (const [section, table] of Object.entries(ENTITY_EXTRA_SQL)) {
+    const rows = rowsBySection && rowsBySection[section];
+    if (!Array.isArray(rows) || !rows.length) continue;
+    try {
+      const any = database.prepare(`SELECT 1 AS x FROM ${table} WHERE extra_json IS NOT NULL AND extra_json <> '' LIMIT 1`).get();
+      if (!any) continue;
+      const map = new Map();
+      const ids = rows.map((r) => String(r && r.id));
+      for (let i = 0; i < ids.length; i += 400) {
+        const chunk = ids.slice(i, i + 400);
+        if (!chunk.length) continue;
+        for (const r of database.prepare(
+          `SELECT id, extra_json FROM ${table} WHERE extra_json IS NOT NULL AND extra_json <> '' AND id IN (${chunk.map(() => '?').join(',')})`
+        ).all(...chunk)) map.set(String(r.id), r.extra_json);
+      }
+      if (map.size) out[section] = map;
+    } catch { /* جدول/عمود قديم قبل الترحيل: لا extra محفوظ أصلًا */ }
+  }
+  return out;
+}
+
+const SETTINGS_KNOWN_KEYS = new Set(['name','phone','address','logo','currency','invoicePaperSize','profitPassword','settingsPasswordHash','hasProfitPassword']);
+function parseSettingsExtra(row) {
+  try {
+    const v = row && row.extra_json ? JSON.parse(row.extra_json) : null;
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+function settingsExtraForWrite(incoming, existingExtra) {
+  const extra = { ...(existingExtra || {}) };
+  let touched = false;
+  for (const [k, v] of Object.entries(incoming || {})) {
+    if (SETTINGS_KNOWN_KEYS.has(k) || EXTRA_FORBIDDEN_KEYS.has(k) || k.startsWith('__')) continue;
+    touched = true;
+    if (v === undefined) delete extra[k]; else extra[k] = v;
+  }
+  return touched ? extra : (existingExtra || {});
+}
+// ── أقسام علوية مستقبلية/مجهولة + إضافات ترخيص/واجهة ──────────────────
+// الحكم (قاعدة اليقين): ما لا يفهمه هذا الإصدار لا يُطبَّق ولا يضيع.
+// يُحفظ حرفيًا في preserved_unknown_sections (قيمة واحدة أو صفوف قائمة)،
+// ويخرج كما هو في التصدير الكامل، ويُحذَّر بالاسم عند الاستيراد. الغائب
+// يُبقي الحالي، والحاضر يستبدل قسمه، والملف الكامل وحده يستبدل المجموعة
+// كلها (غيابه = لا أقسام). إضافات الترخيص/الواجهة نفس الحكم بلا تطبيق
+// لما لا يُفهم: المعروف من الواجهة يُطبَّق في الملف الكامل فقط، وكود
+// التفعيل بقواعده القائمة، والمجهول محفوظ للتصدير الكامل التالي.
+const PRESERVED_LICENSE_SECTION = '__licenseExtra';
+const PRESERVED_UI_SECTION = '__uiPreferencesPreserved';
+const KNOWN_TOP_LEVEL_KEYS = new Set([
+  'customers', 'representatives', 'products', 'invoices', 'collections',
+  'customerSettlements', 'returns', 'stockReceipts', 'representativeReturns',
+  'payments', 'expenses', 'stockMovements', 'inventoryLayers', 'auditLogs',
+  'openingInventoryDocs', 'openingInventoryAdjustments', 'settings', 'license',
+  'uiPreferences', 'backupConfig', 'exportMeta', 'databaseTables', 'databaseSchema', 'trialStart',
+  'trialHighWater', '__loadRevision', '__replaceTables', '__writerId', '__delta',
+  '__audit', 'externalModification', 'damagedJsonCells', 'damagedDocuments',
+  'damagedNonInvoiceCount', 'moneyMarks', 'appliedSyncOpIds', 'damagedInvoiceIds',
+  'duplicateNumberIds', 'stockMovementsTotal', 'oldestActivityDate',
+  'stockMovementsTruncated', 'auditLogsTotal', 'auditLogsTruncated',
+  'migrationNotice', 'invoiceSeqWarning', 'tempCleanupNotice',
+  'pendingUnsavedNotice', 'openCapacityNotice', 'layerRepairNotice',
+  'otherProfileNotice', 'safeMode', '__preservedLicenseExtra',
+  '__preservedUiPreferences'
+]);
+const LICENSE_KNOWN_KEYS = new Set([
+  'activated', 'type', 'machineId', 'expiresAt', 'expiryBasis', 'activatedAt',
+  'licenseCode', 'lastSeenAt', 'legacyPaidAt', 'machineIdHash', 'hwFingerprint',
+  'state', 'stateMessage', 'stateReasons', 'canRead', 'canWrite',
+  'canBackupExport', 'codeStatus', 'machineIdSource'
+]);
+function isPreservableUnknownSection(key) {
+  return typeof key === 'string' && key !== '' && !KNOWN_TOP_LEVEL_KEYS.has(key)
+    && !key.startsWith('__') && key !== 'constructor' && key !== 'prototype';
+}
+function licenseExtraOf(license) {
+  const out = {};
+  if (!license || typeof license !== 'object' || Array.isArray(license)) return out;
+  for (const [k, v] of Object.entries(license)) {
+    if (LICENSE_KNOWN_KEYS.has(k) || k.startsWith('__')
+      || k === 'constructor' || k === 'prototype' || v === undefined) continue;
+    out[k] = v;
+  }
+  return out;
+}
+function preservedSectionRows(database, section) {
+  try {
+    return database.prepare(
+      'SELECT idx, kind, value_json FROM preserved_unknown_sections WHERE section = ? ORDER BY idx'
+    ).all(section);
+  } catch { return []; }
+}
+function readPreservedValue(database, section) {
+  const rows = preservedSectionRows(database, section);
+  if (!rows.length) return undefined;
+  try { return JSON.parse(rows[0].value_json); } catch { return undefined; }
+}
+function readPreservedLicenseExtra(database) {
+  const v = readPreservedValue(database, PRESERVED_LICENSE_SECTION);
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+}
+function readPreservedUiPreferences(database) {
+  const v = readPreservedValue(database, PRESERVED_UI_SECTION);
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+}
+const KNOWN_UI_PREFERENCE_KEYS = new Set([
+  'darkMode', 'darkDefaultFlag', 'inviteCode', 'expenseCustomCategories',
+  'readNotificationIds', 'seenNotificationIds'
+]);
+/** دمج تصدير الواجهة: حمولة حالية حاضرة تحكم مفاتيحها المعروفة كلها —
+ * غياب darkMode فيها متابعةُ جهاز (منخفض ٣٩) لا يبعث اختيارًا محفوظًا
+ * قديمًا؛ المجهول المحفوظ وحده يبقى حرفيًا. بلا حمولة حالية: المحفوظ كما هو. */
+function mergeUiPreferencesForExport(preservedUi, currentUi) {
+  if (!currentUi || typeof currentUi !== 'object' || Array.isArray(currentUi)) {
+    return preservedUi && Object.keys(preservedUi).length ? preservedUi : undefined;
+  }
+  const merged = {};
+  for (const [k, v] of Object.entries(preservedUi || {})) {
+    if (!KNOWN_UI_PREFERENCE_KEYS.has(k)) merged[k] = v;
+  }
+  for (const [k, v] of Object.entries(currentUi)) {
+    if (v !== undefined) merged[k] = v;
+  }
+  return Object.keys(merged).length ? merged : undefined;
+}
+/** أقسام محفوظة بأسمائها وأنواعها وعدد صفوفها — بلا تحميل محتواها. */
+function preservedUnknownSectionInfo(database) {
+  try {
+    return database.prepare(
+      `SELECT section, kind, COUNT(*) AS n FROM preserved_unknown_sections
+       WHERE section NOT LIKE '\\_\\_%' ESCAPE '\\' GROUP BY section, kind ORDER BY section`
+    ).all().map((r) => ({ section: String(r.section), kind: String(r.kind), count: Number(r.n) || 0 }));
+  } catch { return []; }
+}
+function writePreservedSection(database, section, value) {
+  ensurePreservedUnknownTable(database);
+  database.prepare('DELETE FROM preserved_unknown_sections WHERE section = ?').run(section);
+  if (value === undefined) return;
+  const ins = database.prepare(
+    'INSERT INTO preserved_unknown_sections (section, idx, kind, value_json) VALUES (?, ?, ?, ?)');
+  if (Array.isArray(value)) {
+    if (!value.length) ins.run(section, 0, 'emptyArray', 'null');
+    else value.forEach((row, idx) => ins.run(section, idx, 'row',
+      JSON.stringify(row === undefined ? null : row)));
+  } else {
+    ins.run(section, 0, 'value', JSON.stringify(value === undefined ? null : value));
+  }
+}
+function writePreservedValueSection(database, section, value) {
+  ensurePreservedUnknownTable(database);
+  database.prepare('DELETE FROM preserved_unknown_sections WHERE section = ?').run(section);
+  if (value === undefined || value === null) return;
+  database.prepare(
+    'INSERT INTO preserved_unknown_sections (section, idx, kind, value_json) VALUES (?, 0, ?, ?)'
+  ).run(section, 'value', JSON.stringify(value));
+}
+/** كل الأقسام المحفوظة ككائن (تحميل/تصدير نصي) — المتدفق يقرأ صفًا صفًا. */
+function readPreservedUnknownSections(database) {
+  const out = {};
+  for (const info of preservedUnknownSectionInfo(database)) {
+    if (info.kind === 'value') {
+      const v = readPreservedValue(database, info.section);
+      if (v !== undefined) out[info.section] = v;
+    } else if (info.kind === 'emptyArray') {
+      out[info.section] = [];
+    } else {
+      out[info.section] = preservedSectionRows(database, info.section).map((r) => {
+        try { return JSON.parse(r.value_json); } catch { return null; }
+      });
+    }
+  }
+  return out;
+}
+/**
+ * كتابة المحفوظ من حمولة حفظ/استيراد نصي داخل معاملة الحفظ نفسها.
+ * options.preservedReplaceAll (ملف كامل): المجموعة من الملف حرفيًا.
+ * العلامات الداخلية (__preserved*) لا تُقبل إلا من مسار داخلي.
+ */
+function applyPreservedFromPayload(database, data, options = {}) {
+  if (!data || typeof data !== 'object' || options.streamImportChunk === true) return;
+  ensurePreservedUnknownTable(database);
+  const present = Object.keys(data).filter(isPreservableUnknownSection);
+  if (options.preservedReplaceAll === true) {
+    database.exec(`DELETE FROM preserved_unknown_sections
+      WHERE section NOT LIKE '\\_\\_%' ESCAPE '\\'`);
+  }
+  for (const key of present) writePreservedSection(database, key, data[key]);
+  if (options.internal === true
+    && Object.prototype.hasOwnProperty.call(data, '__preservedLicenseExtra')) {
+    const extra = data.__preservedLicenseExtra;
+    writePreservedValueSection(database, PRESERVED_LICENSE_SECTION,
+      extra && Object.keys(extra).length ? extra : null);
+  } else if (data.license && typeof data.license === 'object' && !Array.isArray(data.license)
+    && Object.keys(data.license).length) {
+    const extra = licenseExtraOf(data.license);
+    // حمولة شاشة تحمل الإضافات من التحميل؛ غيابها عن حمولة معروفة لا يمسحها
+    // (نفس قاعدة extra الكيانات)، والحاضر بقيمة صريحة يستبدل.
+    if (Object.keys(extra).length || options.preservedReplaceAll === true) {
+      writePreservedValueSection(database, PRESERVED_LICENSE_SECTION,
+        Object.keys(extra).length ? extra : null);
+    }
+  }
+  if (options.internal === true
+    && Object.prototype.hasOwnProperty.call(data, '__preservedUiPreferences')) {
+    writePreservedValueSection(database, PRESERVED_UI_SECTION,
+      data.__preservedUiPreferences || null);
+  }
+}
+
+/**
+ * متوسط ٢٦/٢٧ (R1/R2): ترميم الفتح يُكتب على القرص مرة واحدة في معاملة،
+ * لا يعيش في الذاكرة فيتكرر التنبيه كل فتح ويخرج التصدير بالضرر.
+ * يكتب فقط ما غيّره الترميم فعلاً (طبقات + بنود مستندات)، يرفع المراجعة
+ * ويجدد الختم. قفل كتابة أو ختم خارجي مختلف = لا كتابة (التنبيه يبقى
+ * مسمّى، ولا ندهس تعديلًا من برّه البرنامج).
+ */
+function persistLayerRepairToDb(database, before, result, opts = {}) {
+  const report = result && result.report;
+  if (!report || !report.warnings || !report.warnings.length) return { persisted: false, changed: 0 };
+  if (!opts.staged && writeLocked) return { persisted: false, changed: 0, reason: 'write-locked' };
+  if (!opts.staged) {
+    try {
+      const live = verifyDbSeal(database);
+      if (live && live.known && live.match === false) return { persisted: false, changed: 0, reason: 'seal-mismatch' };
+    } catch { /* تعذر التحقق لا يمنع ترميمًا داخليًا */ }
+  }
+  const beforeLayers = new Map((Array.isArray(before && before.inventoryLayers) ? before.inventoryLayers : [])
+    .filter((l) => l && l.id != null).map((l) => [String(l.id), l]));
+  const layerUpdates = [];
+  for (const l of (result.data && result.data.inventoryLayers) || []) {
+    if (!l || l.id == null) continue;
+    const b = beforeLayers.get(String(l.id));
+    if (!b) continue; // طبقة جديدة من الترميم لا توجد على القرص (دمج/إعادة تعريف في حمولة)
+    const costUnknown = l.costUnknown === true ? 1
+      : (Number(l.unitCost) === 0 && (l.costKnownZero === true || l.costUnknown === false) ? 0 : null);
+    const beforeUnknown = b.costUnknown === true ? 1
+      : (Number(b.unitCost) === 0 && (b.costKnownZero === true || b.costUnknown === false) ? 0 : null);
+    if (String(b.productId || '') !== String(l.productId || '')
+      || Number(b.quantity) !== Number(l.quantity) || beforeUnknown !== costUnknown) {
+      layerUpdates.push({ id: String(l.id), productId: String(l.productId || ''), quantity: Number(l.quantity) || 0, costUnknown });
+    }
+  }
+  const docUpdates = [];
+  for (const [section, table] of [['invoices', 'invoices'], ['returns', 'returns'], ['representativeReturns', 'representative_returns']]) {
+    const beforeRows = new Map((Array.isArray(before && before[section]) ? before[section] : [])
+      .filter((r) => r && r.id != null).map((r) => [String(r.id), r]));
+    for (const row of (result.data && result.data[section]) || []) {
+      if (!row || row.id == null || !Array.isArray(row.items)) continue;
+      const b = beforeRows.get(String(row.id));
+      if (!b || !Array.isArray(b.items)) continue;
+      if (JSON.stringify(b.items) !== JSON.stringify(row.items)) {
+        docUpdates.push({ table, id: String(row.id), itemsJson: JSON.stringify(row.items) });
+      }
+    }
+  }
+  if (!layerUpdates.length && !docUpdates.length) return { persisted: true, changed: 0 };
+  let revision = null;
+  const tx = database.transaction(() => {
+    const updLayer = database.prepare('UPDATE inventory_layers SET product_id = ?, quantity = ?, cost_unknown = ? WHERE id = ?');
+    for (const u of layerUpdates) updLayer.run(u.productId, u.quantity, u.costUnknown, u.id);
+    for (const u of docUpdates) {
+      database.prepare(`UPDATE ${u.table} SET items_json = ? WHERE id = ?`).run(u.itemsJson, u.id);
+    }
+    if (!opts.staged) revision = bumpWriteRevision(database, 'layer-repair');
+  });
+  tx();
+  if (!opts.staged) { try { writeDbSeal(database); } catch { /* الختم يتجدد في الحفظ التالي */ } }
+  return { persisted: true, changed: layerUpdates.length + docUpdates.length, revision };
+}
+
 function loadAllData(options = {}) {
   if (sealCoalesceDepth > 0) return loadAllDataInner(options);
   return withSealCoalesced(null, () => loadAllDataInner(options));
@@ -2590,15 +3049,15 @@ function loadAllDataInner(options = {}) {
   const invoiceItemsStmt = database.prepare('SELECT items_json FROM invoices WHERE id = ?');
   // الصفوف تُقرأ بالتكرار لا دفعة واحدة: `.all()` يبني 300 ألف صف ثم نبني مثلها، فتكون الذروة صفَّين.
   const headersOnly = options && options.invoiceHeadersOnly === true;
-  const invoiceRowsStmt = database.prepare(headersOnly
-    ? "SELECT id, number, customer_id, customer_name, subtotal, discount, total, notes, date, created_at, updated_at, printed_at, sync_op_id FROM invoices ORDER BY created_at DESC"
-    : 'SELECT id, number, customer_id, customer_name, subtotal, discount, total, notes, date, created_at, updated_at, printed_at, sync_op_id FROM invoices ORDER BY created_at DESC');
+  const invoiceRowsStmt = database.prepare(
+    'SELECT id, number, customer_id, customer_name, subtotal, discount, total, notes, date, created_at, updated_at, printed_at, sync_op_id, extra_json FROM invoices ORDER BY created_at DESC');
   const invoiceRowsIter = typeof invoiceRowsStmt.iterate === 'function' ? invoiceRowsStmt.iterate() : invoiceRowsStmt.all();
   const invoices = [];
   for (const r of invoiceRowsIter) {
     const damaged = damagedInvoiceSet.has(String(r.id));
     let parsedItems = damaged ? [] : null;
     const row = {
+      ...parseEntityExtra('invoices', r.extra_json),
       id: r.id, number: r.number, customerId: r.customer_id, customerName: r.customer_name,
       subtotal: r.subtotal, discount: r.discount,
       total: r.total, notes: r.notes || '', date: r.date, createdAt: r.created_at, updatedAt: r.updated_at,
@@ -2652,6 +3111,7 @@ function loadAllDataInner(options = {}) {
   }
 
   const collections = database.prepare('SELECT * FROM collections ORDER BY date DESC').all().map(r => ({
+    ...parseEntityExtra('collections', r.extra_json),
     id: r.id, customerId: r.customer_id, customerName: r.customer_name, amount: r.amount,
     invoiceId: r.invoice_id || undefined,
     date: r.date, notes: r.notes || '', createdAt: r.created_at,
@@ -2659,6 +3119,7 @@ function loadAllDataInner(options = {}) {
   }));
 
   const customerSettlements = database.prepare('SELECT * FROM customer_settlements ORDER BY date DESC').all().map(r => ({
+    ...parseEntityExtra('customerSettlements', r.extra_json),
     id: r.id, customerId: r.customer_id, customerName: r.customer_name, amount: r.amount,
     ...(r.invoice_id ? { invoiceId: r.invoice_id } : {}),
     ...(r.invoice_number ? { invoiceNumber: r.invoice_number } : {}),
@@ -2687,6 +3148,7 @@ function loadAllDataInner(options = {}) {
     const cancelledCol = (r.cancelled === 1 || r.cancelled === '1');
     const cashCol = moneyOrNull(r.cash_not_returned);
     return {
+      ...parseEntityExtra('returns', r.extra_json),
       id: r.id, invoiceId: r.invoice_id || '', customerId: r.customer_id, customerName: r.customer_name,
       items: retItems, total: r.total, totalCost: r.total_cost || 0,
       refundAmount: moneyOrNull(r.refund_amount), discount: moneyOrNull(r.discount) || 0, date: r.date,
@@ -2711,6 +3173,7 @@ function loadAllDataInner(options = {}) {
   });
 
   const stockReceipts = database.prepare('SELECT * FROM stock_receipts ORDER BY date DESC').all().map(r => ({
+    ...parseEntityExtra('stockReceipts', r.extra_json),
     id: r.id, representativeId: r.representative_id, representativeName: r.representative_name,
     items: readJsonCell(r.items_json, [], { table: 'stock_receipts', id: r.id, field: 'items' }),
     // tip25 (خطوة 3): NULL يفضل مجهولاً — `|| 0` كان بيحوّل المجهول لصفر معلوم
@@ -2722,6 +3185,7 @@ function loadAllDataInner(options = {}) {
   }));
 
   const representativeReturns = database.prepare('SELECT * FROM representative_returns ORDER BY date DESC').all().map(r => ({
+    ...parseEntityExtra('representativeReturns', r.extra_json),
     id: r.id, representativeId: r.representative_id, representativeName: r.representative_name,
     items: readJsonCell(r.items_json, [], { table: 'representative_returns', id: r.id, field: 'items' }),
     totalValue: moneyOrNull(r.total_value), paidAmount: moneyOrNull(r.paid_amount),
@@ -2730,6 +3194,7 @@ function loadAllDataInner(options = {}) {
   }));
 
   const payments = database.prepare('SELECT * FROM payments ORDER BY date DESC').all().map(r => ({
+    ...parseEntityExtra('payments', r.extra_json),
     id: r.id, representativeId: r.representative_id, representativeName: r.representative_name,
     amount: r.amount, stockReceiptId: r.stock_receipt_id || undefined,
     date: r.date, notes: r.notes || '', createdAt: r.created_at
@@ -2738,6 +3203,7 @@ function loadAllDataInner(options = {}) {
   let expenses = [];
   try {
     expenses = database.prepare('SELECT * FROM expenses ORDER BY date DESC').all().map(r => ({
+      ...parseEntityExtra('expenses', r.extra_json),
       id: r.id, category: r.category || 'أخرى', amount: r.amount, date: r.date,
       notes: r.notes || '', representativeId: r.representative_id || undefined,
       representativeName: r.representative_name || undefined,
@@ -2764,6 +3230,7 @@ function loadAllDataInner(options = {}) {
     } catch (e) { throw new Error('تعذّرت قراءة أقدم نشاط — لم تُفتح البيانات ناقصة بصمت: ' + String(e && e.message || e)); }
   })();
   const stockMovements = database.prepare(`SELECT * FROM stock_movements ORDER BY date DESC, rowid DESC LIMIT ${STOCK_MOVEMENT_LOAD_LIMIT}`).all().map(r => ({
+    ...parseEntityExtra('stockMovements', r.extra_json),
     id: r.id, productId: r.product_id, productName: r.product_name, type: r.type,
     quantity: r.quantity, reference: r.reference || '', date: r.date, notes: r.notes || ''
   }));
@@ -2774,6 +3241,7 @@ function loadAllDataInner(options = {}) {
     && !isLegacyDefaultStored(settingsRow.profit_password);
   // AG-P1-12: عدم إرسال كلمة المرور (ولا حتى تجزئتها) إلى الواجهة
   const settings = {
+    ...parseSettingsExtra(settingsRow),
     name: settingsRow?.name || 'شركة المبيدات الزراعية',
     phone: settingsRow?.phone || '',
     address: settingsRow?.address || '',
@@ -2784,13 +3252,14 @@ function loadAllDataInner(options = {}) {
     hasProfitPassword
   };
 
-  const license = computeLicenseSnapshot(database);
+  const license = { ...readPreservedLicenseExtra(database), ...computeLicenseSnapshot(database) };
 
   let inventoryLayers = [];
   try {
     inventoryLayers = database.prepare('SELECT * FROM inventory_layers ORDER BY date ASC, seq ASC, rowid ASC').all().map(r => ({
+      ...parseEntityExtra('inventoryLayers', r.extra_json),
       id: r.id, productId: r.product_id, quantity: r.quantity, unitCost: r.unit_cost,
-      ...(r.cost_unknown === 1 || r.cost_unknown === '1' ? { costUnknown: true } : {}),
+      ...(r.cost_unknown === 1 || r.cost_unknown === '1' ? { costUnknown: true } : (Number(r.cost_unknown) === 0 && Number(r.unit_cost) === 0 ? { costKnownZero: true, costUnknown: false } : {})),
       receiptId: r.receipt_id, date: r.date,
       ...(r.available_from ? { availableFrom: r.available_from } : {}),
       seq: r.seq || undefined,
@@ -2799,6 +3268,7 @@ function loadAllDataInner(options = {}) {
   } catch (e) { throw new Error('تعذّرت قراءة طبقات المخزون — لم تُفتح البيانات ناقصة بصمت: ' + String(e && e.message || e)); }
 
   const auditLogs = database.prepare('SELECT * FROM audit_logs ORDER BY timestamp DESC, rowid DESC LIMIT 500').all().map(r => ({
+    ...parseEntityExtra('auditLogs', r.extra_json),
     id: r.id, action: r.action, entity: r.entity, entityId: r.entity_id || '',
     details: r.details || '', timestamp: r.timestamp
   }));
@@ -2812,6 +3282,7 @@ function loadAllDataInner(options = {}) {
   let openingInventoryDocs = [];
   try {
     openingInventoryDocs = database.prepare('SELECT * FROM opening_inventory_docs ORDER BY updated_at DESC').all().map(r => ({
+      ...parseEntityExtra('openingInventoryDocs', r.extra_json),
       id: r.id,
       docNumber: r.doc_number,
       openingDate: r.opening_date,
@@ -2820,7 +3291,7 @@ function loadAllDataInner(options = {}) {
       approvedAt: r.approved_at || undefined,
       createdBy: r.created_by || '',
       approvedBy: r.approved_by || undefined,
-      status: r.status || 'draft',
+      status: r.status || 'approved', // منخفض ٣٢: غياب الحالة إرثي معتمد، المسودة صريحة
       entryMode: r.entry_mode || 'manual',
       groups: readJsonCell(r.groups_json, [], { table: 'opening_inventory_docs', id: r.id, field: 'groups' }),
       items: readJsonCell(r.items_json, [], { table: 'opening_inventory_docs', id: r.id, field: 'items' }),
@@ -2836,6 +3307,7 @@ function loadAllDataInner(options = {}) {
   let openingInventoryAdjustments = [];
   try {
     openingInventoryAdjustments = database.prepare('SELECT * FROM opening_inventory_adjustments ORDER BY created_at DESC').all().map(r => ({
+      ...parseEntityExtra('openingInventoryAdjustments', r.extra_json),
       id: r.id,
       docId: r.doc_id,
       docNumber: r.doc_number,
@@ -2949,6 +3421,8 @@ function loadAllDataInner(options = {}) {
     return d;
   };
   const assembledLoad = restoreRawTextOfMarks(normalizeLoadedAmounts({
+    // أقسام مستقبلية محفوظة حرفيًا: ترجع كما هي ولا تُطبَّق على أي حساب.
+    ...readPreservedUnknownSections(database),
     // PC-031/PC-027: تعديل من برّه البرنامج — الشاشة بتحذّر منه. `match:true` = سليم.
     externalModification: (dbSealStatus && dbSealStatus.known && dbSealStatus.match === false)
       ? { detected: true, at: String(dbSealStatus.at || ''), expected: String(dbSealStatus.expected || ''), actual: String(dbSealStatus.actual || ''), ...sealPendingInfo(dbSealStatus) }
@@ -2999,10 +3473,20 @@ function loadAllDataInner(options = {}) {
       }
     } : {})
   }));
-  // 1.7.58: قاعدة متضررة أصلًا تُرمَّم عند الفتح؛ الحفظ التالي يكتب الترميم.
+  // متوسط ٢٦: الترميم عند الفتح يُكتب على القرص فورًا (معاملة + مراجعة
+  // + ختم) فلا يتكرر التنبيه كل فتح ولا يخرج تصدير بالضرر. تعذّرت
+  // الكتابة (قفل/ختم خارجي) يُسمّى في التنبيه نفسه.
   const loadRepair = repairLayerData(assembledLoad);
   if (loadRepair.report.warnings.length) {
-    loadRepair.data.layerRepairNotice = loadRepair.report.warnings.join(' ');
+    let notice = loadRepair.report.warnings.join(' ');
+    try {
+      const persisted = persistLayerRepairToDb(database, assembledLoad, loadRepair);
+      if (persisted.revision != null) loadRepair.data.__loadRevision = persisted.revision;
+      if (!persisted.persisted) notice += ' (الترميم معروض الآن ولم يُكتب على القرص بعد — سيُكتب مع أول حفظ ناجح.)';
+    } catch {
+      notice += ' (الترميم معروض الآن ولم يُكتب على القرص بعد — سيُكتب مع أول حفظ ناجح.)';
+    }
+    loadRepair.data.layerRepairNotice = notice;
     return loadRepair.data;
   }
   return assembledLoad;
@@ -3811,69 +4295,74 @@ function safeModeAtWrite() {
 }
 
 /**
- * XLSX33-27 (تحقق 1.7.63): ترتيب طبقات المخزون (seq) — القيم الصالحة
- * الفريدة تُحفظ حرفيًا، ولا يُعاد ترقيم إلا الغائب/غير الصالح/المكرر
- * (اللاحق)، وبأقل تغيير ممكن: البديل يقع بين جاريه في ترتيب المصفوفة
- * كلما أمكن (عدد صحيح حر في الفجوة، وإلا كسر بينهما) فلا يتغيّر ترتيب
- * FIFO ولا قيم المالك. إعادة ترقيم الكل كانت تضيّع أرقامًا صالحة
- * (10,20,20,40 ← 1,2,3,4) لمجرد مكرر واحد.
+ * متوسط ٢٤ (D3): seq ترتيب FIFO **داخل الصنف الواحد**، لا رقم عالمي.
+ * الحسم العالمي كان يرى seq=1 لكل صنف مكررًا فيعيد ترقيم آلاف الطبقات
+ * ككسور (1.0166) في عمود INTEGER. الآن: تجميع لكل productId، الصالح
+ * الصحيح الفريد داخل صنفه يُحفظ حرفيًا (تكراره عند صنف آخر لا يمسّه)،
+ * والغائب/المكرر/الكسري وحده يُرقَّم بعدد صحيح حر بين جاريه في صنفه؛
+ * فجوة مستحيلة (10،مكرر،11) تعيد ترقيم **ذلك الصنف وحده** 1..n بترتيب
+ * المصفوفة (ترتيب FIFO) — لا كسور أبدًا. reservedByProduct: أرقام طبقات
+ * باقية في القاعدة خارج حمولة تفاضلية، لا تُعاد لطبقة واردة.
  */
-function resolveLayerSeqs(values) {
+function resolveLayerSeqs(values, productIds, reservedByProduct) {
   const vals = (values || []).map((v) => Number(v));
   const out = new Array(vals.length).fill(null);
-  const used = new Set();
+  const groups = new Map();
   vals.forEach((v, i) => {
-    if (Number.isFinite(v) && v > 0 && !used.has(v)) { out[i] = v; used.add(v); }
+    const key = productIds ? String(productIds[i] == null ? '' : productIds[i]) : '';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(i);
   });
-  let maxUsed = used.size ? Math.max(...used) : 0;
-  let i = 0;
-  while (i < vals.length) {
-    if (out[i] !== null) { i += 1; continue; }
-    let j = i;
-    while (j < vals.length && out[j] === null) j += 1;
-    const k = j - i;
-    const left = i > 0 ? out[i - 1] : null;
-    const right = j < vals.length ? out[j] : null;
-    const assignAfterAll = () => {
-      for (let t = 0; t < k; t += 1) {
-        maxUsed = Math.max(maxUsed, left || 0) + 1;
-        while (used.has(maxUsed)) maxUsed += 1;
-        out[i + t] = maxUsed; used.add(maxUsed);
-      }
-    };
-    if (left === null && right === null) {
-      for (let t = 0; t < k; t += 1) { out[i + t] = t + 1; used.add(t + 1); }
-      maxUsed = Math.max(maxUsed, k);
-    } else if (right !== null && (left === null || right > left)) {
-      const lo = left === null ? 0 : left;
-      // أعداد صحيحة حرة داخل (lo, right) أولاً — أقل تغيير في الشكل.
-      const ints = [];
-      for (let c = Math.floor(lo) + 1; c < right && ints.length < k; c += 1) {
-        if (!used.has(c)) ints.push(c);
-      }
-      if (ints.length === k) {
-        ints.forEach((c, t) => { out[i + t] = c; used.add(c); });
-      } else {
-        // فجوة ضيقة: كسور متباعدة بين الجارين تحفظ الترتيب بلا مساس بقيمهما.
-        let prev = lo;
-        let ok = true;
-        const fracs = [];
-        for (let t = 0; t < k; t += 1) {
-          let c = lo + ((right - lo) * (t + 1)) / (k + 1);
-          let guard = 0;
-          while ((used.has(c) || c <= prev) && guard < 1000) { c += (right - lo) / 1e6; guard += 1; }
-          if (!(c > prev && c < right)) { ok = false; break; }
-          fracs.push(c); prev = c;
+  for (const [key, idxs] of groups) {
+    const reserved = new Set();
+    const rawReserved = reservedByProduct && reservedByProduct.get ? reservedByProduct.get(key) : null;
+    for (const r of rawReserved || []) { const n = Number(r); if (Number.isInteger(n) && n > 0) reserved.add(n); }
+    const used = new Set(reserved);
+    const kept = new Map();
+    for (const i of idxs) {
+      const v = vals[i];
+      if (Number.isInteger(v) && v > 0 && !used.has(v)) { kept.set(i, v); used.add(v); }
+    }
+    let renumber = false;
+    let pos = 0;
+    while (pos < idxs.length && !renumber) {
+      if (kept.has(idxs[pos])) { pos += 1; continue; }
+      let end = pos;
+      while (end < idxs.length && !kept.has(idxs[end])) end += 1;
+      const run = idxs.slice(pos, end);
+      const left = pos > 0 ? kept.get(idxs[pos - 1]) : null;
+      const right = end < idxs.length ? kept.get(idxs[end]) : null;
+      if (right !== null && right !== undefined && (left === null || left === undefined || right > left)) {
+        const lo = left == null ? 0 : left;
+        const ints = [];
+        for (let c = lo + 1; c < right && ints.length < run.length; c += 1) {
+          if (!used.has(c)) ints.push(c);
         }
-        if (ok) fracs.forEach((c, t) => { out[i + t] = c; used.add(c); });
-        else assignAfterAll();
+        if (ints.length === run.length) {
+          run.forEach((i, t) => { kept.set(i, ints[t]); used.add(ints[t]); });
+        } else {
+          renumber = true;
+        }
+      } else {
+        let next = used.size ? Math.max(...used) : 0;
+        for (const i of run) {
+          next += 1;
+          while (used.has(next)) next += 1;
+          kept.set(i, next); used.add(next);
+        }
+      }
+      pos = end;
+    }
+    if (renumber) {
+      let next = 0;
+      for (const i of idxs) {
+        next += 1;
+        while (reserved.has(next)) next += 1;
+        out[i] = next;
       }
     } else {
-      // ترتيب المصفوفة يناقض قيم الجارين (right <= left): لا يمكن حفظ
-      // الاثنين، فالقيم الصالحة تحكم والبديل بعد أكبر قيمة مستخدمة.
-      assignAfterAll();
+      for (const i of idxs) out[i] = kept.get(i);
     }
-    i = j;
   }
   return out;
 }
@@ -3882,6 +4371,43 @@ function saveAllData(data, options = {}) {
   if (data && data.__delta && options.deltaSave !== true) return saveDeltaData(data, options);
   if (options.streamImportChunk === true || sealCoalesceDepth > 0) return saveAllDataInner(data, options);
   return withSealCoalesced(null, () => saveAllDataInner(data, options));
+}
+
+// منخفض ٤٥ (تحصين): طبقة القاعدة نفسها تحذّر من مستند مستقبلي جديد/معدَّل
+// التاريخ — الشاشة تحذّر قبل الحفظ، لكن حفظًا مباشرًا كان يمر بصمت.
+// القديم المستقبلي كما هو لا يكرر التحذير في كل حفظ.
+function futureDateSaveWarnings(database, data) {
+  const today = new Date();
+  const local = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  const buckets = [
+    ['فاتورة', 'invoices', 'invoices', 'date', (r) => r.number || r.id],
+    ['تحصيل', 'collections', 'collections', 'date', (r) => r.customerName || r.id],
+    ['تسوية عميل', 'customerSettlements', 'customer_settlements', 'date', (r) => r.customerName || r.id],
+    ['مرتجع', 'returns', 'returns', 'date', (r) => r.customerName || r.id],
+    ['استلام', 'stockReceipts', 'stock_receipts', 'date', (r) => r.representativeName || r.id],
+    ['دفعة مندوب', 'payments', 'payments', 'date', (r) => r.representativeName || r.id],
+    ['مرتجع مندوب', 'representativeReturns', 'representative_returns', 'date', (r) => r.representativeName || r.id],
+    ['مصروف', 'expenses', 'expenses', 'date', (r) => r.category || r.id],
+    ['مستند أول مدة', 'openingInventoryDocs', 'opening_inventory_docs', 'openingDate', (r) => r.docNumber || r.id]
+  ];
+  const hits = [];
+  for (const [label, section, table, field, nameOf] of buckets) {
+    const rows = Array.isArray(data && data[section]) ? data[section] : [];
+    const future = rows.filter((r) => r && /^\d{4}-\d{2}-\d{2}/.test(String(r[field] || '')) && String(r[field]).slice(0, 10) > local);
+    if (!future.length) continue;
+    let stored = new Map();
+    try {
+      const col = field === 'openingDate' ? 'opening_date' : 'date';
+      stored = new Map(database.prepare(`SELECT id, substr(${col},1,10) AS d FROM ${table}`).all().map((r) => [String(r.id), String(r.d || '')]));
+    } catch { stored = new Map(); }
+    for (const r of future) {
+      if (stored.get(String(r.id)) === String(r[field]).slice(0, 10)) continue;
+      hits.push(`${label} ${nameOf(r)} بتاريخ ${String(r[field]).slice(0, 10)}`);
+    }
+  }
+  if (!hits.length) return [];
+  const shown = hits.slice(0, 10).join(' · ') + (hits.length > 10 ? ` · و${hits.length - 10} غيرها` : '');
+  return [`تاريخ في المستقبل (النهارده ${local}): ${shown} — اتحفظ بتاريخه وهيتحسب من تاريخه في الأرصدة والتقارير.`];
 }
 function saveAllDataInner(data, options = {}) {
   // Band A: قطعة من استيراد JSON متدفق مرحلي. الحذف والختم والوسوم تتم مرة
@@ -3975,6 +4501,7 @@ function saveAllDataInner(data, options = {}) {
   // بنود الفاتورة تُطبَّع هنا أيضاً: الإجمالي المشتق والمقارنة يقرآن البنود، ونص "2,001.00"
   // كان يُشتق منه صفر. البنود تُقرأ في هذا المسار أصلاً، فلا كلفة ذاكرة إضافية.
   for (const inv of data.invoices || []) if (Array.isArray(inv.items)) inv.items = normalizeItems(inv.items);
+  const futureWarningsAtSave = streamChunk ? [] : futureDateSaveWarnings(initDatabase(), data);
   // AG-P1-س2: حارس مستقل ثانٍ عند نفس نقطة الكتابة — لا يمرّ تحويل «فواتير موجودة» إلى
   // «صفر فواتير» إلا من مسار يعلن نيّته صراحةً (استعادة كاملة أو مسح كل البيانات).
   const explicitClearIntent = options.fullRestore === true || options.intent === 'clear-all' || streamChunk;
@@ -4131,6 +4658,13 @@ function saveAllDataInner(data, options = {}) {
   // (يُجمع في أول الحفظ قبل أي تحويل، وإلا صار النص رقماً وضاع العلم.)
   // تقريب مرة واحدة عند حدّ التخزين: لا كسر قرش في أي حقل فلوس.
   roundMoneyRows(rows);
+  // extra الموجود يُقرأ قبل حذف الاستبدال، ويُدمج تحت الوارد (الغياب لا يمسح).
+  // الاستيراد: الملف هو المرجع — غياب حقل مجهول في صف الملف لا يُبقي
+  // قيمة الهدف (منقّح بلا توكن لا يُحيي توكن القاعدة). الحفظ العادي:
+  // الغياب في تعديل واجهة لا يمسح المجهول المحفوظ.
+  const existingExtras = importFileWins ? {} : readExistingExtras(database, rows);
+  const extraFor = (section, row) => entityExtraJsonForWrite(section, row,
+    existingExtras[section] ? existingExtras[section].get(String(row && row.id)) : undefined);
   const invoiceRows = rows.invoices;
 
   // AG-P1-15/J + 12 (ح): الصفوف المخزَّنة تُقرأ قبل المعاملة، قبل أن تمسح جمل الاستبدال جداولها.
@@ -4213,35 +4747,38 @@ function saveAllDataInner(data, options = {}) {
     if (replaceTables.includes('stockMovements') && hasTable('stockMovements')) database.exec('DELETE FROM stock_movements;');
     if (replaceTables.includes('auditLogs') && hasTable('auditLogs')) database.exec('DELETE FROM audit_logs;');
 
-    const insCustomer = database.prepare(`INSERT INTO customers (id,sync_op_id,name,phone,address,region,notes,status,representative_id,opening_balance,opening_balance_date,created_at,updated_at) VALUES (@id,@syncOpId,@name,@phone,@address,@region,@notes,@status,@representativeId,@openingBalance,@openingBalanceDate,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET sync_op_id=excluded.sync_op_id, name=excluded.name, phone=excluded.phone, address=excluded.address, region=excluded.region, notes=excluded.notes, status=excluded.status, representative_id=excluded.representative_id, opening_balance=excluded.opening_balance, opening_balance_date=excluded.opening_balance_date, created_at=excluded.created_at, updated_at=excluded.updated_at`);
+    const insCustomer = database.prepare(`INSERT INTO customers (id,sync_op_id,name,phone,address,region,notes,status,representative_id,opening_balance,opening_balance_date,created_at,updated_at,extra_json) VALUES (@id,@syncOpId,@name,@phone,@address,@region,@notes,@status,@representativeId,@openingBalance,@openingBalanceDate,@createdAt,@updatedAt,@extraJson) ON CONFLICT(id) DO UPDATE SET sync_op_id=excluded.sync_op_id, name=excluded.name, phone=excluded.phone, address=excluded.address, region=excluded.region, notes=excluded.notes, status=excluded.status, representative_id=excluded.representative_id, opening_balance=excluded.opening_balance, opening_balance_date=excluded.opening_balance_date, created_at=excluded.created_at, updated_at=excluded.updated_at, extra_json=excluded.extra_json`);
     for (const c of rows.customers) {
       insCustomer.run({
         id: c.id, syncOpId: (c && c.syncOpId) ? String(c.syncOpId) : '', name: c.name, phone: c.phone || '', address: c.address || '',
         region: c.region || '', notes: c.notes || '', status: c.status || 'active',
         representativeId: c.representativeId || null, openingBalance: moneyOrNull(c.openingBalance),
         openingBalanceDate: c.openingBalanceDate ? String(c.openingBalanceDate).slice(0, 10) : null,
-        createdAt: c.createdAt || saveNow, updatedAt: c.updatedAt || c.createdAt || saveNow
+        createdAt: c.createdAt || saveNow, updatedAt: c.updatedAt || c.createdAt || saveNow,
+        extraJson: extraFor('customers', c)
       });
     }
 
-    const insRep = database.prepare(`INSERT OR REPLACE INTO representatives (id,name,phone,company,region,notes,created_at,updated_at,opening_balance,opening_balance_date)
-      VALUES (@id,@name,@phone,@company,@region,@notes,@createdAt,@updatedAt,@openingBalance,@openingBalanceDate)`);
+    const insRep = database.prepare(`INSERT OR REPLACE INTO representatives (id,name,phone,company,region,notes,created_at,updated_at,opening_balance,opening_balance_date,extra_json)
+      VALUES (@id,@name,@phone,@company,@region,@notes,@createdAt,@updatedAt,@openingBalance,@openingBalanceDate,@extraJson)`);
     for (const r of rows.representatives) {
       insRep.run({
         id: r.id, name: r.name, phone: r.phone || '', company: r.company || '',
         region: r.region || '', notes: r.notes || '', createdAt: r.createdAt || saveNow, updatedAt: r.updatedAt || r.createdAt || saveNow,
-        openingBalance: Number(r.openingBalance) || 0, openingBalanceDate: r.openingBalanceDate || null
+        openingBalance: Number(r.openingBalance) || 0, openingBalanceDate: r.openingBalanceDate || null,
+        extraJson: extraFor('representatives', r)
       });
     }
 
-    const insProduct = database.prepare(`INSERT INTO products (id,sync_op_id,name,trade_name,active_ingredient,concentration,company,unit,purchase_price,sale_price,min_stock,current_stock,category,notes,created_at,updated_at) VALUES (@id,@syncOpId,@name,@tradeName,@activeIngredient,@concentration,@company,@unit,@purchasePrice,@salePrice,@minStock,@currentStock,@category,@notes,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET sync_op_id=excluded.sync_op_id, name=excluded.name, trade_name=excluded.trade_name, active_ingredient=excluded.active_ingredient, concentration=excluded.concentration, company=excluded.company, unit=excluded.unit, purchase_price=excluded.purchase_price, sale_price=excluded.sale_price, min_stock=excluded.min_stock, current_stock=excluded.current_stock, category=excluded.category, notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at`);
+    const insProduct = database.prepare(`INSERT INTO products (id,sync_op_id,name,trade_name,active_ingredient,concentration,company,unit,purchase_price,sale_price,min_stock,current_stock,category,notes,created_at,updated_at,extra_json) VALUES (@id,@syncOpId,@name,@tradeName,@activeIngredient,@concentration,@company,@unit,@purchasePrice,@salePrice,@minStock,@currentStock,@category,@notes,@createdAt,@updatedAt,@extraJson) ON CONFLICT(id) DO UPDATE SET sync_op_id=excluded.sync_op_id, name=excluded.name, trade_name=excluded.trade_name, active_ingredient=excluded.active_ingredient, concentration=excluded.concentration, company=excluded.company, unit=excluded.unit, purchase_price=excluded.purchase_price, sale_price=excluded.sale_price, min_stock=excluded.min_stock, current_stock=excluded.current_stock, category=excluded.category, notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at, extra_json=excluded.extra_json`);
     for (const p of rows.products) {
       insProduct.run({
         id: p.id, syncOpId: (p && p.syncOpId) ? String(p.syncOpId) : '', name: p.name, tradeName: p.tradeName || '', activeIngredient: p.activeIngredient || '',
         concentration: p.concentration || '', company: p.company || '', unit: p.unit || 'عبوة',
         purchasePrice: moneyOrNull(p.purchasePrice), salePrice: moneyOrNull(p.salePrice), minStock: p.minStock || 0,
         currentStock: p.currentStock || 0, category: p.category || 'insecticide', notes: p.notes || '',
-        createdAt: p.createdAt || saveNow, updatedAt: p.updatedAt || p.createdAt || saveNow
+        createdAt: p.createdAt || saveNow, updatedAt: p.updatedAt || p.createdAt || saveNow,
+        extraJson: extraFor('products', p)
       });
     }
 
@@ -4257,8 +4794,12 @@ function saveAllDataInner(data, options = {}) {
 
     // AG-P1-2: كل فاتورة تغيّرت فعلاً، وبماذا خُزّنت. الشاشة تبني سطر التدقيق من هذا لا من حسابها.
     // (المصفوفة معرَّفة قبل المعاملة لتُرجَع مع النتيجة)
-    const insInvoice = database.prepare(`INSERT INTO invoices (id,number,customer_id,customer_name,items_json,subtotal,discount,total,notes,date,created_at,updated_at,printed_at,sync_op_id) VALUES (@id,@number,@customerId,@customerName,@itemsJson,@subtotal,@discount,@total,@notes,@date,@createdAt,@updatedAt,@printedAt,@syncOpId) ON CONFLICT(id) DO UPDATE SET number=excluded.number, customer_id=excluded.customer_id, customer_name=excluded.customer_name, items_json=excluded.items_json, subtotal=excluded.subtotal, discount=excluded.discount, total=excluded.total, notes=excluded.notes, date=excluded.date, created_at=excluded.created_at, updated_at=excluded.updated_at, printed_at=excluded.printed_at, sync_op_id=excluded.sync_op_id`);
+    const insInvoice = database.prepare(`INSERT INTO invoices (id,number,customer_id,customer_name,items_json,subtotal,discount,total,notes,date,created_at,updated_at,printed_at,sync_op_id,extra_json) VALUES (@id,@number,@customerId,@customerName,@itemsJson,@subtotal,@discount,@total,@notes,@date,@createdAt,@updatedAt,@printedAt,@syncOpId,@extraJson) ON CONFLICT(id) DO UPDATE SET number=excluded.number, customer_id=excluded.customer_id, customer_name=excluded.customer_name, items_json=excluded.items_json, subtotal=excluded.subtotal, discount=excluded.discount, total=excluded.total, notes=excluded.notes, date=excluded.date, created_at=excluded.created_at, updated_at=excluded.updated_at, printed_at=excluded.printed_at, sync_op_id=excluded.sync_op_id, extra_json=excluded.extra_json`);
     activeStoredInvoiceItems = storedInvoiceRows;
+    // متوسط ١٩: عبارات مُجهّزة مرة واحدة لا لكل فاتورة، وعدّاد الرقم يُكتب
+    // مرة بأعلى لاحقة في الحفظ كله (كان SELECT+UPDATE لكل فاتورة: 100 ألف).
+    const selInvoiceByNumber = database.prepare('SELECT id, number, customer_name, date, total FROM invoices WHERE number = ?');
+    let maxInvoiceSeqSuffix = 0;
     try {
     for (const inv of invoiceRows) {
       // AG-P2-T7: قيم الحمولة كما وصلت، قبل أي تقييد أو اشتقاق يعدّل الكائن نفسه.
@@ -4324,7 +4865,7 @@ function saveAllDataInner(data, options = {}) {
       // AG-P2-20: داخل معاملة الحفظ — رقم فائت أو مكرر يُصحَّح إلى max+1 من الجدول في اللحظة نفسها.
       {
         const hadNumber = String(inv.number === null || inv.number === undefined ? '' : inv.number);
-        const taken = hadNumber ? database.prepare('SELECT id, number, customer_name, date, total FROM invoices WHERE number = ?').get(hadNumber) : null;
+        const taken = hadNumber ? selInvoiceByNumber.get(hadNumber) : null;
         if (!hadNumber.trim() || (taken && String(taken.id) !== String(inv.id))) {
           const tookNumber = nextInvoiceNumberFromTable(database);
           inv.number = tookNumber;
@@ -4353,17 +4894,13 @@ function saveAllDataInner(data, options = {}) {
         updatedAt: inv.updatedAt || inv.createdAt || saveNow,
         printedAt: String((inv && inv.printedAt) || ''),
         // PC-003ب: الوسم بيتكتب على الصف — الفحص بعده بيقدر يلاقيه بعد إعادة التشغيل
-        syncOpId: String((inv && inv.syncOpId) || '')
+        syncOpId: String((inv && inv.syncOpId) || ''),
+        extraJson: extraFor('invoices', inv)
       });
       // العدّاد يتبع أعلى رقم مخزَّن فعلاً (ولا ينزل): الحفظ المرفوض لا يحرّكه.
       if (!String(inv.number || '').startsWith('MOB-')) {
         const suffix = Number(String(inv.number || '').split('-').pop());
-        if (Number.isFinite(suffix) && suffix > 0) {
-          const curSeq = database.prepare("SELECT value FROM meta WHERE key = 'invoice_seq'").get();
-          if (Number(curSeq && curSeq.value || 0) < suffix) {
-            database.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('invoice_seq', ?)").run(String(suffix));
-          }
-        }
+        if (Number.isFinite(suffix) && suffix > maxInvoiceSeqSuffix) maxInvoiceSeqSuffix = suffix;
       }
       const storedDiscountValue = Number(inv.discount) || 0;
       const sentTotal = Number(inv.total);
@@ -4404,7 +4941,7 @@ function saveAllDataInner(data, options = {}) {
           details: `${inv.number || ''} | ${details}`, timestamp: new Date().toISOString()
         });
         // قطعة استيراد: سطور تدقيق الملف نفسها في القطعة — قصّها عند 500 يضيّعها.
-        if (!streamChunk && rows.auditLogs.length > 500) rows.auditLogs = rows.auditLogs.slice(0, 500);
+        // لا قصّ تدقيق عند 500: الحمولة/الاستيراد حرفي مهما طال السجل.
       }
       const materiallyChanged = !storedInvoice
         || itemsChanged
@@ -4433,26 +4970,34 @@ function saveAllDataInner(data, options = {}) {
     } finally {
       activeStoredInvoiceItems = null;
     }
+    if (maxInvoiceSeqSuffix > 0) {
+      const curSeq = database.prepare("SELECT value FROM meta WHERE key = 'invoice_seq'").get();
+      if (Number(curSeq && curSeq.value || 0) < maxInvoiceSeqSuffix) {
+        database.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('invoice_seq', ?)").run(String(maxInvoiceSeqSuffix));
+      }
+    }
 
-    const insCol = database.prepare(`INSERT INTO collections (id,customer_id,customer_name,amount,invoice_id,date,notes,created_at,sync_op_id) VALUES (@id,@customerId,@customerName,@amount,@invoiceId,@date,@notes,@createdAt,@syncOpId) ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id, customer_name=excluded.customer_name, amount=excluded.amount, invoice_id=excluded.invoice_id, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, sync_op_id=excluded.sync_op_id`);
+    const insCol = database.prepare(`INSERT INTO collections (id,customer_id,customer_name,amount,invoice_id,date,notes,created_at,sync_op_id,extra_json) VALUES (@id,@customerId,@customerName,@amount,@invoiceId,@date,@notes,@createdAt,@syncOpId,@extraJson) ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id, customer_name=excluded.customer_name, amount=excluded.amount, invoice_id=excluded.invoice_id, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, sync_op_id=excluded.sync_op_id, extra_json=excluded.extra_json`);
     for (const c of rows.collections) {
       insCol.run({
         id: c.id, customerId: c.customerId || '', customerName: c.customerName || '', amount: c.amount,
         invoiceId: c.invoiceId || '', date: c.date || saveDate, notes: c.notes || '', createdAt: c.createdAt || saveNow,
-        syncOpId: String((c && c.syncOpId) || '')
+        syncOpId: String((c && c.syncOpId) || ''),
+        extraJson: extraFor('collections', c)
       });
     }
 
-    const insSett = database.prepare(`INSERT INTO customer_settlements (id,customer_id,customer_name,amount,invoice_id,invoice_number,date,notes,created_at,updated_at) VALUES (@id,@customerId,@customerName,@amount,@invoiceId,@invoiceNumber,@date,@notes,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id, customer_name=excluded.customer_name, amount=excluded.amount, invoice_id=excluded.invoice_id, invoice_number=excluded.invoice_number, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at`);
+    const insSett = database.prepare(`INSERT INTO customer_settlements (id,customer_id,customer_name,amount,invoice_id,invoice_number,date,notes,created_at,updated_at,extra_json) VALUES (@id,@customerId,@customerName,@amount,@invoiceId,@invoiceNumber,@date,@notes,@createdAt,@updatedAt,@extraJson) ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id, customer_name=excluded.customer_name, amount=excluded.amount, invoice_id=excluded.invoice_id, invoice_number=excluded.invoice_number, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at, extra_json=excluded.extra_json`);
     for (const st of rows.customerSettlements) {
       insSett.run({
         id: st.id, customerId: st.customerId || '', customerName: st.customerName || '', amount: st.amount,
         invoiceId: st.invoiceId || '', invoiceNumber: st.invoiceNumber || '',
-        date: st.date || saveDate, notes: st.notes || '', createdAt: st.createdAt || saveNow, updatedAt: st.updatedAt || ''
+        date: st.date || saveDate, notes: st.notes || '', createdAt: st.createdAt || saveNow, updatedAt: st.updatedAt || '',
+        extraJson: extraFor('customerSettlements', st)
       });
     }
 
-    const insRet = database.prepare(`INSERT INTO returns (id,invoice_id,customer_id,customer_name,items_json,total,total_cost,cost_unknown,refund_amount,discount,date,notes,created_at,sync_op_id) VALUES (@id,@invoiceId,@customerId,@customerName,@itemsJson,@total,@totalCost,@costUnknown,@refundAmount,@discount,@date,@notes,@createdAt,@syncOpId) ON CONFLICT(id) DO UPDATE SET invoice_id=excluded.invoice_id, customer_id=excluded.customer_id, customer_name=excluded.customer_name, items_json=excluded.items_json, total=excluded.total, total_cost=excluded.total_cost, cost_unknown=excluded.cost_unknown, refund_amount=excluded.refund_amount, discount=excluded.discount, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, sync_op_id=excluded.sync_op_id`);
+    const insRet = database.prepare(`INSERT INTO returns (id,invoice_id,customer_id,customer_name,items_json,total,total_cost,cost_unknown,refund_amount,discount,date,notes,created_at,sync_op_id,extra_json) VALUES (@id,@invoiceId,@customerId,@customerName,@itemsJson,@total,@totalCost,@costUnknown,@refundAmount,@discount,@date,@notes,@createdAt,@syncOpId,@extraJson) ON CONFLICT(id) DO UPDATE SET invoice_id=excluded.invoice_id, customer_id=excluded.customer_id, customer_name=excluded.customer_name, items_json=excluded.items_json, total=excluded.total, total_cost=excluded.total_cost, cost_unknown=excluded.cost_unknown, refund_amount=excluded.refund_amount, discount=excluded.discount, date=excluded.date, notes=excluded.notes, created_at=excluded.created_at, sync_op_id=excluded.sync_op_id, extra_json=excluded.extra_json`);
     for (const r of rows.returns) {
       insRet.run({
         id: r.id, invoiceId: r.invoiceId || '', customerId: r.customerId || '', customerName: r.customerName || '',
@@ -4462,7 +5007,8 @@ function saveAllDataInner(data, options = {}) {
         totalCost: returnCostIsUnknown(r) ? 0 : (r.totalCost || 0),
         costUnknown: returnCostIsUnknown(r) ? 1 : null,
         refundAmount: moneyOrNull(r.refundAmount), discount: moneyOrNull(r.discount) || 0, date: r.date || saveDate, notes: r.notes || '', createdAt: r.createdAt || saveNow,
-        syncOpId: String((r && r.syncOpId) || '')
+        syncOpId: String((r && r.syncOpId) || ''),
+        extraJson: extraFor('returns', r)
       });
       // قرار ١٤ ديسمبر: الحالة من الأعمدة (مش من نص الملاحظات).
       try {
@@ -4483,44 +5029,48 @@ function saveAllDataInner(data, options = {}) {
       } catch { /* عمود قديم مش موجود؟ الترحيل بيضيفه */ }
     }
 
-    const insRec = database.prepare(`INSERT OR REPLACE INTO stock_receipts (id,representative_id,representative_name,items_json,total_value,paid_amount,date,notes,created_at)
-      VALUES (@id,@representativeId,@representativeName,@itemsJson,@totalValue,@paidAmount,@date,@notes,@createdAt)`);
+    const insRec = database.prepare(`INSERT OR REPLACE INTO stock_receipts (id,representative_id,representative_name,items_json,total_value,paid_amount,date,notes,created_at,extra_json)
+      VALUES (@id,@representativeId,@representativeName,@itemsJson,@totalValue,@paidAmount,@date,@notes,@createdAt,@extraJson)`);
     for (const s of rows.stockReceipts) {
       insRec.run({
         // tip25-د8: ملف قديم كُتب قبل وجود الحقل: غيابه حقيقة عن الملف لا خطأ — يُحمل «بلا مندوب»
         id: s.id, representativeId: repLink(s.representativeId), representativeName: repLink(s.representativeName),
         itemsJson: itemsJsonFor('stockReceipts', s.id, s.items, `فاتورة الاستلام — ${s.date || ''} — المعرّف ${s.id}`), totalValue: s.totalValue === undefined ? null : s.totalValue, paidAmount: s.paidAmount === undefined ? null : s.paidAmount,
-        date: s.date || saveDate, notes: s.notes || '', createdAt: s.createdAt || saveNow
+        date: s.date || saveDate, notes: s.notes || '', createdAt: s.createdAt || saveNow,
+        extraJson: extraFor('stockReceipts', s)
       });
     }
 
     // AG-P3-02: حفظ paid_amount لمرتجعات المندوبين
-    const insRepRet = database.prepare(`INSERT OR REPLACE INTO representative_returns (id,representative_id,representative_name,items_json,total_value,paid_amount,date,notes,created_at)
-      VALUES (@id,@representativeId,@representativeName,@itemsJson,@totalValue,@paidAmount,@date,@notes,@createdAt)`);
+    const insRepRet = database.prepare(`INSERT OR REPLACE INTO representative_returns (id,representative_id,representative_name,items_json,total_value,paid_amount,date,notes,created_at,extra_json)
+      VALUES (@id,@representativeId,@representativeName,@itemsJson,@totalValue,@paidAmount,@date,@notes,@createdAt,@extraJson)`);
     for (const r of rows.representativeReturns) {
       insRepRet.run({
         id: r.id, representativeId: repLink(r.representativeId), representativeName: repLink(r.representativeName),
         itemsJson: itemsJsonFor('representativeReturns', r.id, r.items, `مرتجع المندوب — ${r.date || ''} — المعرّف ${r.id}`), totalValue: r.totalValue === undefined ? null : r.totalValue, paidAmount: r.paidAmount === undefined ? null : r.paidAmount,
-        date: r.date || saveDate, notes: r.notes || '', createdAt: r.createdAt || saveNow
+        date: r.date || saveDate, notes: r.notes || '', createdAt: r.createdAt || saveNow,
+        extraJson: extraFor('representativeReturns', r)
       });
     }
 
-    const insPay = database.prepare(`INSERT OR REPLACE INTO payments (id,representative_id,representative_name,amount,stock_receipt_id,date,notes,created_at)
-      VALUES (@id,@representativeId,@representativeName,@amount,@stockReceiptId,@date,@notes,@createdAt)`);
+    const insPay = database.prepare(`INSERT OR REPLACE INTO payments (id,representative_id,representative_name,amount,stock_receipt_id,date,notes,created_at,extra_json)
+      VALUES (@id,@representativeId,@representativeName,@amount,@stockReceiptId,@date,@notes,@createdAt,@extraJson)`);
     for (const p of rows.payments) {
       insPay.run({
         id: p.id, representativeId: repLink(p.representativeId), representativeName: repLink(p.representativeName),
-        amount: p.amount, stockReceiptId: p.stockReceiptId || '', date: p.date || saveDate, notes: p.notes || '', createdAt: p.createdAt || saveNow
+        amount: p.amount, stockReceiptId: p.stockReceiptId || '', date: p.date || saveDate, notes: p.notes || '', createdAt: p.createdAt || saveNow,
+        extraJson: extraFor('payments', p)
       });
     }
 
     try {
-      const insExp = database.prepare(`INSERT INTO expenses (id,category,amount,date,notes,representative_id,representative_name,created_at,updated_at) VALUES (@id,@category,@amount,@date,@notes,@representativeId,@representativeName,@createdAt,@updatedAt) ON CONFLICT(id) DO UPDATE SET category=excluded.category, amount=excluded.amount, date=excluded.date, notes=excluded.notes, representative_id=excluded.representative_id, representative_name=excluded.representative_name, created_at=excluded.created_at, updated_at=excluded.updated_at`);
+      const insExp = database.prepare(`INSERT INTO expenses (id,category,amount,date,notes,representative_id,representative_name,created_at,updated_at,extra_json) VALUES (@id,@category,@amount,@date,@notes,@representativeId,@representativeName,@createdAt,@updatedAt,@extraJson) ON CONFLICT(id) DO UPDATE SET category=excluded.category, amount=excluded.amount, date=excluded.date, notes=excluded.notes, representative_id=excluded.representative_id, representative_name=excluded.representative_name, created_at=excluded.created_at, updated_at=excluded.updated_at, extra_json=excluded.extra_json`);
       for (const e of rows.expenses) {
         insExp.run({
           id: e.id, category: e.category || 'أخرى', amount: e.amount, date: e.date || saveDate,
           notes: e.notes || '', representativeId: e.representativeId || '', representativeName: e.representativeName || '',
-          createdAt: e.createdAt || saveNow, updatedAt: e.updatedAt || ''
+          createdAt: e.createdAt || saveNow, updatedAt: e.updatedAt || '',
+          extraJson: extraFor('expenses', e)
         });
       }
     } catch (e) {
@@ -4549,7 +5099,37 @@ function saveAllDataInner(data, options = {}) {
         ...(rows.representativeReturns || []).map(r => String(r.id)),
         ...(rows.openingInventoryDocs || []).map(d => String(d.id))
       ]);
-      if (!deltaSave && liveRefs.size > 0) {
+      // مرتجع عميل/مندوب معدَّل يستبدل حركاته كلها (المتجر يفلتر القديمة
+      // ويضيف الجديدة). الحفظ التفاضلي كان يستثني الحركات من الحذف فتبقى
+      // القديمة والجديدة معًا. القاعدة هنا في القاعدة نفسها، لا في الشاشة
+      // وحدها: مستند استبدال وصلت حركاته الجديدة في هذا الحفظ ⇒ كل حركة
+      // مخزَّنة له ليست في الوارد تُحذف، ولو أقدم من نافذة التحميل.
+      // مرتجع عميل محذوف تفاضليًا ⇒ حركاته تُحذف معه. مرتجع مندوب محذوف
+      // يبقى دفتره (حركة إلغاء عكسية)، والفاتورة/الاستلام دفتر عكسي كذلك.
+      const incomingMoveRefs = new Set((rows.stockMovements || []).map(m => String(m.reference || '')));
+      const replacementRefs = new Set();
+      if (!streamChunk && !importFileWins) {
+        for (const r of rows.returns || []) {
+          if (incomingMoveRefs.has(String(r.id)) || r.cancelled === true) replacementRefs.add(String(r.id));
+        }
+        for (const r of rows.representativeReturns || []) {
+          if (incomingMoveRefs.has(String(r.id))) replacementRefs.add(String(r.id));
+        }
+        if (deltaSave) {
+          const delIds = (options && options.__deltaDeleteIds) || {};
+          for (const id of delIds.returns || []) replacementRefs.add(String(id));
+        }
+      }
+      if (deltaSave && !streamChunk) {
+        if (replacementRefs.size > 0) {
+          const delMove = database.prepare('DELETE FROM stock_movements WHERE id = ?');
+          for (const row of database.prepare('SELECT id, reference FROM stock_movements').all()) {
+            const ref = String(row.reference || '');
+            if (!ref || incomingMoveIds.has(String(row.id))) continue;
+            if (replacementRefs.has(ref)) delMove.run(row.id);
+          }
+        }
+      } else if (!deltaSave && liveRefs.size > 0) {
         const loadedWindowIds = new Set(
           database.prepare(`SELECT id FROM stock_movements ORDER BY date DESC, rowid DESC LIMIT ${STOCK_MOVEMENT_LOAD_LIMIT}`)
             .all().map((r) => String(r.id))
@@ -4559,7 +5139,7 @@ function saveAllDataInner(data, options = {}) {
           const ref = String(row.reference || '');
           if (!ref || incomingMoveIds.has(String(row.id))) continue;
           if (!liveRefs.has(ref)) continue;
-          if (loadedWindowIds.has(String(row.id))) delMove.run(row.id);
+          if (loadedWindowIds.has(String(row.id)) || replacementRefs.has(ref)) delMove.run(row.id);
           else stockMovementsPreservedBeyondWindow++;
         }
       }
@@ -4567,17 +5147,19 @@ function saveAllDataInner(data, options = {}) {
       throw new Error('تعذّر تنظيف حركات المخزون — لم يُحفظ شيء: ' + String(e && e.message || e));
     }
     const insMov = database.prepare(importFileWins
-      ? `INSERT INTO stock_movements (id,product_id,product_name,type,quantity,reference,date,notes)
-        VALUES (@id,@productId,@productName,@type,@quantity,@reference,@date,@notes)
+      ? `INSERT INTO stock_movements (id,product_id,product_name,type,quantity,reference,date,notes,extra_json)
+        VALUES (@id,@productId,@productName,@type,@quantity,@reference,@date,@notes,@extraJson)
         ON CONFLICT(id) DO UPDATE SET product_id=excluded.product_id, product_name=excluded.product_name,
           type=excluded.type, quantity=excluded.quantity, reference=excluded.reference,
-          date=excluded.date, notes=excluded.notes`
-      : `INSERT OR IGNORE INTO stock_movements (id,product_id,product_name,type,quantity,reference,date,notes)
-        VALUES (@id,@productId,@productName,@type,@quantity,@reference,@date,@notes)`);
+          date=excluded.date, notes=excluded.notes, extra_json=excluded.extra_json`
+      : `INSERT INTO stock_movements (id,product_id,product_name,type,quantity,reference,date,notes,extra_json)
+        VALUES (@id,@productId,@productName,@type,@quantity,@reference,@date,@notes,@extraJson)
+        ON CONFLICT(id) DO UPDATE SET extra_json=excluded.extra_json`);
     for (const m of rows.stockMovements) {
       insMov.run({
         id: m.id, productId: m.productId || '', productName: m.productName || '', type: m.type || '',
-        quantity: m.quantity, reference: m.reference || '', date: m.date, notes: m.notes || ''
+        quantity: m.quantity, reference: m.reference || '', date: m.date, notes: m.notes || '',
+        extraJson: extraFor('stockMovements', m)
       });
     }
 
@@ -4612,10 +5194,12 @@ function saveAllDataInner(data, options = {}) {
     // Absent logo (delta payload strips it) means "unchanged", never wipe. Explicit '' clears.
     const storedLogo = (() => { try { return database.prepare('SELECT logo FROM settings WHERE id = 1').get()?.logo || ''; } catch { return ''; } })();
     const logoForWrite = s.logo === undefined || s.logo === null ? storedLogo : s.logo;
-    const settingsOnly = () => database.prepare(`UPDATE settings SET name=@name, phone=@phone, address=@address, logo=@logo, currency=@currency, invoice_paper_size=@paperSize WHERE id=1`)
-      .run({ name: s.name || '', phone: s.phone || '', address: s.address || '', logo: logoForWrite, currency: s.currency || 'ج.م', paperSize: paperSizeForWrite });
-    const settingsWithPassword = (hash) => database.prepare(`UPDATE settings SET name=@name, phone=@phone, address=@address, logo=@logo, currency=@currency, profit_password=@profitPassword, invoice_paper_size=@paperSize WHERE id=1`)
-      .run({ name: s.name || '', phone: s.phone || '', address: s.address || '', logo: logoForWrite, currency: s.currency || 'ج.م', profitPassword: hash, paperSize: paperSizeForWrite });
+    const existingExtra = parseSettingsExtra((() => { try { return database.prepare('SELECT extra_json FROM settings WHERE id = 1').get(); } catch { return null; } })());
+    const extraJsonForWrite = JSON.stringify(settingsExtraForWrite(s, existingExtra));
+    const settingsOnly = () => database.prepare(`UPDATE settings SET name=@name, phone=@phone, address=@address, logo=@logo, currency=@currency, invoice_paper_size=@paperSize, extra_json=@extraJson WHERE id=1`)
+      .run({ name: s.name || '', phone: s.phone || '', address: s.address || '', logo: logoForWrite, currency: s.currency || 'ج.م', paperSize: paperSizeForWrite, extraJson: extraJsonForWrite });
+    const settingsWithPassword = (hash) => database.prepare(`UPDATE settings SET name=@name, phone=@phone, address=@address, logo=@logo, currency=@currency, profit_password=@profitPassword, invoice_paper_size=@paperSize, extra_json=@extraJson WHERE id=1`)
+      .run({ name: s.name || '', phone: s.phone || '', address: s.address || '', logo: logoForWrite, currency: s.currency || 'ج.م', profitPassword: hash, paperSize: paperSizeForWrite, extraJson: extraJsonForWrite });
     if (keepTables.includes('settings')) {
       // A4: الملف بلا إعدادات — الهوية والشعار وكلمة السر ومقاس الورق الحاليون
       // يفضلون كما هم؛ لا كتابة إعدادات أصلًا في هذا الحفظ.
@@ -4698,11 +5282,26 @@ function saveAllDataInner(data, options = {}) {
     // علامة أعلى ساعة بتتكتب هنا بس (حكم 13:58): مسار القراءة ما بيكتبش على القرص.
     persistTrialHighWater(database);
 
-    const insLayer = database.prepare(`INSERT OR REPLACE INTO inventory_layers (id,product_id,quantity,unit_cost,cost_unknown,receipt_id,date,available_from,seq,created_at)
-      VALUES (@id,@productId,@quantity,@unitCost,@costUnknown,@receiptId,@date,@availableFrom,@seq,@createdAt)`);
-    // XLSX33-27: الصالح الفريد يُحفظ حرفيًا، والغائب/المكرر وحده يُرقَّم
-    // بين جاريه (resolveLayerSeqs) — لا إعادة ترقيم للكل.
-    const resolvedLayerSeqs = resolveLayerSeqs(rows.inventoryLayers.map((l) => l && l.seq));
+    const insLayer = database.prepare(`INSERT OR REPLACE INTO inventory_layers (id,product_id,quantity,unit_cost,cost_unknown,receipt_id,date,available_from,seq,created_at,extra_json)
+      VALUES (@id,@productId,@quantity,@unitCost,@costUnknown,@receiptId,@date,@availableFrom,@seq,@createdAt,@extraJson)`);
+    // متوسط ٢٤: الحسم لكل صنف وحده؛ التفاضلي يحجز seq طبقات القاعدة
+    // الباقية خارج الحمولة حتى لا تصطدم طبقة واردة بطبقة لم تُرسل.
+    const reservedLayerSeqs = new Map();
+    if (deltaSave && !streamChunk && rows.inventoryLayers.length) {
+      try {
+        const payloadLayerIds = new Set(rows.inventoryLayers.map((l) => String(l && l.id)));
+        for (const r of database.prepare('SELECT id, product_id, seq FROM inventory_layers').all()) {
+          if (payloadLayerIds.has(String(r.id))) continue;
+          const k = String(r.product_id == null ? '' : r.product_id);
+          if (!reservedLayerSeqs.has(k)) reservedLayerSeqs.set(k, []);
+          reservedLayerSeqs.get(k).push(r.seq);
+        }
+      } catch { /* جدول غائب: لا حجز */ }
+    }
+    const resolvedLayerSeqs = resolveLayerSeqs(
+      rows.inventoryLayers.map((l) => l && l.seq),
+      rows.inventoryLayers.map((l) => l && l.productId),
+      reservedLayerSeqs);
     let layerSeqIdx = 0;
     for (const l of rows.inventoryLayers) {
       const resolvedSeq = resolvedLayerSeqs[layerSeqIdx++];
@@ -4713,11 +5312,14 @@ function saveAllDataInner(data, options = {}) {
         // العمود unit_cost لا يقبل null، فالقيمة تُكتب 0 والحقيقة في cost_unknown.
         unitCost: layerCostIsUnknown(l) && String(l.productId || '').trim() ? 0 : (Number(l.unitCost) || 0),
         // 1 لما التكلفة غير معروفة، وNULL (غائب) لما تكون معروفة
-        costUnknown: layerCostIsUnknown(l) ? 1 : null,
+        // متوسط ١٤: صفر صريح معروف يُحفظ cost_unknown=0 فيرجع بدليله.
+        costUnknown: layerCostIsUnknown(l) ? 1
+          : (Number(l.unitCost) === 0 && (l.costKnownZero === true || l.costUnknown === false) ? 0 : null),
         receiptId: l.receiptId, date: l.date,
         availableFrom: (typeof l.availableFrom === 'string' && l.availableFrom.trim()) ? l.availableFrom.trim().slice(0, 10) : null,
         seq: resolvedSeq,
-        createdAt: l.createdAt || saveNow
+        createdAt: l.createdAt || saveNow,
+        extraJson: extraFor('inventoryLayers', l)
       });
     }
 
@@ -4765,7 +5367,6 @@ function saveAllDataInner(data, options = {}) {
         timestamp: new Date().toISOString()
       };
       rows.auditLogs.unshift(auditRowForResult);
-      if (rows.auditLogs.length > 500) rows.auditLogs = rows.auditLogs.slice(0, 500);
       }
     }
 
@@ -4784,16 +5385,16 @@ function saveAllDataInner(data, options = {}) {
         timestamp: new Date().toISOString()
       };
       rows.auditLogs.unshift(generatedAudit);
-      if (!streamChunk && rows.auditLogs.length > 500) rows.auditLogs = rows.auditLogs.slice(0, 500);
       auditRowForResult = generatedAudit;
     }
     const insAudit = database.prepare(importFileWins
-      ? `INSERT INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES (@id,@action,@entity,@entityId,@details,@timestamp)
+      ? `INSERT INTO audit_logs (id,action,entity,entity_id,details,timestamp,extra_json) VALUES (@id,@action,@entity,@entityId,@details,@timestamp,@extraJson)
         ON CONFLICT(id) DO UPDATE SET action=excluded.action, entity=excluded.entity,
-          entity_id=excluded.entity_id, details=excluded.details, timestamp=excluded.timestamp`
-      : `INSERT OR IGNORE INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES (@id,@action,@entity,@entityId,@details,@timestamp)`);
+          entity_id=excluded.entity_id, details=excluded.details, timestamp=excluded.timestamp, extra_json=excluded.extra_json`
+      : `INSERT INTO audit_logs (id,action,entity,entity_id,details,timestamp,extra_json) VALUES (@id,@action,@entity,@entityId,@details,@timestamp,@extraJson)
+        ON CONFLICT(id) DO UPDATE SET extra_json=excluded.extra_json`);
     for (const a of rows.auditLogs) {
-      insAudit.run({ id: a.id, action: a.action, entity: a.entity, entityId: a.entityId || '', details: a.details || '', timestamp: a.timestamp });
+      insAudit.run({ id: a.id, action: a.action, entity: a.entity, entityId: a.entityId || '', details: a.details || '', timestamp: a.timestamp, extraJson: extraFor('auditLogs', a) });
     }
     // م11 (شرط الرابعة ٢): كل صف بيتشال من الحفظ ليه سطر تدقيق بوصف حقيقي.
     for (const r of removalAudit) {
@@ -4803,13 +5404,14 @@ function saveAllDataInner(data, options = {}) {
         entity: r.table === 'products' ? 'product' : 'customer',
         entityId: r.id,
         details: r.details,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
+        extraJson: ''
       });
     }
 
     const insOpeningDoc = database.prepare(`INSERT OR REPLACE INTO opening_inventory_docs
-      (id,doc_number,opening_date,created_at,updated_at,approved_at,created_by,approved_by,status,entry_mode,groups_json,items_json,item_count,total_quantity,total_valued_amount,unknown_cost_count,notes)
-      VALUES (@id,@docNumber,@openingDate,@createdAt,@updatedAt,@approvedAt,@createdBy,@approvedBy,@status,@entryMode,@groupsJson,@itemsJson,@itemCount,@totalQuantity,@totalValuedAmount,@unknownCostCount,@notes)`);
+      (id,doc_number,opening_date,created_at,updated_at,approved_at,created_by,approved_by,status,entry_mode,groups_json,items_json,item_count,total_quantity,total_valued_amount,unknown_cost_count,notes,extra_json)
+      VALUES (@id,@docNumber,@openingDate,@createdAt,@updatedAt,@approvedAt,@createdBy,@approvedBy,@status,@entryMode,@groupsJson,@itemsJson,@itemCount,@totalQuantity,@totalValuedAmount,@unknownCostCount,@notes,@extraJson)`);
     for (const d of rows.openingInventoryDocs) {
       insOpeningDoc.run({
         id: d.id,
@@ -4820,7 +5422,7 @@ function saveAllDataInner(data, options = {}) {
         approvedAt: d.approvedAt || null,
         createdBy: d.createdBy || '',
         approvedBy: d.approvedBy || '',
-        status: d.status || 'draft',
+        status: d.status || 'approved', // منخفض ٣٢: نفس تعريف الاعتماد الواحد
         entryMode: d.entryMode || 'manual',
         groupsJson: itemsJsonFor('openingGroups', d.id, d.groups, `مجموعات أول المدة — ${d.docNumber || '—'} — المعرّف ${d.id}`),
         itemsJson: itemsJsonFor('openingInventoryDocs', d.id, d.items, `مستند أول المدة — ${d.docNumber || '—'} — المعرّف ${d.id}`),
@@ -4828,13 +5430,14 @@ function saveAllDataInner(data, options = {}) {
         totalQuantity: d.totalQuantity || 0,
         totalValuedAmount: d.totalValuedAmount || 0,
         unknownCostCount: d.unknownCostCount || 0,
-        notes: d.notes || ''
+        notes: d.notes || '',
+        extraJson: extraFor('openingInventoryDocs', d)
       });
     }
 
     const insOpeningAdj = database.prepare(`INSERT OR REPLACE INTO opening_inventory_adjustments
-      (id,doc_id,doc_number,adjustment_type,reason,adjusted_by,date,created_at,items_json,notes)
-      VALUES (@id,@docId,@docNumber,@adjustmentType,@reason,@adjustedBy,@date,@createdAt,@itemsJson,@notes)`);
+      (id,doc_id,doc_number,adjustment_type,reason,adjusted_by,date,created_at,items_json,notes,extra_json)
+      VALUES (@id,@docId,@docNumber,@adjustmentType,@reason,@adjustedBy,@date,@createdAt,@itemsJson,@notes,@extraJson)`);
     for (const adj of rows.openingInventoryAdjustments) {
       insOpeningAdj.run({
         id: adj.id,
@@ -4846,7 +5449,8 @@ function saveAllDataInner(data, options = {}) {
         date: adj.date,
         createdAt: adj.createdAt,
         itemsJson: itemsJsonFor('openingInventoryAdjustments', adj.id, adj.items, `تسوية أول المدة — ${adj.docNumber || '—'} — المعرّف ${adj.id}`),
-        notes: adj.notes || ''
+        notes: adj.notes || '',
+        extraJson: extraFor('openingInventoryAdjustments', adj)
       });
     }
     // Delta deletes run inside this same transaction as the upserts: either both
@@ -4862,6 +5466,10 @@ function saveAllDataInner(data, options = {}) {
         'expenses','inventoryLayers','openingInventoryAdjustments','openingInventoryDocs','stockMovements','auditLogs',
         'customers','representatives','products'];
       for (const t of order) {
+        // التدقيق append-only ويُحمَّل بنافذة مقصوصة: غياب صف قديم من
+        // الشاشة ليس حذفًا — لا حذف تفاضلي له أبدًا. حركات المخزون حذفها
+        // الصريح مُتحقق منه في saveDeltaData (مستند ملموس في نفس الحفظ).
+        if (t === 'auditLogs') continue;
         const ids = Array.isArray(options.__deltaDeleteIds[t]) ? options.__deltaDeleteIds[t].map(String) : [];
         if (!ids.length || !DELTA_SQL[t]) continue;
         const del = database.prepare(`DELETE FROM ${DELTA_SQL[t]} WHERE id = ?`);
@@ -4874,6 +5482,9 @@ function saveAllDataInner(data, options = {}) {
         if (n) deltaDeletedCounts[t] = n;
       }
     }
+    // أقسام مستقبلية/إضافات ترخيص وواجهة: داخل نفس المعاملة، فلا نجاح
+    // بيانات بلا محفوظها ولا محفوظ بلا بياناته.
+    applyPreservedFromPayload(database, data, options);
     // R-023: رقم المراجعة وسجل العمليات المطبقة داخل نفس معاملة الحفظ — فشل/قتل في المنتصف
     // لا يترك بيانات بلا مراجعة ولا مراجعة بلا بيانات.
     writeRevisionInTx = bumpWriteRevision(database, data && data.__writerId);
@@ -4892,7 +5503,7 @@ function saveAllDataInner(data, options = {}) {
   else database.transaction(txBody)();
   // الدمج النهائي مرة واحدة قبل الختم تحت (كان مرتين في كل حفظ).
 
-  const warnings = [...validationWarnings];
+  const warnings = [...validationWarnings, ...futureWarningsAtSave];
   // U05: فجوة تحصيل بلا فاتورة تُسمّى في الحفظ الكامل كما في التفاضلي والشاشة.
   if (!streamChunk) {
     try {
@@ -5149,6 +5760,44 @@ function saveDeltaData(payload, options = {}) {
           error: 'لم يُحفظ شيء — صفّان في ' + (TABLE_SHOP_LABELS[t] || t) + ' يحملان المعرّف نفسه في حفظ واحد. احذف الصف المكرر ثم أعد المحاولة.' };
       }
       seen.add(id);
+    }
+  }
+  // حذف حركة مخزون صريح (تعديل/حذف مرتجع يستبدل حركاته): لا يُقبل إلا
+  // لحركة مستندها ملموس في نفس الحفظ (معدَّل أو محذوف). حذف حركة مستند
+  // غير ملموس = مسح دفتر بلا سبب مسمّى — يُرفض كله قبل أي كتابة.
+  if ((deleteIds.stockMovements || []).length) {
+    const touchedRefs = new Set();
+    for (const t of ['returns', 'representativeReturns', 'stockReceipts', 'openingInventoryDocs']) {
+      for (const r of tables[t] || []) if (r && r.id) touchedRefs.add(String(r.id));
+      for (const id of deleteIds[t] || []) touchedRefs.add(String(id));
+    }
+    for (const inv of tables.invoices || []) if (inv && inv.number) touchedRefs.add(String(inv.number));
+    for (let i = 0; i < (deleteIds.invoices || []).length; i += 400) {
+      const chunk = deleteIds.invoices.slice(i, i + 400);
+      if (!chunk.length) continue;
+      try {
+        for (const r of database.prepare(`SELECT number FROM invoices WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) {
+          if (r && r.number) touchedRefs.add(String(r.number));
+        }
+      } catch { /* جدول قديم */ }
+    }
+    const badRefs = [];
+    const moveIds = deleteIds.stockMovements;
+    for (let i = 0; i < moveIds.length; i += 400) {
+      const chunk = moveIds.slice(i, i + 400);
+      let storedMoves = [];
+      try {
+        storedMoves = database.prepare(`SELECT id, reference FROM stock_movements WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk);
+      } catch { storedMoves = []; }
+      for (const m of storedMoves) {
+        const ref = String((m && m.reference) || '');
+        if (!ref || !touchedRefs.has(ref)) badRefs.push(ref || String(m.id));
+      }
+    }
+    if (badRefs.length) {
+      return { success: false, retryable: false,
+        error: 'لم يُحفظ شيء — الحفظ طلب حذف ' + badRefs.length + ' حركة مخزون مستندها مش معدَّل ولا محذوف في نفس الحفظ (مرجع: ' +
+          [...new Set(badRefs)].slice(0, 5).join('، ') + '). حركات المخزون ما بتتمسحش إلا مع تعديل أو حذف مستندها.' };
     }
   }
   // حذف واسع: نفس عتبات الحفظ الكامل، بعدد المحذوف صراحة مقابل المخزَّن.
@@ -5777,6 +6426,13 @@ async function clearAllDataVerified(password, opts = {}) {
       DELETE FROM opening_inventory_docs; DELETE FROM opening_inventory_adjustments;
       DELETE FROM audit_logs;
     `);
+    // أقسام مستقبلية محفوظة وتفضيلات واجهة محفوظة بيانات محل فتُمسح؛
+    // إضافات الترخيص وحدها تبقى مع التفعيل كما يبقى التفعيل نفسه.
+    try {
+      ensurePreservedUnknownTable(database);
+      database.prepare('DELETE FROM preserved_unknown_sections WHERE section <> ?')
+        .run(PRESERVED_LICENSE_SECTION);
+    } catch { /* قاعدة قديمة بلا جدول محفوظ */ }
     for (const t of ['sync_ops', 'sync_conflicts', 'sync_devices', 'sync_pair_codes', 'sync_op_rejections', 'sync_applied_ops']) {
       try { database.exec(`DELETE FROM ${t}`); } catch { /* قديمة */ }
     }
@@ -5791,7 +6447,7 @@ async function clearAllDataVerified(password, opts = {}) {
     // A10: «كل البيانات» تشمل هوية المحل — الاسم/التليفون/العنوان/الشعار/
     // كلمة سر الأرباح/مقاس الورق يتصفّروا. صف الترخيص وبداية التجربة بس يفضلوا.
     try {
-      database.exec("UPDATE settings SET name = '', phone = '', address = '', logo = '', currency = 'ج.م', profit_password = '', invoice_paper_size = '' WHERE id = 1");
+      database.exec("UPDATE settings SET name = '', phone = '', address = '', logo = '', currency = 'ج.م', profit_password = '', invoice_paper_size = '', extra_json = '' WHERE id = 1");
     } catch { /* عمود قديم */ }
     try {
       writeMetaValue(database, 'shop_generation', String(Number(readMetaValue(database, 'shop_generation') || 0) + 1));
@@ -6030,121 +6686,2081 @@ const SANITIZED_STRIP_KEYS = new Set([
   'profit_dev_code_used_dates','profit_dev_token_used_nonces','db_seal','seal_anchor',
   'licenseCode','license_code','hwFingerprint','hw_fingerprint','machineId','machine_id',
   'machineIdHash','machine_id_hash','lastSeenAt','last_seen_at','profitPassword','profit_password',
-  'settingsPasswordHash','autoBackupPasswordEnc','password','passwordHash','token','tokens',
-  'syncToken','pairCode','pair_code','secret','secrets','privateKey','apiKey','authToken','inviteCode','invite_code','deviceId','device_id',
+  'settingsPasswordHash','autoBackupPasswordEnc','password','passwordHash','pwd','token','tokens',
+  'syncToken','pairCode','pair_code','secret','secrets','privateKey','apiKey','apiKeys', 'api_keys', 'passwords', 'passwds',
+  'passphrases', 'purchasePrices', 'purchase_prices', 'purchasingPrice',
+  'purchasing_price', 'buyPrice', 'buy_price', 'buyingPrice',
+  'buying_price', 'purchaseCost', 'purchase_cost', 'authToken','inviteCode','invite_code','deviceId','device_id',
   'databaseTables','uiPreferences','backupConfig','stock_ledger','sync_ops','sync_devices',
-  'sync_pair_codes','sync_conflicts','sync_applied_ops','sync_op_rejections'
+  'sync_pair_codes','sync_conflicts','sync_applied_ops','sync_op_rejections','passcode','passcodes',
+  'passkey','passkeys','purchaseValue','purchaseValues',
+  'purchaseAmount','purchaseAmounts','supplierPrice','supplierPrices',
+  'wholesalePrice','wholesalePrices','vendorPrice','vendorPrices',
+  'machineFingerprint','machineFingerprints','deviceFingerprint',
+  'deviceFingerprints','fingerprint','fingerprints',
+  'margin','margins','markup','markups','earning','earnings','gain','gains',
+  'profitability','dealerPrice','dealerPrices','tradePrice','tradePrices',
+  'distributorPrice','distributorPrices','factoryPrice','factoryPrices',
+  'importPrice','importPrices','purchaseRate','purchaseRates','buyingRate',
+  'supplierRate','wholesaleRate','dealerRate','tradeRate','distributorRate',
+  'factoryRate','importRate','marginRate','profitRate','costRate',
+  'myprofit','myProfit','xprofit','xProfit','profitsx','profitx',
+  'income','incomes','netIncome','grossIncome','cogs','roi',
+  'returnOnInvestment', 'surplus', 'surpluses', 'bottomLine',
+  'bottomLines', 'markOn', 'markOns', 'yieldRate', 'yieldRates',
+  'commissionRate', 'commissionRates',
+  'commission', 'commissions', 'payout', 'payouts',
+  'dividend', 'dividends', 'ebitda', 'bonus', 'bonuses',
+  'salary', 'salaries', 'takeHome', 'netPay', 'grossPay'
 ]);
-// D2: سطر التدقيق نص حر يحمل سعر الشراء/التكلفة/الربح/الأسرار بصيغة productAudit
-// («سعر الشراء: {"old":..,"new":..}») — نزع الحقول بالمفتاح لا يمسّه. المنقّح يحجب
-// القيمة بعد كل عنوان تكلفة/ربح/سر، والكامل يحتفظ بها حرفيًا.
-function redactSanitizedAuditDetails(text){
-  let out = String(text == null ? '' : text);
-  out = out.replace(/(enc1:[A-Za-z0-9+/=.]+|scrypt:[0-9a-fA-F:]+)/g, '[محذوف]');
-  const label = '(?:سعر الشراء|سعر التكلفة|تكلفة الوحدة|تكلفة المبيعات|التكلفة المعروفة|التكلفة|فرق تكلفة[^:|]*|صافي الربح[^:|]*|الربح المعروف|الربح|كود التفعيل|كلمة سر[^:|]*|purchasePrice|unitCost|costAtSale|totalCost|profitPassword|settingsPasswordHash|licenseCode)';
-  out = out.replace(new RegExp('(' + label + '\\s*[:：]\\s*)(\\{[^{}]*\\}|[^\\s|،؛]+(?:\\s*[←→]\\s*[^\\s|،؛]+)?)', 'g'), '$1[محذوف]');
-  out = out.replace(new RegExp('(' + label + '\\s+)([+-]?[0-9][0-9.,]*(?:\\s*[←→]\\s*[+-]?[0-9][0-9.,]*)?)', 'g'), '$1[محذوف]');
-  out = out.replace(/("(?:purchasePrice|unitCost|costAtSale|totalCost|profitPassword|settingsPasswordHash|licenseCode)"\s*:\s*)("[^"]*"|[^,}\s]+)/g, '$1"[محذوف]"');
+// صنف الأسماء السرية المستقبلية: نمط رموز (camel/snake) لا قائمة أسماء
+// تُنسى مع أول حقل جديد — recoveryCode/encryptionKey/pinCode/otpCode/
+// seedPhrase/bearerValue وأخواتها تسقط منقّحة أينما ظهرت، والبريء الشبيه
+// (author/seedVariety/pinLocation/secretary/publicKey) ينجو بقائمة سماح
+// صريحة. pin/seed رمزًا في أي موضع سرّيان (pinHash/userPin/walletSeed/
+// seedData) إلا السماح البريء، وcode بسياق تفعيل/إقران/تحقق/دخول سرّي،
+// وauth/authorization/jwt/keystore ومتغيراتها سرّية قائمة بذاتها.
+// السماح بمطابقة الاسم الكامل بعد توحيد الفواصل/الحالة (seed_variety =
+// seedVariety)، لا باحتواء جزئي: seedVarietyCode سرّي ويسقط.
+const SECRET_KEY_ALLOWLIST = new Set([
+  'author', 'authorname', 'authorid', 'authorphone', 'authority',
+  'authenticity', 'secretary', 'secretaryname', 'secretaryphone',
+  'secretarial', 'seedvariety', 'seedvarieties', 'seedtype', 'seedname',
+  'seedquantity', 'seedstock', 'seedunit', 'seedcategory', 'seedsupplier',
+  'seedcompany', 'pinlocation', 'locationpin', 'mappin', 'pinlatitude',
+  'pinlongitude', 'pincoordinate', 'pincoordinates', 'publickey',
+  'publickeyid', 'publickeyfingerprint', 'peerpublickey',
+  'publickeypem', 'peerpublickeypem', 'shipping', 'seedling', 'seedlings',
+  'linseed', 'cottonseed', 'flaxseed', 'rapeseed', 'sunflowerseed',
+  'spin', 'pinned', 'pinning', 'fingerprintreader',
+  'fingerprintreaders', 'fingerprintscanner', 'fingerprintscanners',
+  'fingerprintsensor', 'fingerprintsensors', 'fingerprintrecognition',
+  'fingerprintlock', 'fingerprintmodule',
+  'costunknown', 'costknownzero', 'costestimated', 'unknowncostcount',
+  'pagemargin', 'marginnote', 'marginnotes', 'marginoferror',
+  'gainweight', 'weightgain', 'markuplanguage', 'tradename',
+  'dealername', 'distributorname', 'factoryname', 'importdate',
+  'exchangerate', 'interestrate', 'taxrate', 'incometax',
+  'incomestatement', 'incometaxes', 'incomestatements',
+  'pagemargins', 'gainweights', 'weightgains', 'markuplanguages',
+  'tradenames', 'dealernames', 'distributornames', 'factorynames',
+  'importdates',
+  'surplusstock', 'surplusstocks', 'surplusquantity',
+  'surplusquantities', 'cropyield', 'cropyields', 'yieldquantity',
+  'commissionmeeting', 'commissioncommittee', 'markoncalendar',
+  'surplusinventory', 'surplusinventories', 'surplusitem',
+  'surplusitems', 'surplusstockcount', 'surplusstockcounts',
+  'markonwall', 'markonwalls', 'markoncalendars',
+  'bottomlinepage', 'bottomlinepages', 'schoolincome',
+  'schoolincomes', 'incomeschool',
+  'fingerprintpainting', 'fingerprintpaintings', 'fingerprintart',
+  'fingerprintartwork', 'fingerprintartworks', 'fingerprintartist',
+  'fingerprintartists', 'commissioner', 'commissioners',
+  'commissioning', 'commissioned', 'decommission', 'decommissions',
+  'decommissioning', 'decommissioned', 'salaryman',
+  'bonustrack', 'bonustracks'
+]);
+
+// طيّ يونيكود جذري قبل الحكم (مرآتان): رياضي/محاط/مربّع/كامل العرض
+// عبر NFKC، وسالب محاط ومؤشرات إقليمية بمداها، ومثيلات سيريلية/
+// يونانية/حروف صغيرة معدّلة بخريطتها — فلا يفلت عنوان بتغيير رسمه
+// وحده (𝐩𝐫𝐨𝐟𝐢𝐭/ⓟⓡⓞⓕⓘⓣ/🅟🅡🅞🅕🅘🅣/сost/pрofit/рrofit/
+// ⲣrofit/prօfit/Ꭼarning/prófit/p\u0301rofit/ᶜost/🅿rofit):
+// أرمني/قبطي/شيروكي/IPA/علامات تشكيل مركّبة/مربّع سالب كلها تُطوى.
+const SANITIZED_HOMOGLYPH = {
+  '\u0430': 'a', '\u0435': 'e', '\u043E': 'o', '\u0440': 'p',
+  '\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u043A': 'k',
+  '\u043C': 'm', '\u043D': 'h', '\u0442': 't', '\u0432': 'b',
+  '\u0456': 'i', '\u0458': 'j', '\u0455': 's', '\u04BB': 'h',
+  '\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041A': 'K',
+  '\u041C': 'M', '\u041D': 'H', '\u041E': 'O', '\u0420': 'P',
+  '\u0421': 'C', '\u0422': 'T', '\u0425': 'X', '\u0406': 'I',
+  '\u0408': 'J', '\u0405': 'S',
+  '\u03B1': 'a', '\u03B5': 'e', '\u03BF': 'o', '\u03C1': 'p',
+  '\u03C4': 't', '\u03C5': 'u', '\u03C7': 'x', '\u03BD': 'v',
+  '\u03B9': 'i', '\u03BA': 'k', '\u03C9': 'w',
+  '\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0397': 'H',
+  '\u0399': 'I', '\u039A': 'K', '\u039C': 'M', '\u039D': 'N',
+  '\u039F': 'O', '\u03A1': 'P', '\u03A4': 'T', '\u03A7': 'X',
+  '\u0396': 'Z',
+  '\u1D00': 'a', '\u0299': 'b', '\u1D04': 'c', '\u1D05': 'd',
+  '\u1D07': 'e', '\uA730': 'f', '\u0262': 'g', '\u029C': 'h',
+  '\u026A': 'i', '\u1D0A': 'j', '\u1D0B': 'k', '\u029F': 'l',
+  '\u1D0D': 'm', '\u0274': 'n', '\u1D0F': 'o', '\u1D18': 'p',
+  '\uA7AF': 'q', '\u0280': 'r', '\uA731': 's', '\u1D1B': 't',
+  '\u1D1C': 'u', '\u1D20': 'v', '\u1D21': 'w', '\u028F': 'y',
+  '\u1D22': 'z',
+  '\u1D43': 'a', '\u1D47': 'b', '\u1D9C': 'c', '\u1D48': 'd',
+  '\u1D49': 'e', '\u1DA0': 'f', '\u1D4D': 'g', '\u02B0': 'h',
+  '\u2071': 'i', '\u02B2': 'j', '\u1D4F': 'k', '\u02E1': 'l',
+  '\u1D50': 'm', '\u207F': 'n', '\u1D52': 'o', '\u1D56': 'p',
+  '\u02B3': 'r', '\u02E2': 's', '\u1D57': 't', '\u1D58': 'u',
+  '\u1D5B': 'v', '\u02B7': 'w', '\u02E3': 'x', '\u02B8': 'y',
+  '\u1DBB': 'z',
+  '\u00C6': 'AE',   '\u00D0': 'D',   '\u00D8': 'O',   '\u00DE': 'P',
+  '\u00DF': 'ss',   '\u00E6': 'ae',   '\u00F0': 'd',   '\u00F8': 'o',
+  '\u00FE': 'p',   '\u0110': 'D',   '\u0111': 'd',   '\u0126': 'H',
+  '\u0127': 'h',   '\u0131': 'i',   '\u0141': 'L',   '\u0142': 'l',
+  '\u014A': 'N',   '\u014B': 'n',   '\u0152': 'OE',   '\u0153': 'oe',
+  '\u017F': 's',   '\u0180': 'b',   '\u0181': 'B',   '\u0183': 'b',
+  '\u0186': 'O',   '\u0187': 'C',   '\u0188': 'c',   '\u0189': 'D',
+  '\u018A': 'D',   '\u018C': 'd',   '\u018E': 'E',   '\u018F': 'E',
+  '\u0190': 'E',   '\u0191': 'F',   '\u0192': 'f',   '\u0193': 'G',
+  '\u0194': 'Y',   '\u0196': 'I',   '\u0197': 'I',   '\u0198': 'K',
+  '\u0199': 'k',   '\u019A': 'l',   '\u019C': 'M',   '\u019D': 'N',
+  '\u019E': 'n',   '\u019F': 'O',   '\u01A0': 'O',   '\u01A1': 'o',
+  '\u01A4': 'P',   '\u01A5': 'p',   '\u01A7': 'S',   '\u01A8': 's',
+  '\u01A9': 'S',   '\u01AB': 't',   '\u01AC': 'T',   '\u01AD': 't',
+  '\u01AE': 'T',   '\u01AF': 'U',   '\u01B0': 'u',   '\u01B1': 'U',
+  '\u01B2': 'V',   '\u01B3': 'Y',   '\u01B4': 'y',   '\u01B5': 'Z',
+  '\u01B6': 'z',   '\u01B7': 'Z',   '\u01BC': 'P',   '\u01BD': 'p',
+  '\u01BE': 'p',   '\u01BF': 'p',   '\u01C4': 'D',   '\u01C5': 'D',
+  '\u01C6': 'd',   '\u01C7': 'L',   '\u01C8': 'L',   '\u01C9': 'l',
+  '\u01CA': 'N',   '\u01CB': 'N',   '\u01CC': 'n',   '\u01DD': 'e',
+  '\u01DE': 'A',   '\u01E2': 'AE',   '\u01E3': 'ae',   '\u01E4': 'G',
+  '\u01E6': 'G',   '\u01E8': 'K',   '\u01EA': 'O',   '\u01EC': 'O',
+  '\u01EE': 'Z',   '\u01F0': 'j',   '\u01F1': 'D',   '\u01F2': 'D',
+  '\u01F3': 'd',   '\u01F4': 'G',   '\u01F5': 'g',   '\u01F6': 'H',
+  '\u01F7': 'P',   '\u01F8': 'N',   '\u01F9': 'n',   '\u01FA': 'A',
+  '\u01FB': 'a',   '\u01FC': 'AE',   '\u01FD': 'ae',   '\u01FE': 'O',
+  '\u01FF': 'o',   '\u0200': 'A',   '\u0202': 'A',   '\u0204': 'E',
+  '\u0206': 'E',   '\u0208': 'I',   '\u020A': 'I',   '\u020C': 'O',
+  '\u020E': 'O',   '\u0210': 'R',   '\u0212': 'R',   '\u0214': 'U',
+  '\u0216': 'U',   '\u0218': 'S',   '\u0219': 's',   '\u021A': 'T',
+  '\u021B': 't',   '\u021E': 'H',   '\u021F': 'h',   '\u0220': 'N',
+  '\u0221': 'd',   '\u0222': 'OU',   '\u0223': 'ou',   '\u0224': 'Z',
+  '\u0225': 'z',   '\u0226': 'A',   '\u0227': 'a',   '\u0228': 'E',
+  '\u0229': 'e',   '\u022A': 'O',   '\u022B': 'o',   '\u022C': 'O',
+  '\u022D': 'o',   '\u022E': 'O',   '\u022F': 'o',   '\u0230': 'O',
+  '\u0231': 'o',   '\u0232': 'Y',   '\u0233': 'y',   '\u0234': 'l',
+  '\u0235': 'n',   '\u0236': 't',   '\u0237': 'j',   '\u0238': 'db',
+  '\u0239': 'qp',   '\u023A': 'A',   '\u023B': 'C',   '\u023C': 'c',
+  '\u023D': 'L',   '\u023E': 'T',   '\u023F': 's',   '\u0240': 'z',
+  '\u0243': 'B',   '\u0244': 'U',   '\u0245': 'V',   '\u0246': 'E',
+  '\u0247': 'e',   '\u0248': 'J',   '\u0249': 'j',   '\u024A': 'Q',
+  '\u024B': 'q',   '\u024C': 'R',   '\u024D': 'r',   '\u024E': 'Y',
+  '\u024F': 'y',   '\u0250': 'a',   '\u0251': 'a',   '\u0252': 'o',
+  '\u0253': 'b',   '\u0254': 'o',   '\u0255': 'c',   '\u0256': 'd',
+  '\u0257': 'd',   '\u0258': 'e',   '\u0259': 'e',   '\u025A': 'e',
+  '\u025B': 'e',   '\u025C': 'e',   '\u025D': 'e',   '\u025E': 'e',
+  '\u025F': 'j',   '\u0260': 'g',   '\u0261': 'g',   '\u0263': 'y',
+  '\u0264': 'o',   '\u0265': 'y',   '\u0266': 'h',   '\u0268': 'i',
+  '\u026B': 'l',   '\u026C': 'l',   '\u026D': 'l',   '\u026F': 'u',
+  '\u0271': 'm',   '\u0272': 'n',   '\u0273': 'n',   '\u0275': 'o',
+  '\u0276': 'oe',   '\u0277': 'o',   '\u0278': 'o',   '\u0279': 'r',
+  '\u027A': 'r',   '\u027B': 'r',   '\u027C': 'r',   '\u027D': 'r',
+  '\u027E': 'r',   '\u027F': 'i',   '\u0281': 'R',   '\u0282': 's',
+  '\u0283': 's',   '\u0285': 's',   '\u0287': 't',   '\u0288': 't',
+  '\u0289': 'u',   '\u028A': 'u',   '\u028B': 'v',   '\u028C': 'v',
+  '\u028D': 'w',   '\u028E': 'y',   '\u0290': 'z',   '\u0291': 'z',
+  '\u0292': 'z',   '\u0293': 'z',   '\u0297': 'c',   '\u0298': 'o',
+  '\u029A': 'e',   '\u029B': 'G',   '\u029D': 'j',   '\u029E': 'k',
+  '\u02A0': 'q',   '\u02A3': 'dz',   '\u02A4': 'd',   '\u02A5': 'd',
+  '\u02A6': 'ts',   '\u02A7': 'c',   '\u02A8': 'c',   '\u02A9': 'f',
+  '\u02AA': 's',   '\u02AB': 's',   '\u02AE': 'u',   '\u02AF': 'u',
+  '\u0386': 'A',   '\u0388': 'E',   '\u0389': 'H',   '\u038A': 'I',
+  '\u038C': 'O',   '\u038E': 'Y',   '\u038F': 'O',   '\u0390': 'i',
+  '\u0393': 'R',   '\u0394': 'A',   '\u0398': 'O',   '\u039B': 'A',
+  '\u039E': 'E',   '\u03A0': 'N',   '\u03A3': 'E',   '\u03A5': 'Y',
+  '\u03A6': 'O',   '\u03A8': 'Y',   '\u03A9': 'O',   '\u03AC': 'a',
+  '\u03AD': 'e',   '\u03AE': 'n',   '\u03AF': 'i',   '\u03B0': 'u',
+  '\u03B2': 'b',   '\u03B3': 'r',   '\u03B4': 'd',   '\u03B6': 'z',
+  '\u03B8': 'o',   '\u03BB': 'a',   '\u03BC': 'u',   '\u03BE': 'e',
+  '\u03C0': 'n',   '\u03C3': 'o',   '\u03C6': 'o',   '\u03C8': 'y',
+  '\u03CA': 'i',   '\u03CB': 'u',   '\u03CC': 'o',   '\u03CD': 'u',
+  '\u03CE': 'w',   '\u03E2': 'S',   '\u03E3': 's',   '\u03E4': 'F',
+  '\u03E5': 'f',   '\u03E6': 'H',   '\u03E7': 'h',   '\u03E8': 'H',
+  '\u03E9': 'h',   '\u03EA': 'J',   '\u03EB': 'j',   '\u03EC': 'C',
+  '\u03ED': 'c',   '\u03EE': 'T',   '\u03EF': 't',   '\u03F2': 'c',
+  '\u03F3': 'j',   '\u03F4': 'O',   '\u03F5': 'e',   '\u03F9': 'C',
+  '\u03FD': 'C',   '\u0400': 'E',   '\u0401': 'E',   '\u0402': 'B',
+  '\u0403': 'F',   '\u0404': 'E',   '\u0407': 'I',   '\u040C': 'K',
+  '\u040D': 'I',   '\u040E': 'Y',   '\u0413': 'R',   '\u0414': 'D',
+  '\u0417': '3',   '\u0419': 'I',   '\u041B': 'N',   '\u041F': 'N',
+  '\u0424': 'O',   '\u0426': 'U',   '\u0427': '4',   '\u0428': 'W',
+  '\u0429': 'W',   '\u042A': 'B',   '\u042B': 'BL',   '\u042C': 'B',
+  '\u042D': 'E',   '\u042E': 'IO',   '\u042F': 'R',   '\u0433': 'r',
+  '\u0434': 'd',   '\u0437': '3',   '\u0439': 'i',   '\u043B': 'n',
+  '\u043F': 'n',   '\u0444': 'o',   '\u0446': 'u',   '\u0447': '4',
+  '\u0448': 'w',   '\u0449': 'w',   '\u044A': 'b',   '\u044B': 'bl',
+  '\u044C': 'b',   '\u044D': 'e',   '\u044E': 'io',   '\u044F': 'r',
+  '\u0450': 'e',   '\u0451': 'e',   '\u0452': 'b',   '\u0453': 'f',
+  '\u0454': 'e',   '\u0457': 'i',   '\u045C': 'k',   '\u045D': 'i',
+  '\u045E': 'y',   '\u048F': 'r',   '\u0490': 'R',   '\u0491': 'r',
+  '\u04BA': 'H',   '\u04C0': 'I',   '\u04CF': 'l',   '\u0501': 'd',
+  '\u051A': 'Q',   '\u051B': 'q',   '\u051C': 'W',   '\u051D': 'w',
+  '\u0524': 'E',   '\u0525': 'e',   '\u0531': 'A',   '\u0532': 'B',
+  '\u0533': 'G',   '\u0534': 'D',   '\u0535': 'E',   '\u0536': 'Z',
+  '\u0537': 'E',   '\u0538': 'E',   '\u0539': 'Q',   '\u053A': 'J',
+  '\u053B': 'I',   '\u053C': 'L',   '\u053D': 'X',   '\u053E': 'C',
+  '\u053F': 'K',   '\u0540': 'H',   '\u0541': 'J',   '\u0542': 'R',
+  '\u0543': 'J',   '\u0544': 'M',   '\u0545': 'Y',   '\u0546': 'N',
+  '\u0547': 'S',   '\u0548': 'N',   '\u0549': 'C',   '\u054A': 'P',
+  '\u054B': 'J',   '\u054C': 'R',   '\u054D': 'S',   '\u054E': 'V',
+  '\u054F': 'T',   '\u0550': 'R',   '\u0551': 'G',   '\u0552': 'W',
+  '\u0553': 'P',   '\u0554': 'Q',   '\u0555': 'O',   '\u0556': 'F',
+  '\u0561': 'a',   '\u0562': 'b',   '\u0563': 'g',   '\u0564': 'd',
+  '\u0565': 'e',   '\u0566': 'z',   '\u0567': 'e',   '\u0568': 'e',
+  '\u0569': 'q',   '\u056A': 'j',   '\u056B': 'i',   '\u056C': 'l',
+  '\u056D': 'x',   '\u056E': 'c',   '\u056F': 'k',   '\u0570': 'h',
+  '\u0571': 'j',   '\u0572': 'r',   '\u0573': 'j',   '\u0574': 'm',
+  '\u0575': 'y',   '\u0576': 'n',   '\u0577': 's',   '\u0578': 'n',
+  '\u0579': 'c',   '\u057A': 'p',   '\u057B': 'j',   '\u057C': 'r',
+  '\u057D': 'u',   '\u057E': 'v',   '\u057F': 't',   '\u0580': 'r',
+  '\u0581': 'g',   '\u0582': 'w',   '\u0583': 'p',   '\u0584': 'q',
+  '\u0585': 'o',   '\u0586': 'f',   '\u13A0': 'D',   '\u13A2': 'I',
+  '\u13A4': 'A',   '\u13A6': 'A',   '\u13A8': 'E',   '\u13AA': 'A',
+  '\u13AB': 'E',   '\u13AC': 'E',   '\u13AD': 'E',   '\u13AF': 'H',
+  '\u13B3': 'H',   '\u13B7': 'M',   '\u13BA': 'H',   '\u13BB': 'H',
+  '\u13BC': 'O',   '\u13BE': 'O',   '\u13C0': 'R',   '\u13C2': 'R',
+  '\u13C3': 'R',   '\u13C6': 'S',   '\u13CB': 'S',   '\u13CE': 'S',
+  '\u13D0': 'S',   '\u13D2': 'R',   '\u13D6': 'T',   '\u13D7': 'T',
+  '\u13D9': 'V',   '\u13DA': 'S',   '\u13DC': 'V',   '\u13DF': 'C',
+  '\u13E0': 'C',   '\u13E2': 'P',   '\u13E4': 'P',   '\u13E6': 'K',
+  '\u13E8': 'K',   '\u13EC': 'Y',   '\u13F0': 'Y',   '\u13F3': 'Y',
+  '\u13F4': 'Y',   '\u2102': 'C',   '\u210A': 'g',   '\u210D': 'H',
+  '\u210E': 'h',   '\u2110': 'I',   '\u2112': 'L',   '\u2113': 'l',
+  '\u2115': 'N',   '\u2118': 'p',   '\u2119': 'P',   '\u211A': 'Q',
+  '\u211B': 'R',   '\u211C': 'R',   '\u211D': 'R',   '\u2124': 'Z',
+  '\u212E': 'e',   '\u212F': 'e',   '\u2130': 'E',   '\u2131': 'F',
+  '\u2133': 'M',   '\u2134': 'o',   '\u213C': 'pi',   '\u213D': 'r',
+  '\u2145': 'D',   '\u2146': 'd',   '\u2147': 'e',   '\u2148': 'i',
+  '\u2149': 'j',   '\u2C6E': 'M',   '\u2C6F': 'A',   '\u2C80': 'A',
+  '\u2C81': 'a',   '\u2C82': 'B',   '\u2C83': 'b',   '\u2C84': 'G',
+  '\u2C85': 'g',   '\u2C86': 'D',   '\u2C87': 'd',   '\u2C88': 'E',
+  '\u2C89': 'e',   '\u2C8A': 'Z',   '\u2C8B': 'z',   '\u2C8C': 'H',
+  '\u2C8D': 'h',   '\u2C8E': 'O',   '\u2C8F': 'o',   '\u2C90': 'I',
+  '\u2C91': 'i',   '\u2C92': 'K',   '\u2C93': 'k',   '\u2C94': 'L',
+  '\u2C95': 'l',   '\u2C96': 'M',   '\u2C97': 'm',   '\u2C98': 'N',
+  '\u2C99': 'n',   '\u2C9A': 'X',   '\u2C9B': 'x',   '\u2C9C': 'O',
+  '\u2C9D': 'o',   '\u2C9E': 'O',   '\u2C9F': 'o',   '\u2CA0': 'P',
+  '\u2CA1': 'p',   '\u2CA2': 'P',   '\u2CA3': 'p',   '\u2CA4': 'C',
+  '\u2CA5': 'c',   '\u2CA6': 'T',   '\u2CA7': 't',   '\u2CA8': 'U',
+  '\u2CA9': 'u',   '\u2CAA': 'O',   '\u2CAB': 'o',   '\u2CAC': 'X',
+  '\u2CAD': 'x',   '\u2CAE': 'O',   '\u2CAF': 'o',   '\u2CB0': 'W',
+  '\u2CB1': 'w',   '\uA640': 'O',   '\uA641': 'o',   '\uA64A': 'O',
+  '\uA64B': 'o',   '\uA65C': 'O',   '\uA65D': 'o',   '\uA668': 'O',
+  '\uA669': 'o',   '\uA66D': 'O',   '\uA66E': 'o',   '\uA672': 'e',
+  '\uA673': 'e',   '\uA7B8': 'u',   '\uA7B9': 'u',   '\uA7C4': 'C',
+  '\uA7C5': 'c'
+
+};
+const SANITIZED_HOMOGLYPH_ALT = {
+  '\u0440': 'r', '\u0420': 'R', '\u043D': 'n', '\u041D': 'N',
+  '\u0432': 'v', '\u0412': 'V', '\u0445': 'h', '\u0425': 'H',
+  '\u0443': 'u', '\u0423': 'U', '\u0441': 's', '\u0421': 'S',
+  '\u03C1': 'r', '\u03A1': 'R', '\u03BD': 'n', '\u039D': 'N',
+  '\u03C7': 'h', '\u03A7': 'H', '\u03C9': 'o', '\u03A9': 'O',
+  '\u00DE': 'TH',   '\u00F0': 'o',   '\u00FE': 'th',   '\u0131': 'l',
+  '\u0252': 'a',   '\u0254': 'c',   '\u0259': 'a',   '\u0261': 'q',
+  '\u0283': 'f',   '\u0292': '3',   '\u0394': 'D',   '\u039B': 'L',
+  '\u03A3': 'M',   '\u03A5': 'U',   '\u03A6': 'P',   '\u03A8': 'U',
+  '\u03B2': 'B',   '\u03B3': 'y',   '\u03B4': 'o',   '\u03B8': '0',
+  '\u03BB': 'l',   '\u03BC': 'm',   '\u03C0': 'p',   '\u03C3': 'c',
+  '\u03C5': 'y',   '\u03C6': 'p',   '\u03C8': 'u',   '\u0422': 'M',
+  '\u0433': 'r',   '\u0434': 'g',   '\u043B': 'l',   '\u043F': 'p',
+  '\u0442': 'm',   '\u04CF': 'i',   '\u0548': 'O',   '\u054D': 'U',
+  '\u0563': 'r',   '\u056E': 'n',   '\u0578': 'o',   '\u057D': 's',
+  '\u0581': 'c',   '\u13AA': 'J',   '\u2C80': 'A',   '\u2C85': 'r',
+  '\u2C8D': 'n',   '\u2CA3': 'r',   '\u2CA5': 's',   '\u2CA9': 'y',
+  '\u2CB1': 'o'
+
+};
+function sanitizedFoldLatin(s, alt = false) {
+  const mapped = [...String(s == null ? '' : s)].map((c) => {
+    const cp = c.codePointAt(0);
+    if (cp >= 0x1F110 && cp <= 0x1F129) {
+      return String.fromCharCode(97 + cp - 0x1F110);
+    }
+    if (cp >= 0x1F130 && cp <= 0x1F149) {
+      return String.fromCharCode(97 + cp - 0x1F130);
+    }
+    if (cp >= 0x1F150 && cp <= 0x1F169) {
+      return String.fromCharCode(97 + cp - 0x1F150);
+    }
+    if (cp >= 0x1F170 && cp <= 0x1F189) {
+      return String.fromCharCode(97 + cp - 0x1F170);
+    }
+    if (cp >= 0x1F1E6 && cp <= 0x1F1FF) {
+      return String.fromCharCode(97 + cp - 0x1F1E6);
+    }
+    return (alt && SANITIZED_HOMOGLYPH_ALT[c])
+      || SANITIZED_HOMOGLYPH[c] || c;
+  }).join('');
+  return mapped.normalize('NFKD')
+    .replace(/[\u0300-\u036F\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]/g, '')
+    .normalize('NFKC');
+}
+
+function secretKeyTokens(key, alt = false) {
+  return sanitizedFoldLatin(String(key || ''), alt)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/).filter(Boolean)
+    .map((s) => s.toLowerCase().replace(/(\D)\d+$/, '$1'));
+}
+function isSecretNamedKey(key) {
+  // اسم مهيكل عربي بسياق عنوانه نفسه: بيانات الاعتماد/ثمن الشراء/
+  // بصمته (ملكية بصمة في اسم حقل = عنوان)، وجذر سرّي عربي بملكية
+  // مثنى (تكلفتاهما/ربحاهما/كوداهما/مفتاحاهما) لا يمرّ مهيكلًا.
+  const arKey = sanitizedNormAr(String(key || '')).replace(/[0-9]/g, '');
+  const arWords = arKey.split(/[^\u0621-\u064A]+/).filter(Boolean);
+  // عبارة عربية سرّية بمتغيرات ملكيتها مهيكلًا كما في النص (بياناتها
+  // الاعتماد/معلومات إعتمادها/أسعارها الشراء/قيمته الشراء): تُردّ كل
+  // كلمة لصورتها وتُفحص الأزواج/الثلاثيات ضد العبارات المطبّعة همزةً.
+  if (['هامش الصفحه', 'هامش الورقه', 'هامش الكتاب',
+    'عميل عايد', 'زبون عايد', 'تمن البيع', 'تمن بيع', 'ثمن البيع',
+    'ضريبه الدخل', 'قايمه الدخل', 'فايض المخزون', 'دخل العميل',
+    'دخل الزبون', 'الكسبان', 'كسبان', 'الكسبانه', 'كسبانه',
+    'لجنه العموله', 'لجنه عموله', 'اجتماع العموله', 'اجتماع عموله',
+    'دخل المدرسه', 'مدرسه الدخل', 'كسب المباراه', 'كسب مباراه',
+    'فايض الاصناف', 'فايض اصناف', 'لوحه بصمه', 'لوحه البصمه',
+    'بصمه فنيه', 'فن البصمه']
+    .includes(arKey.replace(/[^\u0621-\u064A]+/g, ' ').trim()))
+    return false;
+  const arPhraseSecret = [2, 3].some((n) => {
+    for (let i = 0; i + n <= arWords.length; i++) {
+      let combos = [''];
+      for (const w of arWords.slice(i, i + n)) {
+        combos = combos.flatMap((p) => sanitizedArVariants(w).map(
+          (v) => (p ? p + ' ' + v : v)));
+      }
+      if (combos.some((p) => SANITIZED_PHRASES_NORM.has(p))) return true;
+    }
+    return false;
+  });
+  if (SANITIZED_PHRASE_COMPACT.has(
+      arKey.replace(/[^\u0621-\u064A]+/g, ''))
+    || arPhraseSecret
+    || /^[وفلب]?(ال)?بصم(ات(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?|ت(ا|ي)?(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?)$/
+      .test(arKey.trim())
+    || arWords.some((w) => sanitizedArWordSecret(w))) return true;
+  const t = secretKeyTokens(key);
+  const tAlt = secretKeyTokens(key, true);
+  if (!t.length) return false;
+  const joined = t.join('');
+  if (SECRET_KEY_ALLOWLIST.has(joined)
+    || SECRET_KEY_ALLOWLIST.has(tAlt.join(''))) return false;
+  const has = (...words) => words.some(
+    (w) => t.includes(w) || tAlt.includes(w));
+  // رموز سرّية قائمة بذاتها في أي موضع من الاسم
+  if (has('password', 'passwords', 'passwd', 'passwds', 'passphrase',
+    'passphrases', 'pwd', 'pwds', 'secret', 'secrets', 'token',
+    'tokens', 'credential', 'credentials', 'bearer', 'bearers', 'otp',
+    'otps', 'mnemonic', 'mnemonics',
+    'recovery', 'encryption', 'decryption', 'cipher', 'private', 'session',
+    'cookie', 'salt', 'pin', 'seed', 'auth', 'authorization',
+    'authentication', 'oauth', 'authn', 'authz', 'jwt', 'keystore',
+    'totp', 'mfa', 'passcode', 'passcodes', 'passkey', 'passkeys',
+    'fingerprint', 'fingerprints', 'margin', 'margins', 'markup',
+    'markups', 'earning', 'earnings', 'gain', 'gains',
+    'profitability', 'profit', 'profits', 'cost', 'costs',
+    'income', 'incomes', 'cogs', 'roi', 'surplus', 'surpluses',
+    'commission', 'commissions', 'payout', 'payouts', 'dividend',
+    'dividends', 'ebitda', 'bonus', 'bonuses', 'salary',
+    'salaries')) return true;
+  if (has('bottom') && has('line', 'lines')) return true;
+  if (has('mark') && has('on')) return true;
+  if (has('take') && has('home')) return true;
+  if (has('net', 'gross') && has('pay')) return true;
+  if (has('rate', 'rates') && has('yield', 'yields',
+    'commission', 'commissions')) return true;
+  // keystore ملتصقة الرمزين (keyStoreAlias) وtwoFactor (two+factor/2fa)
+  if (has('key') && has('store')) return true;
+  if ((has('two') && has('factor')) || has('2fa')) return true;
+  if (has('key', 'keys') && has('api', 'access', 'signing', 'auth', 'client',
+    'master', 'encryption', 'private', 'secret', 'recovery', 'session',
+    'license', 'activation')) return true;
+  if (has('code', 'codes') && has('api', 'auth', 'license', 'pair',
+    'pairing', 'invite', 'verification', 'verify', 'reset', 'recovery',
+    'pin', 'otp', 'activation', 'totp', 'mfa', 'login', 'access',
+    'security', 'confirmation', 'signup', 'registration', 'pass')) return true;
+  if (has('purchase', 'purchasing', 'buy', 'buying', 'supplier',
+    'wholesale', 'vendor', 'dealer', 'trade', 'distributor',
+    'factory', 'import')
+    && has('price', 'prices', 'cost', 'costs', 'value', 'values',
+      'amount', 'amounts', 'rate', 'rates')) return true;
+  if (has('rate', 'rates') && has('return', 'returns')) return true;
+  if (has('return', 'returns')
+    && has('investment', 'investments')) return true;
+  if (has('login', 'signin')
+    && has('info', 'information', 'details')) return true;
+  if (has('hash') && has('password', 'passwords', 'secret', 'token',
+    'recovery', 'pin',
+    'seed', 'auth')) return true;
+  if (has('machine', 'device') && has('id', 'ids')) return true;
+  // اسم ملتصق بلا فواصل ولا حالة (recoverycode/userpin/walletseed) —
+  // مركّبات معروفة ونهايات/بدايات سرّية، لا substring حر يبتلع البريء
+  // (shipping/seedling/author في السماح أعلاه ولا تصل هنا أصلًا).
+  return /(commissions?|payouts?|dividends?|ebitda|bonuses|bonus|salaries|salary|takehome|netpay|grosspay)(amounts?|values?|totals?|rates?|yields?|earned|due|payable|paid|payments?|balance|percentage|percent|income|margin|pay)?$|^(commissions?|payouts?|dividends?|ebitda|bonuses|bonus|salaries|salary|takehome|netpay|grosspay)(amounts?|values?|totals?|rates?|yields?|earned|due|payable|paid|payments?|balance|percentage|percent|income|margin|pay)/.test(joined)
+    || /(commissions?|payouts?|dividends?|ebitda|bonuses|bonus|salaries|salary|takehome|netpay|grosspay)(amounts?|values?|totals?|rates?|yields?|earned|due|payable|paid|payments?|balance|percentage|percent|income|margin|pay)?$|^(commissions?|payouts?|dividends?|ebitda|bonuses|bonus|salaries|salary|takehome|netpay|grosspay)(amounts?|values?|totals?|rates?|yields?|earned|due|payable|paid|payments?|balance|percentage|percent|income|margin|pay)/.test(tAlt.join(''))
+    || /(passcodes|passcode|passkeys|passkey|fingerprints|fingerprint|machinefingerprints|devicefingerprints|purchasevalues|purchasevalue|purchaseamounts|purchaseamount|purchasingvalue|purchasingamount|buyingvalue|buyingamount|supplierprices|supplierprice|wholesaleprices|wholesaleprice|vendorprices|vendorprice|passwords|passwds|passphrases|apikeys|recoverycode|encryptionkey|decryptionkey|pincode|otpcode|seedphrase|bearervalue|apikey|privatekey|accesstoken|authtoken|clientsecret|passphrase|credential|mnemonic|activationcode|pairingcode|totpcode|mfacode|twofactorcode|logincode|verificationcode|resetcode|authheader|authorization|authentication|oauth|jwt|keystore|twofactor|2fa|pwd|seedvalue|seeddata|pinvalue|pindata|pinhash|seedhash|pin$|seed$|^pin(code|value|data|hash|key)|^seed(phrase|value|data|code|key|words|hash)|(dealer|trade|distributor|factory|import)(prices|price|costs|cost|values|value|amounts|amount|rates|rate)|(purchase|purchasing|buying|buy|supplier|wholesale|vendor)(rates|rate)|surpluses|surplus|bottomlines|bottomline|markons|markon|yieldrates|yieldrate|commissionrates|commissionrate|margins|margin|markups|markup|earnings|earning|profitability|gains|gain|incomes|income|cogs|roi|^[a-z]{0,2}profits?[a-z]?$|^(costs|cost|profits|profit|margins|margin|markups|markup|earnings|earning|gains|gain|profitability|incomes|income|cogs|roi|surpluses|surplus|bottomlines|bottomline|markons|markon|yieldrates|yieldrate|commissionrates|commissionrate|passwords|password|passcodes|passcode|secrets|secret|tokens|token|credentials|credential|fingerprints|fingerprint|dealerprices|dealerprice|tradeprices|tradeprice|distributorprices|distributorprice|factoryprices|factoryprice|importprices|importprice|supplierprices|supplierprice|wholesaleprices|wholesaleprice|vendorprices|vendorprice|purchaseprices|purchaseprice|returnoninvestment)$)/.test(joined) || /^[a-z]{0,2}profits?[a-z]?$/.test(tAlt.join(''))
+    || /(dealer|trade|distributor|factory|import)(prices|price|rates|rate)|margins|margin|markups|markup|earnings|profitability|surpluses|surplus|bottomlines|bottomline|markons|markon|yieldrates|yieldrate|commissionrates|commissionrate|^(costs|cost|profits|profit|gains|gain|incomes|income|cogs|roi|surpluses|surplus|bottomlines|bottomline|markons|markon|yieldrates|yieldrate|commissionrates|commissionrate|passwords|password|passcodes|passcode|secrets|secret|tokens|token|credentials|credential|fingerprints|fingerprint|returnoninvestment)$/.test(tAlt.join(''));
+}
+// D2 + جذر المنقّح (قاعدة اليقين): المنقّح قائمة سماح بالمخطط المعروف فقط —
+// أي حقل مجهول/مستقبلي (extra أو قسم علوي أو إضافة ترخيص/واجهة أو عمود/
+// جدول مستقبلي) يسقط افتراضيًا مهما كان اسمه، فلا اسم سرّي جديد يقدر
+// يتسرّب لأننا نسينا نضيفه لقائمة حظر. البريء المعروف بالمخطط ينجو،
+// والبريء المجهول يسقط من المنقّح وحده ويُسمّى في تقرير السقوط
+// (عدد + أسماء حقول فقط، بلا قيم أبدًا). الكامل حرفي بكل حرف ولا يمر هنا.
+// نص حر (تدقيق/ملاحظات): حجب موسّع — كل أسماء المحقّق + أي عنوان يصنّفه
+// isSecretNamedKey سرّيًا أو يحمل cost، والبريء الشبيه (seedVariety/
+// pinLocation/author) ينجو بقائمة سماح المصنّف.
+const SANITIZED_SECRET_LABELS = [
+  'purchasePrice', 'purchase_price', 'unitCost', 'unit_cost', 'costAtSale',
+  'totalCost', 'total_cost', 'totalValue', 'total_value', 'totalValuedAmount',
+  'manualUnitCost', 'profitPassword', 'settingsPasswordHash', 'licenseCode',
+  'license_code', 'recoveryCode', 'encryptionKey', 'decryptionKey', 'pinCode',
+  'pinHash', 'userPin', 'pin_data', 'walletSeed', 'seedPhrase', 'seedData',
+  'seed_value', 'otpCode', 'bearerValue', 'apiKey', 'accessToken', 'authToken',
+  'authHeader', 'authorizationValue', 'authorization_header', 'authorization',
+  'authenticationValue', 'authentication', 'oauthCode', 'jwtValue', 'jwt',
+  'keystorePath', 'keyStoreAlias', 'keystore', 'activationCode',
+  'activation_code', 'pairingCode', 'pairing_code', 'totpCode', 'mfaCode',
+  'mfa_code', 'twoFactorCode', 'two_factor_code', 'loginCode',
+  'verificationCode', 'verification_code', 'resetCode', 'clientSecret',
+  'credential', 'credentials', 'mnemonic', 'secret', 'secrets', 'token',
+  'tokens', 'password', 'passwords', 'passwd', 'passwds', 'passphrase',
+  'passphrases', 'pwd', 'pwds', 'apiKeys', 'api_keys', 'purchasePrices',
+  'purchasingPrice', 'buyPrice', 'buyingPrice', 'purchaseCost',
+  'hwFingerprint',
+  'machineId', 'machine_id', 'inviteCode', 'syncToken', 'pairCode',
+  'privateKey', 'authorToken', 'seedVarietyCode', 'pinLocationCode',
+  'activation_key', 'code2fa', 'twoFactorEnabled', 'userpin', 'walletseed',
+  'activationcode', 'jwtstore', 'keystorepath', 'twofactorcode', 'auth_value',
+  'passcode', 'passcodes', 'passCode', 'passCodes', 'passkey', 'passkeys',
+  'purchaseValue', 'purchaseValues', 'purchaseAmount', 'purchaseAmounts',
+  'purchasingValue', 'purchasingAmount', 'buyingValue', 'buyingAmount',
+  'buyValue', 'buyAmount', 'supplierPrice', 'supplierPrices',
+  'wholesalePrice', 'wholesalePrices', 'vendorPrice', 'vendorPrices',
+  'machineFingerprint', 'machineFingerprints', 'deviceFingerprint',
+  'deviceFingerprints', 'hwFingerprints', 'hardwareFingerprint',
+  'hardwareFingerprints', 'fingerprint', 'fingerprints',
+  'margin', 'margins', 'markup', 'markups', 'earning', 'earnings',
+  'gain', 'gains', 'profitability', 'dealerPrice', 'dealerPrices',
+  'tradePrice', 'tradePrices', 'distributorPrice', 'distributorPrices',
+  'factoryPrice', 'factoryPrices', 'importPrice', 'importPrices',
+  'purchaseRate', 'purchaseRates', 'buyingRate', 'supplierRate',
+  'wholesaleRate', 'dealerRate', 'tradeRate', 'distributorRate',
+  'factoryRate', 'importRate', 'marginRate', 'profitRate', 'costRate',
+  'myprofit', 'myProfit', 'xprofit', 'xProfit', 'profitsx', 'profitx',
+  'income', 'incomes', 'netIncome', 'grossIncome', 'cogs', 'roi',
+  'returnOnInvestment', 'surplus', 'surpluses', 'bottomLine',
+  'bottomLines', 'markOn', 'markOns', 'yieldRate', 'yieldRates',
+  'commissionRate', 'commissionRates',
+  'commission', 'commissions', 'payout', 'payouts',
+  'dividend', 'dividends', 'ebitda', 'bonus', 'bonuses',
+  'salary', 'salaries', 'takeHome', 'netPay', 'grossPay'
+];
+
+// سياسة النص الحر الجذرية في المنقّح (مرآتا db.cjs/storage.ts بمعنى واحد):
+// أول عنوان سرّي يُكتشف في الحقل يقطع الحقل كله من عنده لنهايته، ولا
+// ينجو إلا البادئة البريئة قبله حرفيًا. لا محلّل ذيل ولا حفظ حقل تالٍ
+// بعد العنوان — فلا تسريب عبر = أو | أو ; أو فاصلة أو سطر أو تاب أو
+// NBSP أو قوس، مهما كان شكل الفاصل بين العنوان وقيمته أو بعدها.
+// الملاحظة العادية بلا عنوان سرّي تنجو حرفيًا، والمركّب البريء
+// (low-cost/cost-effective/seed variety/pin location/public key/
+// author name/secretary name) ينجو ما لم يلتصق به ذيل سرّي.
+// تطبيع جذري قبل الحكم لا قائمة صيغ: أرقام عربية/مشرقية/كاملة
+// العرض ملتصقة بالعنوان أو داخله (التكلفة١٢٣/co١st/2cost)،
+// حروف خفية (ZWSP وأخواتها) داخل العنوان، وعنوان مقسّم بمسافة
+// أو نقطة أو شرطة أو حروف مفردة (pass word/a.p.i key/c o s t)
+// يُضمّ ويُحكم عليه كعنوان واحد — والبريء المركّب يُفحص أولًا
+// فلا يبتلعه الضمّ (seed variety/low cost/public key).
+const SANITIZED_LABEL_COMPACT = new Set(SANITIZED_SECRET_LABELS.map(
+  (s) => s.toLowerCase().replace(/[_-]/g, '')));
+const SANITIZED_INNOCENT_PAIRS = new Set([
+  'low cost', 'low costs', 'cost effective', 'cost effectively',
+  'cost effectiveness', 'seed variety', 'seed varieties', 'pin location',
+  'public key', 'public keys', 'author name', 'author id', 'author phone',
+  'secretary name', 'secretary phone', 'map pin', 'location pin',
+  'seed type', 'seed name', 'seed quantity', 'seed stock', 'seed unit',
+  'seed category', 'seed supplier', 'seed company', 'pin latitude',
+  'pin longitude', 'pin coordinate', 'pin coordinates',
+  'fingerprint reader', 'fingerprint readers', 'fingerprint scanner',
+  'fingerprint scanners', 'fingerprint sensor', 'fingerprint sensors',
+  'fingerprint recognition', 'fingerprint lock', 'fingerprint module',
+  'fingerprint painting', 'fingerprint paintings', 'fingerprint art',
+  'fingerprint artwork', 'fingerprint artworks',
+  'fingerprint artist', 'fingerprint artists',
+  'page margin', 'margin note', 'margin notes', 'margin of',
+  'gain weight', 'weight gain', 'markup language', 'trade name',
+  'dealer name', 'distributor name', 'factory name', 'import date',
+  'exchange rate', 'interest rate', 'tax rate', 'income tax',
+  'income taxes', 'income statement', 'income statements',
+  'page margins', 'gain weights', 'weight gains', 'markup languages',
+  'trade names', 'dealer names', 'distributor names',
+  'factory names', 'import dates',
+  'surplus stock', 'surplus stocks', 'surplus quantity',
+  'surplus quantities', 'crop yield', 'crop yields', 'yield quantity',
+  'commission meeting', 'commission committee',
+  'bonus track', 'bonus tracks',
+  'surplus inventory', 'surplus inventories', 'surplus item',
+  'surplus items', 'surplus stockcount', 'surplus stockcounts',
+  'school income', 'school incomes', 'income school',
+  'هامش الصفحه', 'هامش الورقه', 'هامش الكتاب', 'عميل عايد',
+  'زبون عايد', 'تمن البيع', 'تمن بيع', 'ثمن البيع',
+  'ضريبه الدخل', 'قايمه الدخل', 'فايض المخزون', 'دخل العميل',
+  'دخل الزبون', 'لجنه العموله', 'لجنه عموله', 'اجتماع العموله',
+  'اجتماع عموله', 'دخل المدرسه', 'مدرسه الدخل', 'كسب المباراه',
+  'كسب مباراه', 'فايض الاصناف', 'فايض اصناف', 'لوحه بصمه',
+  'لوحه البصمه', 'بصمه فنيه', 'فن البصمه'
+]);
+// عبارات بريئة ثلاثية/رباعية بسياقها الكامل فقط (علامة على حائط/
+// تقويم، سطر أخير لصفحة، عدّ مخزون فائض): تُفحص قبل الزوج السرّي
+// داخلها (mark on/bottom line) فلا تبتلعها، وذيل سرّي بعدها يُقطع
+// من عنده كما في الأزواج، ولا سماح جزئي (markOnWallRate سرّي).
+const SANITIZED_INNOCENT_PHRASES = new Set([
+  'mark on wall', 'mark on walls', 'mark on calendar',
+  'mark on calendars', 'mark on the wall', 'mark on the calendar',
+  'bottom line page', 'bottom line pages', 'bottom lines page',
+  'page bottom line', 'page bottom lines',
+  'bottom line of page', 'bottom line of the page',
+  'surplus stock count', 'surplus stock counts'
+]);
+const SANITIZED_INNOCENT_SINGLE = new Set([
+  'lowcost', 'lowcosts', 'costeffective', 'costeffectively',
+  'costeffectiveness'
+]);
+const SANITIZED_SECRET_PHRASES = new Set([
+  'purchase price', 'purchase prices', 'purchasing price',
+  'purchasing prices', 'buy price', 'buy prices', 'buying price',
+  'buying prices', 'price of purchase', 'purchase cost',
+  'purchasing cost', 'buy cost', 'buying cost', 'cost of purchase',
+  'cost price', 'unit cost', 'unit costs',
+  'cost at sale', 'total cost', 'total costs', 'total value',
+  'total valued amount', 'manual unit cost', 'future cost',
+  'transport cost', 'net profit', 'gross profit', 'total profit',
+  'total profits', 'unit profit', 'sale cost', 'selling cost',
+  'profit password', 'settings password', 'license code', 'license key',
+  'activation code', 'activation key', 'recovery code', 'recovery key',
+  'encryption key', 'decryption key', 'private key', 'secret key',
+  'api key', 'api keys', 'api code', 'api codes', 'access token',
+  'access tokens', 'access key', 'access keys', 'access code',
+  'access codes',
+  'auth token', 'auth key', 'auth code', 'auth header',
+  'authorization header', 'pairing code', 'pair code',
+  'verification code', 'verify code', 'reset code', 'login code',
+  'pin code', 'seed phrase', 'client secret', 'client key',
+  'two factor', 'two factor code', 'hardware fingerprint',
+  'hw fingerprint', 'machine id', 'invite code', 'sync token',
+  'signing key', 'master key', 'session key', 'security code',
+  'confirmation code', 'signup code', 'registration code', 'key store',
+  'password hash', 'token hash', 'secret hash', 'recovery hash',
+  'pin hash', 'seed hash', 'auth hash',
+  'سعر الشراء', 'سعر التكلفه', 'سعر تكلفه', 'اجمالي تكلفه', 'تكلفه الوحده', 'تكلفه المبيعات',
+  'اجمالي التكلفه', 'التكلفه المعروفه', 'صافي الربح', 'الربح المعروف',
+  'اجمالي الربح', 'صافي التكلفه', 'كلمه سر الارباح', 'كلمه السر',
+  'كلمه المرور', 'كلمه سر', 'كلمه مرور', 'الرقم السري', 'كود التفعيل',
+  'كود الاسترداد', 'كود التحقق', 'كود الدخول', 'كود الاقران',
+  'كود الربط', 'مفتاح التشفير', 'عباره الاسترداد', 'عباره الاسترجاع',
+  'بصمه الجهاز', 'بصمه العتاد', 'توكن الربط', 'المفتاح السري',
+  'رمز الدخول', 'رمز التحقق', 'رمز الاسترداد', 'رمز الاسترجاع',
+  'رمز الربط', 'رمز التفعيل', 'بيانات الدخول', 'بيانات المرور',
+  'ثمن الشراء', 'ثمن شراء', 'سعر شراء', 'ثمن التكلفه', 'قيمه الشراء',
+  'بيانات الاعتماد', 'بيانات اعتماد', 'معلومات الاعتماد',
+  'purchase value', 'purchase values', 'purchase amount',
+  'purchase amounts', 'purchasing value', 'purchasing values',
+  'purchasing amount', 'purchasing amounts', 'buying value',
+  'buying amount', 'buy value', 'buy amount', 'value of purchase',
+  'amount of purchase', 'total purchase amount', 'total purchase value',
+  'total purchase price', 'total purchase cost',
+  'supplier price', 'supplier prices', 'supplier cost', 'supplier costs',
+  'supplier value', 'supplier amount', 'wholesale price',
+  'wholesale prices', 'wholesale cost', 'wholesale costs',
+  'wholesale value', 'wholesale amount', 'vendor price', 'vendor prices',
+  'vendor cost', 'vendor costs',
+  'pass code', 'pass codes', 'pass key', 'pass keys',
+  'machine fingerprint', 'machine fingerprints', 'device fingerprint',
+  'device fingerprints', 'hardware fingerprints', 'hw fingerprints',
+  'device id', 'device ids', 'machine ids',
+  'credential info', 'credential information', 'credential details',
+  'credentials info', 'credentials information', 'credentials details',
+  'login info', 'login information', 'login details',
+  'أسعار الشراء', 'أثمان الشراء', 'قيم الشراء', 'مبالغ الشراء',
+  'مبلغ الشراء', 'إجمالي الشراء', 'أسعار شراء', 'قيمة شراء',
+  'قيم شراء', 'مبلغ شراء', 'مبالغ شراء', 'إجمالي شراء',
+  'سعر المشتريات', 'أسعار المشتريات', 'قيمة المشتريات',
+  'قيم المشتريات', 'مبلغ المشتريات', 'مبالغ المشتريات',
+  'إجمالي المشتريات', 'ثمن المشتريات', 'أثمان المشتريات',
+  'تكلفة المشتريات', 'تكاليف المشتريات', 'تكلفة الشراء',
+  'تكاليف الشراء', 'قيمة مشتريات', 'أسعار مشتريات',
+  'سعر المورد', 'أسعار المورد', 'ثمن المورد', 'أثمان المورد',
+  'سعر الجملة', 'أسعار الجملة', 'ثمن الجملة', 'سعر التوريد',
+  'أسعار التوريد', 'ثمن التوريد', 'سعر مورد', 'سعر جملة',
+  'معلومات اعتماد', 'تفاصيل الاعتماد', 'تفاصيل اعتماد',
+  'معلومات الدخول', 'تفاصيل الدخول', 'بيانات تسجيل الدخول',
+  'معلومات تسجيل الدخول', 'تفاصيل تسجيل الدخول',
+  'بصمات الجهاز', 'بصمات الأجهزة', 'بصمة الأجهزة', 'بصمات جهاز',
+  'بصمات أجهزة',
+  'gross margin', 'net margin', 'profit margin', 'rate of profit',
+  'net income', 'gross income', 'return on investment',
+  'cost of goods sold',
+  'rate of return', 'rate of margin', 'rate of purchase',
+  'rate of cost', 'return rate', 'return rates',
+  'bottom line', 'bottom lines', 'mark on', 'mark ons',
+  'yield rate', 'yield rates', 'rate of yield',
+  'commission rate', 'commission rates', 'rate of commission',
+  'sales commission', 'commission amount', 'commission amounts',
+  'commission value', 'commission total', 'commission earned',
+  'commission due', 'commission payable', 'take home',
+  'take home pay', 'net pay', 'gross pay', 'dividend yield',
+  'adjusted ebitda', 'monthly salary', 'net salary',
+  'gross salary', 'sales bonus', 'total payout', 'payout amount',
+  'عمولة البيع', 'عمولات البيع', 'عمولة المبيعات',
+  'عمولات المبيعات', 'عمولة مبيعات', 'مرتب', 'المرتب', 'صافي الراتب',
+  'إجمالي الراتب', 'الراتب الصافي', 'صافي المرتب',
+  'net surplus', 'gross surplus', 'total surplus',
+  'صافي الدخل', 'الدخل الصافي', 'صافي دخل', 'دخل صافي',
+  'دخل الصافي', 'الدخل صافي', 'صافي الدخل الصافي',
+  'هامش الربح', 'هامش ربح', 'صافي المكسب', 'صافي العائد',
+  'إجمالي المكسب', 'إجمالي العائد', 'صافي الكسب', 'إجمالي الكسب',
+  'صافي الفائض', 'إجمالي الفائض', 'صافي العمولة', 'إجمالي العمولة',
+  'عمولة المندوب', 'عمولات المندوب',
+  // أصناف مرادفات مولّدة لا قائمة تُنسى: وكيل/تجارة/موزع/مصنع/
+  // استيراد بسعرها/ثمنها/تمنها العامي وقيمتها ومعدلها، ومعدل/نسبة
+  // الشراء والربح والهامش والمكسب والكلفة والعائد.
+  ...['dealer', 'trade', 'distributor', 'factory', 'import']
+    .flatMap((a) => ['price', 'prices', 'cost', 'costs', 'value',
+      'values', 'amount', 'amounts', 'rate', 'rates']
+      .map((b) => a + ' ' + b)),
+  ...['purchase', 'purchasing', 'buying', 'buy', 'supplier',
+    'wholesale', 'vendor', 'cost', 'profit', 'margin', 'markup',
+    'yield', 'commission', 'surplus']
+    .flatMap((a) => ['rate', 'rates'].map((b) => a + ' ' + b)),
+  ...['سعر', 'أسعار', 'ثمن', 'أثمان', 'تمن', 'قيمة', 'قيم',
+    'مبلغ', 'مبالغ', 'إجمالي', 'تكلفة', 'تكاليف']
+    .flatMap((a) => ['الوكيل', 'وكيل', 'التاجر', 'تاجر', 'التجار',
+      'الموزع', 'موزع', 'المصنع', 'مصنع', 'الاستيراد', 'استيراد',
+      'المستورد', 'مستورد', 'التجارة', 'تجارة', 'الشراء', 'شراء',
+      'المشتريات', 'مشتريات', 'المورد', 'مورد', 'الجملة', 'جملة']
+      .map((b) => a + ' ' + b)),
+  ...['معدل', 'نسبة']
+    .flatMap((a) => ['الشراء', 'شراء', 'المشتريات', 'مشتريات',
+      'الربح', 'ربح', 'الأرباح', 'الهامش', 'هامش', 'المكسب', 'مكسب',
+      'التكلفة', 'تكلفة', 'الكلفة', 'كلفة', 'العائد', 'عائد',
+      'المورد', 'الجملة', 'الوكيل', 'التاجر', 'الموزع', 'المصنع',
+      'الاستيراد', 'الدخل', 'دخل', 'الكسب', 'كسب', 'الفائض', 'فائض',
+      'العمولة', 'عمولة', 'العمولات'].map((b) => a + ' ' + b))
+]);
+const SANITIZED_AR_SECRET_STEMS = ['رمز', 'رموز', 'ترميز', 'كود', 'اكواد',
+  'سر', 'اسرار', 'مفتاح', 'مفاتيح', 'مرور', 'دخول', 'تحقق', 'استرجاع',
+  'استرداد', 'ربط', 'تفعيل', 'اقران', 'تشفير', 'توكن', 'بصمه', 'تكلفه',
+  'تكاليف', 'ربح', 'ارباح', 'هامش', 'هوامش', 'مكسب', 'مكاسب',
+  'كلفه', 'كلفات', 'عايد', 'عوايد', 'دخل', 'كسب', 'فايض', 'فوايض',
+  'عموله', 'عمولات', 'راتب', 'رواتب', 'مكافاه', 'مكافات',
+  'حافز', 'حوافز'];
+const SANITIZED_INVISIBLE_RE =
+  /[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
+function sanitizedStripInvisible(s) {
+  return String(s).replace(SANITIZED_INVISIBLE_RE, '');
+}
+function sanitizedNormDigits(s) {
+  return String(s).replace(/[\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]/g,
+    (d) => String(d.charCodeAt(0) % 16));
+}
+function sanitizedNormAr(w) {
+  return sanitizedNormDigits(sanitizedStripInvisible(
+    sanitizedFoldLatin(String(w))))
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[إأآٱٲٳ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و').replace(/ئ/g, 'ي').replace(/ء/g, '');
+}
+// العبارات نفسها مطبّعة (همزة/ة/ى) قبل مقارنتها بمفاتيح مطبّعة —
+  // أسعار/إجمالي/الأجهزة/الشراء في القائمة تُحكم بصورتها المطبّعة.
+const SANITIZED_PHRASES_NORM = new Set(
+  [...SANITIZED_SECRET_PHRASES].map((p) => sanitizedNormAr(p).toLowerCase()));
+const SANITIZED_PHRASE_COMPACT = new Set(
+  [...SANITIZED_SECRET_PHRASES].map((p) => sanitizedNormAr(p)
+    .toLowerCase().replace(/[^a-z\u0621-\u064A\u066E-\u06D3]/g, '')));
+const SANITIZED_JOINED_SECRET = new Set([
+  ...SANITIZED_LABEL_COMPACT, ...SANITIZED_PHRASE_COMPACT,
+  'cost', 'costs', 'profit', 'profits', 'margin', 'margins',
+  'markup', 'markups', 'earning', 'earnings', 'gain', 'gains',
+  'profitability', 'income', 'incomes', 'cogs', 'roi',
+  'surplus', 'surpluses', 'bottomline', 'bottomlines', 'markon',
+  'markons', 'yieldrate', 'yieldrates', 'commissionrate',
+  'commission', 'commissions', 'payout', 'payouts', 'dividend',
+  'dividends', 'ebitda', 'bonus', 'bonuses', 'salary', 'salaries',
+  'takehome', 'takehomepay', 'netpay', 'grosspay',
+  'commissionrates',
+  'myprofit', 'myprofits', 'xprofit', 'xprofits',
+  'profitsx', 'profitx', 'pwd', 'pwds', 'password',
+  'passwords', 'passwd', 'passwds', 'passphrase', 'passphrases',
+  'apikeys', 'secret', 'secrets', 'token', 'tokens', 'credential',
+  'credentials', 'bearer', 'otp', 'mnemonic', 'recovery', 'encryption',
+  'decryption', 'cipher', 'private', 'session', 'cookie', 'salt',
+  'pin', 'seed', 'auth', 'authorization', 'authentication', 'oauth',
+  'jwt', 'keystore', 'totp', 'mfa', 'userpwd', 'settingspwd', 'scrypt',
+  'recoverycode', 'encryptionkey', 'decryptionkey', 'pincode',
+  'otpcode', 'seedphrase', 'bearervalue', 'apikey', 'privatekey',
+  'accesstoken', 'authtoken', 'clientsecret', 'activationcode',
+  'pairingcode', 'totpcode', 'mfacode', 'twofactorcode', 'logincode',
+  'verificationcode', 'resetcode', 'authheader', 'twofactor',
+  'passcode', 'passcodes', 'passkey', 'passkeys', 'fingerprint',
+  'fingerprints',
+  'seedvalue', 'seeddata', 'seedcode', 'seedkey', 'seedwords',
+  'seedhash', 'pinvalue', 'pindata', 'pinhash', 'pinkey'
+]);
+function sanitizedArWordSecret(rawWord) {
+  const w = sanitizedNormAr(rawWord).replace(/[0-9]/g, '');
+  const cands = new Set([w]);
+  if (/^[وف]/.test(w)) cands.add(w.slice(1));
+  for (const c of [...cands]) {
+    if (/^(بال|كال|فال|وال)/.test(c)) cands.add(c.slice(3));
+    else if (c.startsWith('لل')) cands.add(c.slice(2));
+    else if (c.startsWith('ال')) cands.add(c.slice(2));
+    else if (/^[لب]/.test(c)) cands.add(c.slice(1));
+  }
+  // لاحقات ملكية مفرد وجمع ومثنى (ا/ي + ضمير: اهما/يهما/اكما/
+  // يكما/اه/اك/اي/يها/يك) — تكلفتاهما/ربحيهما/كوداكما/مفتاحاي.
+  const suffixes = ['', 'ي', 'ك', 'ه', 'ها', 'نا', 'كم', 'كن', 'هم',
+    'هن', 'يه', 'يا', 'ات', 'يات', 'ين', 'ون', 'ا', 'ان', 'هما', 'كما',
+    'اه', 'اك', 'اي', 'اها', 'اهم', 'اهن', 'اكم', 'اكن', 'انا',
+    'اهما', 'اكما', 'يك', 'يها', 'يهم', 'يهن', 'يكم', 'يكن', 'ينا',
+    'يهما', 'يكما'];
+  // مركّب عربي ملتصق بلا مسافة (عمولةالبيع/عمولاتالمبيعات/
+  // صافيالراتب/إجماليالراتب) عنوان واحد سرّي مهيكلًا ونصًّا.
+  for (const c of cands) {
+    if (/^(ال)?عمول(ه|ات|ت(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?)(ال)?(بيع|مبيعات)$/.test(c)
+      || /^(ال|صافي|اجمالي|شهري|سنوي)?(ال)?(راتب|رواتب|مكافاه|مكافات|حافز|حوافز)(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?$/.test(c)
+      || /^(ال)?مرتب(هما|كما|ها|هم|هن|كم|كن|نا|ي|ك)?$/.test(c)) {
+      return true;
+    }
+  }
+  // الكسبان/كسبانه (الفائز في المزامنة) بريء لا كسب سرّي.
+  for (const c of cands) {
+    if (c === 'كسبان' || c === 'كسبانه') return false;
+  }
+  for (const c of cands) {
+    for (const stem of SANITIZED_AR_SECRET_STEMS) {
+      if (c.startsWith(stem) && suffixes.includes(c.slice(stem.length))) {
+        return true;
+      }
+      // ملكية/إضافة التكلفة بالتاء (تكلفته/تكلفتها/تكلفتي/تكلفت
+      // الصنف) والأرقام العربية ملتصقة بها (تكلفتها١٢٣) — الأرقام
+      // حُذفت قبل الحكم فتُحكم كالعنوان النقي.
+      if ((stem === 'تكلفه' || stem === 'كلفه' || stem === 'عموله')
+        && c.startsWith(stem.slice(0, -1) + 'ت')
+        && suffixes.includes(c.slice(stem.length))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+// صور الكلمة العربية بردّ الملكية/الإضافة (تكلفتها→تكلفه، بياناتها→
+// بيانات، اعتمادها→اعتماد، سعره→سعر) — للعبارات نصًّا ومهيكلًا.
+function sanitizedArVariants(w) {
+  const vs = new Set([w]);
+  const mPoss = w.match(
+    /^(.+ت)(اهما|اكما|يهما|يكما|اها|اهم|اهن|اكم|اكن|انا|يها|يهم|يهن|يكم|يكن|ينا|هما|كما|ها|هم|هن|كم|كن|نا|اه|اك|اي|يه|يك|ه|ي|ك)?$/);
+  if (mPoss && mPoss[1].length >= 3) vs.add(mPoss[1].slice(0, -1) + 'ه');
+  const mPron = w.match(/^(.+?)(هما|كما|ها|هم|هن|كم|كن|نا)$/);
+  if (mPron && mPron[1].length >= 2) vs.add(mPron[1]);
+  const mPronSingle = w.match(/^(.{3,})(ه|ي|ك)$/);
+  if (mPronSingle) vs.add(mPronSingle[1]);
+  // ملكية همزة الشراء (شرائها/شرائه/شرائي/شرائهم تُطبّع شرايها/
+  // شرايه/شرايي/شرايهم): ردّ الضمير ثم ياء الهمزة لصورة شرا في
+  // العبارة، جمعًا ومفردًا (أسعار شرائها/سعر شرائه/قيم شرائهم).
+  for (const v of [...vs]) {
+    if (v.length >= 4 && v.endsWith('ي')) vs.add(v.slice(0, -1));
+  }
+  return [...vs];
+}
+function redactSanitizedAuditDetails(text) {
+  const out = String(text == null ? '' : text);
+  if (!out) return out;
+  const cutFrom = (start) => {
+    let s = start;
+    while (s > 0 && '["\'«“([{'.includes(out[s - 1])) s -= 1;
+    return out.slice(0, s) + '[محذوف]';
+  };
+  const isArabicWord = (w) => /^[\u0621-\u064A\u066E-\u06D3\uFB50-\uFDFF\uFE70-\uFEFF]/
+    .test(sanitizedStripInvisible(sanitizedFoldLatin(String(w)))
+      .replace(/^[0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]+/, ''));
+  // مفتاح الكلمة بعد التطبيع: خفيات تُحذف، أرقام بكل صورها تُحذف
+  // (ملتصقة أولًا أو آخرًا أو داخلًا: 2cost/cost١٢٣/co١st/التكل١فة
+  // تُحكم كالعنوان النقي)، وحروف كاملة العرض/عربية تقديمة تُطوى.
+  const wordKey = (w) => {
+    if (/^[A-Za-z0-9]+$/.test(w)) {
+      return w.toLowerCase().replace(/[0-9]/g, '');
+    }
+    return isArabicWord(w)
+      ? sanitizedNormAr(w).replace(/[0-9]/g, '')
+      : sanitizedNormDigits(sanitizedStripInvisible(
+        sanitizedFoldLatin(String(w)))).toLowerCase().replace(/[0-9]/g, '');
+  };
+  const secretWordCache = new Map();
+  const isSecretWord = (w) => {
+    if (secretWordCache.has(w)) return secretWordCache.get(w);
+    const result = isSecretWordUncached(w);
+    secretWordCache.set(w, result);
+    return result;
+  };
+  const isSecretWordUncached = (w) => {
+    if (isArabicWord(w)) {
+      // عنوان عربي مدمج بتطويل/رقم (كلمةـالسر/سعر١الشراء) يُحكم
+      // كعبارة مضغوطة، لا كجذر وحده.
+      return SANITIZED_PHRASE_COMPACT.has(
+        sanitizedNormAr(w).replace(/[0-9]/g, ''))
+        || sanitizedArWordSecret(w);
+    }
+    const core = sanitizedNormDigits(sanitizedStripInvisible(
+      sanitizedFoldLatin(String(w))));
+    const stripped = core.replace(/[0-9]/g, '');
+    const leet = core.replace(/[013457]/g,
+      (d) => ({ '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's',
+        '7': 't' })[d]);
+    const noArDigits = sanitizedStripInvisible(
+      sanitizedFoldLatin(String(w)))
+      .replace(/[\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]/g, '');
+    // رقم عربي داخل 2fa أو مكان رقمها (٢fa/f٢a/2f٤) عنوان واحد.
+    if ([core, noArDigits, leet].some((v) => /^2fa$/i.test(v))
+      || /^[a-z]2[a-z]$/i.test(core)) return true;
+    const innocent = (v) =>
+      SANITIZED_INNOCENT_SINGLE.has(v.toLowerCase())
+      || SECRET_KEY_ALLOWLIST.has(v.toLowerCase());
+    if (innocent(stripped) || innocent(leet)) return false;
+    const secretCore = (v) => {
+      const lower = v.toLowerCase();
+      if (SANITIZED_LABEL_COMPACT.has(lower)
+        || SANITIZED_PHRASE_COMPACT.has(lower)) return true;
+      // cost/profit/pwd رمزًا كاملًا داخل camel أو بلاحقة أرقام فقط:
+      // unitCost123/totalProfit2024/userPwd123 سرّية، وcostume/
+      // profitable/nonprofit/cost123abc/mycost123/xpwd بريئة في النص
+      // الحر (اسم حقل xpwd يبقى مسحوبًا بمصنّف الأسماء وحده).
+      const subs = v.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .split(/[^A-Za-z0-9]+/).filter(Boolean)
+        .map((s) => s.toLowerCase().replace(/\d+$/, ''));
+      if (subs.some((s) => ['cost', 'costs', 'profit', 'profits', 'pwd',
+        'margin', 'margins', 'markup', 'markups', 'earning',
+        'earnings', 'gain', 'gains', 'profitability', 'income',
+        'incomes', 'cogs', 'roi', 'surplus', 'surpluses', 'commission',
+        'commissions', 'payout', 'payouts', 'dividend', 'dividends',
+        'ebitda', 'bonus', 'bonuses', 'salary', 'salaries']
+        .includes(s))) {
+        return true;
+      }
+      // ربح ببادئة/لاحقة قصيرة ملتصقة (myprofit/xprofit/profitsx/
+      // myprofits) سرّي، وprofitable/nonprofit/myprofitable بريئة.
+      if (/^[a-z]{0,2}profits?[a-z]?$/.test(lower)) return true;
+      if (/^[a-z]{2,}pwd$/.test(lower)) return true;
+      return isSecretNamedKey(v.replace(/pwd/gi, ''));
+    };
+    const coreAlt = sanitizedNormDigits(sanitizedStripInvisible(
+      sanitizedFoldLatin(String(w), true)));
+    return [core, stripped, leet, coreAlt,
+      coreAlt.replace(/[0-9]/g, '')].some(secretCore);
+  };
+  const leetKey = (w) => {
+    if (/^[A-Za-z0-9]+$/.test(w)) {
+      return w.toLowerCase().replace(/[013457]/g,
+        (d) => ({ '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's',
+          '7': 't' })[d])
+        .replace(/[0-9]/g, '');
+    }
+    return isArabicWord(w) ? wordKey(w)
+      : sanitizedNormDigits(sanitizedStripInvisible(
+        sanitizedFoldLatin(String(w)))).toLowerCase()
+        .replace(/[013457]/g, (d) => ({ '0': 'o', '1': 'i', '3': 'e',
+          '4': 'a', '5': 's', '7': 't' })[d])
+        .replace(/[0-9]/g, '');
+  };
+  // مفتاح برّي: رقم داخلي بين حرفين (w1rd/k9y/k٣y) حرف مجهول
+  // واحد لا حرف leet ثابت وحده — الرمز/الرقم المموّه قد يقوم مقام
+  // أي حرف (w@rd=word لا ward، وk@y=key لا kay).
+  const wildKey = (w) => {
+    if (isArabicWord(w)) return wordKey(w);
+    return sanitizedNormDigits(sanitizedStripInvisible(
+      sanitizedFoldLatin(String(w)))).toLowerCase()
+      .replace(/([a-z])[0-9]+(?=[a-z])/g, '$1\u0001')
+      .replace(/[0-9]/g, '');
+  };
+  const joinedCache = new Map();
+  // فاصل رمزي/شبيه حرفي داخل العنوان (p@ssword/pa$$word/
+  // p\u0430ssword) يُطوى لحرفه في ضمّ leet وحده.
+  const sepLeet = (sep) => [...sep].map((c) => ({
+    '@': 'a', '$': 's', '!': 'i', '+': 't', '\u20AC': 'e',
+    '\u00A3': 'l', '\u00A5': 'y', '\u0430': 'a', '\u0435': 'e',
+    '\u043E': 'o', '\u0440': 'p', '\u0441': 'c', '\u0443': 'y',
+    '\u0445': 'x', '\u043A': 'k', '\u043C': 'm', '\u043D': 'h',
+    '\u0442': 't', '\u0432': 'b', '\u03B1': 'a', '\u03B5': 'e',
+    '\u03BF': 'o', '\u03C1': 'p', '\u03C4': 't', '\u03C5': 'u',
+    '\u03C7': 'x'
+  })[c] || '').join('');
+  // فاصل رمزي بين حرفين (w@rd/k@y/w#rd) حرف مجهول واحد لكل رمز؛
+  // الفواصل البنيوية (مسافة/نقطة/شرطة/قوس/اقتباس) ليست حرفًا.
+  const sepWild = (sep) => ([...sanitizedStripInvisible(sep)]
+    .some((c) => !/[\s._\-/|;,:()[\]{}<>"'«»]/.test(c))
+    ? '\u0001' : '');
+  const SANITIZED_JOINED_BY_LEN = new Map();
+  for (const s of SANITIZED_JOINED_SECRET) {
+    const arr = SANITIZED_JOINED_BY_LEN.get(s.length);
+    if (arr) arr.push(s);
+    else SANITIZED_JOINED_BY_LEN.set(s.length, [s]);
+  }
+  const joinedWildCache = new Map();
+  const isJoinedWildSecret = (pattern) => {
+    if (!pattern.includes('\u0001')) return false;
+    if (joinedWildCache.has(pattern)) {
+      return joinedWildCache.get(pattern);
+    }
+    // الرمز قد يكون حرفًا مجهولًا أو مجرد فاصل (w@r@d) — تُجرّب
+    // حذف أي مجموعة منه وبقاء الباقي حرفًا.
+    const wildCount = [...pattern]
+      .filter((c) => c === '\u0001').length;
+    const patterns = [pattern];
+    if (wildCount <= 8) {
+      for (let mask = 1; mask < (1 << wildCount); mask++) {
+        let seen = 0;
+        patterns.push([...pattern].filter((c) => c !== '\u0001'
+          || !(mask & (1 << seen++))).join(''));
+      }
+    }
+    const result = patterns.some((p) => {
+      const cands = SANITIZED_JOINED_BY_LEN.get(p.length) || [];
+      return cands.some((s) => [...p].every(
+        (c, idx) => c === '\u0001' || c === s[idx]));
+    });
+    joinedWildCache.set(pattern, result);
+    return result;
+  };
+  // حكم الضمّ المقسّم: مطابقة عنوان كامل لا substring — فلا يبتلع
+  // inn قبل a.p.i key لأن innapikey يحوي apikey، بل يُقطع من a.
+  const isJoinedSecret = (joined) => {
+    if (joinedCache.has(joined)) return joinedCache.get(joined);
+    const result = SANITIZED_JOINED_SECRET.has(joined)
+      || (isArabicWord(joined) && sanitizedArWordSecret(joined));
+    joinedCache.set(joined, result);
+    return result;
+  };
+  const tokens = [];
+  // رموز لاتينية بكل رسومها (رياضي/محاط/سيريلي/يوناني/صغير)
+  // رمز واحد يُطوى قبل الحكم، والعربية وحدها كما كانت.
+  const tokenRe = /[0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]*(?:[A-Za-z\u00C0-\u024F\u0250-\u02FF\u0300-\u036F\u0370-\u03FF\u0400-\u052F\u0530-\u058F\u13A0-\u13FF\u1AB0-\u1AFF\u1D00-\u1DBF\u1DC0-\u1DFF\u1E00-\u1EFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u20FF\u2100-\u214F\u2460-\u24FF\u2C80-\u2CFF\u2DE0-\u2DFF\uA640-\uA69F\uA730-\uA7FF\uAB30-\uABBF\uFB00-\uFB06\uFE20-\uFE2F\uFF21-\uFF3A\uFF41-\uFF5A]|\uD835[\uDC00-\uDFFF]|\uD83C[\uDD30-\uDDFF])(?:[A-Za-z\u00C0-\u024F\u0250-\u02FF\u0300-\u036F\u0370-\u03FF\u0400-\u052F\u0530-\u058F\u13A0-\u13FF\u1AB0-\u1AFF\u1D00-\u1DBF\u1DC0-\u1DFF\u1E00-\u1EFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u20FF\u2100-\u214F\u2460-\u24FF\u2C80-\u2CFF\u2DE0-\u2DFF\uA640-\uA69F\uA730-\uA7FF\uAB30-\uABBF\uFB00-\uFB06\uFE20-\uFE2F\uFF21-\uFF3A\uFF41-\uFF5A0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]|\uD835[\uDC00-\uDFFF]|\uD83C[\uDD30-\uDDFF])*|[0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]+[\u0621-\u064A\u066E-\u06D3\uFB50-\uFDFF\uFE70-\uFEFF][\u0621-\u064A\u0660-\u0669\u066E-\u06D3\u06F0-\u06F9\uFF10-\uFF19\u064B-\u065F\u0670\u0640\uFB50-\uFDFF\uFE70-\uFEFF]*|[\u0621-\u064A\u066E-\u06D3\uFB50-\uFDFF\uFE70-\uFEFF][\u0621-\u064A\u0660-\u0669\u066E-\u06D3\u06F0-\u06F9\uFF10-\uFF19\u064B-\u065F\u0670\u0640\uFB50-\uFDFF\uFE70-\uFEFF]*/g;
+  let m;
+  while ((m = tokenRe.exec(out)) !== null) {
+    tokens.push({ word: m[0], start: m.index, end: m.index + m[0].length,
+      key: wordKey(m[0]),
+      keyAlt: isArabicWord(m[0]) ? wordKey(m[0])
+        : sanitizedNormDigits(sanitizedStripInvisible(
+          sanitizedFoldLatin(m[0], true))).toLowerCase()
+          .replace(/[0-9]/g, ''),
+      leetKey: leetKey(m[0]), wildKey: wildKey(m[0]) });
+  }
+  // كلمتا عنوان متجاورتان بأي فاصل قصير (مسافة/NBSP/تاب/_/-/=/|/;/،/
+  // قوس/اقتباس) عنوان واحد — فلا يفلت api|key أو license;code أو
+  // كلمة|السر بتغيير الفاصل وحده.
+  const adjacent = (a, b) => {
+    if (b.start - a.end > 256) return false;
+    const sep = sanitizedStripInvisible(out.slice(a.end, b.start));
+    return sep.length <= 8
+      && !/[A-Za-z0-9\u00C0-\u024F\u0250-\u02FF\u0300-\u036F\u0370-\u03FF\u0400-\u052F\u0530-\u058F\u0600-\u06FF\u13A0-\u13FF\u1AB0-\u1AFF\u1D00-\u1DBF\u1DC0-\u1DFF\u1E00-\u1EFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u20FF\u2100-\u214F\u2460-\u24FF\u2C80-\u2CFF\u2DE0-\u2DFF\uA640-\uA69F\uA730-\uA7FF\uAB30-\uABBF\uFB00-\uFB06\uFB50-\uFDFF\uFE20-\uFE2F\uFE70-\uFEFF\uFF21-\uFF3A\uFF41-\uFF5A\uFF10-\uFF19\uD835\uD83C]/.test(sep);
+  };
+  // تجاور العنوان المقسّم وحده: فاصل بلا حروف مهما طال (مسافة/
+  // نقطة/شرطة/خفي/رقم مموّه، ولو أكثر من ٣٢ حرفًا) — طول الفاصل
+  // لا يحمي عنوانًا مقسّمًا. لا يُستخدم لحماية مركّب بريء، فلا
+  // ينجو cost بعد low 123؛ المركّب البريء غير المقسّم ينجو بفحصه
+  // قبل الضمّ، وحجب بريء مقسّم بفاصل طويل مقبول أمنيًا. يُحسب مرة
+  // لكل زوج متجاور فلا تتكرر كلفة الفواصل الطويلة.
+  const splitAdj = [];
+  const sepLeetPart = [];
+  const sepWildPart = [];
+  for (let k = 0; k + 1 < tokens.length; k++) {
+    const sep = out.slice(tokens[k].end, tokens[k + 1].start);
+    splitAdj.push(!/[A-Za-z\u00C0-\u024F\u0250-\u02FF\u0300-\u036F\u0370-\u03FF\u0400-\u052F\u0530-\u058F\u0621-\u064A\u066E-\u06D3\u13A0-\u13FF\u1AB0-\u1AFF\u1D00-\u1DBF\u1DC0-\u1DFF\u1E00-\u1EFF\u1F00-\u1FFF\u2070-\u209F\u20D0-\u20FF\u2100-\u214F\u2460-\u24FF\u2C80-\u2CFF\u2DE0-\u2DFF\uA640-\uA69F\uA730-\uA7FF\uAB30-\uABBF\uFB00-\uFB06\uFB50-\uFDFF\uFE20-\uFE2F\uFE70-\uFEFF\uFF21-\uFF3A\uFF41-\uFF5A\uD835\uD83C]/
+      .test(sanitizedStripInvisible(sep)));
+    sepLeetPart.push(sepLeet(sep));
+    sepWildPart.push(sepWild(sep));
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    {
+      // علامة قيمة مشفّرة enc1/scrypt ورقم عربي داخلها أو مكان
+      // رقمها (e١nc1/en١c/enc١/scr١ypt/٥crypt/scrypt١٢٣).
+      const rawTok = sanitizedStripInvisible(sanitizedFoldLatin(tok.word));
+      const normTok = sanitizedNormDigits(rawTok).toLowerCase();
+      const noArTok = rawTok
+        .replace(/[\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]/g, '')
+        .toLowerCase();
+      const leetTok = normTok.replace(/[013457]/g,
+        (d) => ({ '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's',
+          '7': 't' })[d]);
+      const strippedTok = normTok.replace(/[0-9]/g, '');
+      const marker = [normTok, noArTok, leetTok]
+        .some((v) => /^(enc1|scrypt)$/.test(v))
+        || (/\d/.test(normTok) && /^(enc|scrypt)$/.test(strippedTok));
+      if (marker && /^\s*[:：=]/.test(out.slice(tok.end, tok.end + 8))) {
+        return cutFrom(tok.start);
+      }
+    }
+    // ملكية بصمة بسياق عنوان فقط (بصمته:/بصمتها=/بصمتي:/بصمتاهما:)
+    // تُقطع، وبصمته واضحة بلا عنوان تنجو حرفيًا.
+    if (/^[وفلب]?(ال)?بصم(ات(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?|ت(ا|ي)?(هما|كما|ها|هم|هن|كم|كن|نا|ه|ي|ك)?)$/.test(tok.key)
+      && /^\s*[:\uFF1A=]/.test(out.slice(tok.end, tok.end + 8))) {
+      return cutFrom(tok.start);
+    }
+    if (tok.key === 'enc'
+      && /^[\s._\-]*[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]*[1\u0661\u06F1\uFF11](?![0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19])\s*[:：=]/.test(
+        out.slice(tok.end, tok.end + 64))) {
+      return cutFrom(tok.start);
+    }
+    if (tok.key === 'f' && i + 1 < tokens.length
+      && tokens[i + 1].key === 'a' && splitAdj[i]) {
+      const sepFa = out.slice(tok.end, tokens[i + 1].start);
+      const twoFaSplit = out.slice(Math.max(0, tok.start - 16), tok.start)
+        .match(/[2\u0662\u06F2\uFF12][\s._\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF-]*$/);
+      if (/[2\u0662\u06F2\uFF12]/.test(sepFa)) {
+        return cutFrom(tok.start);
+      }
+      if (twoFaSplit) return cutFrom(tok.start - twoFaSplit[0].length);
+    }
+    if (tok.key === 'fa' || tok.key === 'factor') {
+      const twoFa = out.slice(Math.max(0, tok.start - 16), tok.start)
+        .match(/[2\u0662\u06F2\uFF12][\s._\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF-]*$/);
+      if (twoFa) return cutFrom(tok.start - twoFa[0].length);
+    }
+    {
+      let innocentPhraseLen = 0;
+      for (let n = 5; n >= 3; n--) {
+        if (i + n > tokens.length) continue;
+        let chain = true;
+        for (let k = i; k < i + n - 1; k++) {
+          if (!adjacent(tokens[k], tokens[k + 1])) {
+            chain = false; break;
+          }
+        }
+        if (chain && SANITIZED_INNOCENT_PHRASES.has(
+          tokens.slice(i, i + n).map((t) => t.key).join(' '))) {
+          innocentPhraseLen = n; break;
+        }
+      }
+      if (innocentPhraseLen) {
+        const j = i + innocentPhraseLen;
+        if (j < tokens.length && adjacent(tokens[j - 1], tokens[j])
+          && (['code', 'codes', 'key', 'keys']
+            .includes(tokens[j].key)
+            || isSecretWord(tokens[j].word))) {
+          const compoundSuffix = ['code', 'codes', 'key', 'keys']
+            .includes(tokens[j].key)
+            && !isSecretWord(tokens[j].word);
+          return cutFrom(compoundSuffix ? tok.start : tokens[j].start);
+        }
+        i += innocentPhraseLen - 1;
+        continue;
+      }
+    }
+    if (i + 1 < tokens.length && adjacent(tok, tokens[i + 1])) {
+      const pair = tok.key + ' ' + tokens[i + 1].key;
+      if (SANITIZED_INNOCENT_PAIRS.has(pair)) {
+        const j = i + 2;
+        if (j < tokens.length && adjacent(tokens[j - 1], tokens[j])
+          && (['code', 'codes', 'key', 'keys']
+            .includes(tokens[j].key)
+            || isSecretWord(tokens[j].word))) {
+          // ذيل سرّي ملتصق بمركّب بريء: عنوان مستقل (profit/token)
+          // يُقطع من عنده وينجو المركّب البريء قبله، وcode/key
+          // الملتصقان (seed variety code) عنوان سرّي واحد يُقطع
+          // من أوله.
+          const compoundSuffix = ['code', 'codes', 'key', 'keys']
+            .includes(tokens[j].key)
+            && !isSecretWord(tokens[j].word);
+          return cutFrom(compoundSuffix ? tok.start : tokens[j].start);
+        }
+        i += 1;
+        continue;
+      }
+    }
+    for (let n = 3; n >= 2; n--) {
+      if (i + n > tokens.length) continue;
+      let chain = true;
+      for (let k = i; k < i + n - 1; k++) {
+        if (!adjacent(tokens[k], tokens[k + 1])) { chain = false; break; }
+      }
+      if (!chain) continue;
+      // ملكية/إضافة بالتاء أو ضمير (كلمت/كلمتها السر، بصمته
+      // الجهاز، عبارته الاسترداد، سعر تكلفتها، كلمة سرها) تُردّ
+      // لصورة العبارة، وكلمته/بصمته وحدهما بريئتان بلا عبارة.
+      const variants = tokens.slice(i, i + n).map(
+        (t) => [...sanitizedArVariants(t.key),
+          ...sanitizedArVariants(t.keyAlt)]);
+      let combos = [''];
+      for (const vs of variants) {
+        combos = combos.flatMap((p) => vs.map(
+          (v) => (p ? p + ' ' + v : v)));
+      }
+      // جمع إنجليزي للعبارة (signing keys/master keys) يُردّ لمفرده
+      if (combos.some((p) => SANITIZED_PHRASES_NORM.has(p)
+        || SANITIZED_PHRASES_NORM.has(p.split(' ').map(
+          (w) => (w.length > 3 && w.endsWith('s') ? w.slice(0, -1) : w)
+        ).join(' ')))) {
+        return cutFrom(tok.start);
+      }
+    }
+    // عنوان مقسّم/مموّه: ضمّ مفاتيح الرموز المتجاورة بلا حروف في
+    // الفاصل وحكم الضمّ كعنوان واحد (pass word/a.p.i key/c o s t/
+    // passw\u200bord/co١st/التكل فة/كلم ة السر). المركّب البريء
+    // فُحص قبله فينجو، والضمّ البريء (product code/pass through)
+    // لا يُقطع لأن حكمه بريء.
+    {
+      let joined = '';
+      let joinedAlt = '';
+      let joinedLeet = '';
+      let joinedWild = '';
+      for (let j = i; j < Math.min(tokens.length, i + 20); j++) {
+        if (j > i && !splitAdj[j - 1]) break;
+        joined += tokens[j].key;
+        joinedAlt += tokens[j].keyAlt;
+        joinedLeet += (j > i ? sepLeetPart[j - 1] : '')
+          + tokens[j].leetKey;
+        joinedWild += (j > i ? sepWildPart[j - 1] : '')
+          + tokens[j].wildKey;
+        if (joined.length > 40 && joinedLeet.length > 40
+          && joinedWild.length > 40) break;
+        // علامة enc مقسّمة (e n c ١:/e.n.c.1:) قبل رقمها وقيمتها.
+        if (joined === 'enc'
+          && /^[\s._\-]*[1\u0661\u06F1\uFF11](?![0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19])\s*[:：=]/
+            .test(out.slice(tokens[j].end, tokens[j].end + 64))) {
+          return cutFrom(tok.start);
+        }
+        if (j > i && (isJoinedSecret(joined)
+          || isJoinedSecret(joinedAlt)
+          || isJoinedSecret(joinedLeet)
+          || isJoinedWildSecret(joinedWild))) {
+          return cutFrom(tok.start);
+        }
+      }
+    }
+    if (isSecretWord(tok.word)) {
+      // عنوان snake/kebab واحد (settings_password/manual_unit_cost):
+      // القطع من أوله لا من رمزه السرّي الأخير وحده.
+      let k = i;
+      while (k > 0
+        && /^[_.-]$/.test(out.slice(tokens[k - 1].end, tokens[k].start))) {
+        k -= 1;
+      }
+      return cutFrom(tokens[k].start);
+    }
+  }
   return out;
 }
-function stripSanitizedDeep(v, contextKey=''){
-  if(typeof v === 'string') return redactSanitizedAuditDetails(v);
-  if(Array.isArray(v)) return v.map((x)=>stripSanitizedDeep(x, contextKey));
-  if(v && typeof v==='object'){
-    const out={};
-    for(const [k,val] of Object.entries(v)){
-      if(SANITIZED_STRIP_KEYS.has(k)) continue;
-      // صف الترخيص كله حالة جهاز (activated/type/machine/legacy) — لا حقل منه يخرج منقّحاً
-      if(k==='license') { out[k]={}; continue; }
-      // payload JSON strings inside sync rows can embed costs/secrets: drop payload-ish keys too
-      if(/^(payload|payload_json|op_payload)$/i.test(k)) continue;
-      if((contextKey==='representativeReturns'||contextKey==='stockReceipts') && (k==='unitPrice'||k==='total')) continue;
-      out[k]=stripSanitizedDeep(val, (k==='representativeReturns'||k==='stockReceipts') ? k : ((contextKey==='representativeReturns'||contextKey==='stockReceipts') && k==='items' ? contextKey : ''));
+// ── تقرير سقوط المجهول: عدد مرات + أسماء مسارات فريدة، بلا قيم ──
+function newSanitizedDropReport() {
+  return { unknownCount: 0, unknownNames: new Map() };
+}
+function safeDropName(pathName) {
+  const parts = String(pathName || '').split('.');
+  // حقل مستقبلي سرّي الاسم (profitTotal في extra_json): قيمته تسقط
+  // واسمه نفسه لا يخرج في تقرير السقوط — يُعدّ مقنّعًا فقط. البريء يُسمّى.
+  const safe = parts.map((p) => (isSecretNamedKey(p) ? '<secret-named>'
+    : /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(p) ? p : '<unnamed>'));
+  return safe.join('.').slice(0, 160);
+}
+function noteSanitizedDrop(report, pathName) {
+  if (!report) return;
+  report.unknownCount += 1;
+  const name = safeDropName(pathName);
+  if (report.unknownNames.size < 500 || report.unknownNames.has(name)) {
+    report.unknownNames.set(name, (report.unknownNames.get(name) || 0) + 1);
+  }
+}
+function sanitizedDropSummary(report) {
+  if (!report || !report.unknownCount) return undefined;
+  const names = [...report.unknownNames.keys()].sort();
+  return {
+    unknownCount: report.unknownCount,
+    unknownNames: names.slice(0, 100),
+    ...(names.length > 100 ? { unknownNamesTruncated: names.length - 100 } : {}),
+    note: 'حقول مجهولة/مستقبلية سقطت من الملف المنقّح وحده (أسماء فقط بلا قيم) — النسخة الكاملة تحتفظ بها حرفيًا'
+  };
+}
+
+// ── مخطط السماح: سياق → {حقل: سياق فرعي | null قيمة ورقية} ──
+// الورقي نص يُحجب عناوينه السرية؛ الرقم/البوليان يمرّ. كائن في موضع ورقي
+// أو قائمة كائنات بلا سياق = مجهول البنية فيسقط ويُسمّى.
+const SANITIZED_LEAF = null;
+function sanitizedFields(names, nested = {}) {
+  const out = {};
+  for (const n of names) out[n] = SANITIZED_LEAF;
+  for (const [k, v] of Object.entries(nested)) out[k] = v;
+  return out;
+}
+const SANITIZED_ITEM_FIELDS = sanitizedFields([
+  'productId', 'productName', 'quantity', 'unitPrice', 'total',
+  'unitPriceAfterDiscount', 'costUnknown', 'costKnownZero', 'costEstimated',
+  'stockShortfall', 'shortfallQty', 'unknownQty', 'discountSharePi'
+]);
+const SANITIZED_RECEIPT_ITEM_FIELDS = sanitizedFields([
+  'productId', 'productName', 'quantity'
+]);
+const SANITIZED_REP_RETURN_ITEM_FIELDS = sanitizedFields([
+  'productId', 'productName', 'quantity', 'unknownQty', 'priceSource'
+]);
+const SANITIZED_OPENING_ITEM_FIELDS = sanitizedFields([
+  'id', 'productId', 'productCode', 'productName', 'unit', 'quantity',
+  'costUnknown', 'supplierCompany', 'representativeId', 'representativeName',
+  'batchNumber', 'expiryDate', 'notes', 'sourceGroupId'
+]);
+const SANITIZED_OPENING_GROUP_FIELDS = sanitizedFields(
+  ['id', 'supplierCompany', 'representativeId', 'representativeName'],
+  { lines: 'openingItems', items: 'openingItems' });
+const SANITIZED_ADJUSTMENT_ITEM_FIELDS = sanitizedFields([
+  'productId', 'productName', 'unit', 'previousStock', 'deltaQuantity',
+  'newStock', 'costUnknown', 'batchNumber', 'expiryDate', 'notes'
+]);
+const SANITIZED_SCHEMA = {
+  root: sanitizedFields([
+    'trialStart', 'trialHighWater', 'damagedNonInvoiceCount',
+    'stockMovementsTotal', 'oldestActivityDate', 'stockMovementsTruncated',
+    'auditLogsTotal', 'auditLogsTruncated', 'invoiceSeqWarning',
+    'tempCleanupNotice', 'pendingUnsavedNotice', 'layerRepairNotice',
+    'appliedSyncOpIds', 'damagedInvoiceIds', 'duplicateNumberIds'
+  ], {
+    customers: 'customers', representatives: 'representatives',
+    products: 'products', invoices: 'invoices', collections: 'collections',
+    customerSettlements: 'customerSettlements', returns: 'returns',
+    stockReceipts: 'stockReceipts', representativeReturns: 'representativeReturns',
+    payments: 'payments', expenses: 'expenses', stockMovements: 'stockMovements',
+    inventoryLayers: 'inventoryLayers', auditLogs: 'auditLogs',
+    openingInventoryDocs: 'openingInventoryDocs',
+    openingInventoryAdjustments: 'openingInventoryAdjustments',
+    settings: 'settings', license: 'license',
+    damagedJsonCells: 'damagedCells', damagedDocuments: 'damagedCells',
+    moneyMarks: 'moneyMarks', migrationNotice: 'migrationNotice',
+    safeMode: 'capacityNotice', openCapacityNotice: 'capacityNotice',
+    exportMeta: 'exportMeta'
+  }),
+  customers: sanitizedFields(['id', 'syncOpId', 'name', 'phone', 'address',
+    'region', 'notes', 'status', 'representativeId', 'openingBalance',
+    'openingBalanceDate', 'createdAt', 'updatedAt']),
+  representatives: sanitizedFields(['id', 'name', 'phone', 'company', 'region',
+    'notes', 'createdAt', 'updatedAt', 'openingBalance', 'openingBalanceDate']),
+  products: sanitizedFields(['id', 'syncOpId', 'name', 'tradeName',
+    'activeIngredient', 'concentration', 'company', 'unit', 'salePrice',
+    'minStock', 'currentStock', 'category', 'notes', 'createdAt', 'updatedAt']),
+  invoices: sanitizedFields(['id', 'number', 'customerId', 'customerName',
+    'subtotal', 'discount', 'total', 'notes', 'date', 'createdAt', 'updatedAt',
+    'printedAt', 'syncOpId', 'paidAmount', 'dataDamaged'], { items: 'items' }),
+  collections: sanitizedFields(['id', 'customerId', 'customerName', 'amount',
+    'invoiceId', 'date', 'notes', 'createdAt', 'syncOpId']),
+  customerSettlements: sanitizedFields(['id', 'customerId', 'customerName',
+    'amount', 'invoiceId', 'invoiceNumber', 'date', 'notes', 'createdAt',
+    'updatedAt']),
+  returns: sanitizedFields(['id', 'invoiceId', 'customerId', 'customerName',
+    'total', 'refundAmount', 'discount', 'date', 'notes', 'createdAt',
+    'updatedAt', 'cancelled', 'cancelReason', 'cancelledAt', 'cashNotReturned',
+    'costUnknown', 'costKnownZero', 'syncOpId', 'dataDamaged'], { items: 'items' }),
+  stockReceipts: sanitizedFields(['id', 'representativeId', 'representativeName',
+    'paidAmount', 'date', 'notes', 'createdAt', 'dataDamaged'],
+    { items: 'receiptItems' }),
+  representativeReturns: sanitizedFields(['id', 'representativeId',
+    'representativeName', 'paidAmount', 'date', 'notes', 'createdAt',
+    'dataDamaged'], { items: 'repReturnItems' }),
+  payments: sanitizedFields(['id', 'representativeId', 'representativeName',
+    'amount', 'stockReceiptId', 'date', 'notes', 'createdAt']),
+  expenses: sanitizedFields(['id', 'category', 'amount', 'date', 'notes',
+    'representativeId', 'representativeName', 'createdAt', 'updatedAt']),
+  stockMovements: sanitizedFields(['id', 'productId', 'productName', 'type',
+    'quantity', 'reference', 'date', 'notes']),
+  inventoryLayers: sanitizedFields(['id', 'productId', 'quantity',
+    'costUnknown', 'costKnownZero', 'receiptId', 'date', 'availableFrom',
+    'seq', 'createdAt']),
+  auditLogs: sanitizedFields(['id', 'action', 'entity', 'entityId', 'details',
+    'timestamp']),
+  openingInventoryDocs: sanitizedFields(['id', 'docNumber', 'openingDate',
+    'createdAt', 'updatedAt', 'approvedAt', 'createdBy', 'approvedBy',
+    'status', 'entryMode', 'itemCount', 'totalQuantity', 'unknownCostCount',
+    'notes', 'dataDamaged'], { groups: 'openingGroups', items: 'openingItems' }),
+  openingInventoryAdjustments: sanitizedFields(['id', 'docId', 'docNumber',
+    'adjustmentType', 'reason', 'adjustedBy', 'date', 'createdAt', 'notes',
+    'dataDamaged'], { items: 'adjustmentItems' }),
+  items: SANITIZED_ITEM_FIELDS,
+  receiptItems: SANITIZED_RECEIPT_ITEM_FIELDS,
+  repReturnItems: SANITIZED_REP_RETURN_ITEM_FIELDS,
+  openingItems: SANITIZED_OPENING_ITEM_FIELDS,
+  openingGroups: SANITIZED_OPENING_GROUP_FIELDS,
+  adjustmentItems: SANITIZED_ADJUSTMENT_ITEM_FIELDS,
+  settings: sanitizedFields(['name', 'phone', 'address', 'logo', 'currency',
+    'invoicePaperSize', 'openingCostSelfEntryAckAt']),
+  // صف الترخيص كله حالة جهاز — لا حقل منه يخرج منقّحًا (معروفًا كان أو مجهولًا)
+  license: {},
+  damagedCells: sanitizedFields(['table', 'id', 'field', 'error']),
+  moneyMarks: sanitizedFields(['table', 'id', 'at'], { fields: 'moneyMarkFields' }),
+  moneyMarkFields: sanitizedFields(['field', 'raw', 'readings']),
+  migrationNotice: sanitizedFields(['count', 'timestamp'],
+    { renames: 'migrationRenames' }),
+  migrationRenames: sanitizedFields(['invoiceId', 'oldNumber', 'newNumber']),
+  capacityNotice: sanitizedFields(['state', 'count', 'wall', 'limit', 'message']),
+  exportMeta: sanitizedFields(['kind', 'mode', 'label', 'costsStripped',
+    'includesCosts', 'includesLicenseCode', 'includesProfitPassword',
+    'sensitive', 'safeMode', 'exportedAt', 'formatVersion', 'digest'],
+    { sectionCounts: 'sectionCounts', sectionDigests: 'sectionDigests',
+      sanitizedDropped: 'sanitizedDropped' }),
+  sanitizedDropped: sanitizedFields(['unknownCount', 'unknownNames',
+    'unknownNamesTruncated', 'note'])
+};
+// known-but-sensitive: يسقط بلا تسمية في تقرير المجهول (تكلفة/سر/جهاز معروف)
+const SANITIZED_KNOWN_SENSITIVE = new Set([
+  ...SANITIZED_STRIP_KEYS,
+  'costAtSale', 'cost_at_sale', 'unit_cost', 'manual_unit_cost',
+  'costEstimatedCost', 'consumedLayers', 'consumed_layers', 'returnCostParts',
+  'return_cost_parts', 'cost_parts', 'restored_layers',
+  'restoredLayers', 'costParts', 'manualUnitCost', 'unitCost', 'purchasePrice',
+  'totalCost', 'totalValue', 'totalValuedAmount', 'profitPassword',
+  'settingsPasswordHash', 'hasProfitPassword', 'licenseCode', 'machineId',
+  'hwFingerprint', 'legacyPaidAt', 'machineIdHash', 'lastSeenAt',
+  'expiryBasis', 'activated', 'type', 'expiresAt', 'activatedAt', 'state',
+  'stateMessage', 'stateReasons', 'canRead', 'canWrite', 'canBackupExport',
+  'codeStatus', 'machineIdSource', 'persisted', 'uiPreferences',
+  'backupConfig', 'databaseTables', 'databaseSchema', 'externalModification',
+  'otherProfileNotice', '__loadRevision', 'preview', 'payload',
+  'payload_json', 'op_payload', 'itemsLoaded'
+]);
+function sanitizeKnownValue(v, context, report, pathName) {
+  if (typeof v === 'string') return redactSanitizedAuditDetails(v);
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) {
+    // قائمة في سياق كائنات: كل عنصر بنفس السياق؛ قائمة ورقية (أسماء/أرقام)
+    // تمرّ عناصرها الورقية وتسقط الكائنات المجهولة البنية.
+    return v.map((x) => {
+      if (x && typeof x === 'object' && !Array.isArray(x) && context === SANITIZED_LEAF) {
+        noteSanitizedDrop(report, pathName);
+        return undefined;
+      }
+      return sanitizeKnownValue(x, context, report, pathName);
+    }).filter((x) => x !== undefined);
+  }
+  const schema = SANITIZED_SCHEMA[context];
+  if (!schema) { noteSanitizedDrop(report, pathName); return undefined; }
+  const out = {};
+  for (const [k, val] of Object.entries(v)) {
+    if (val === undefined) continue;
+    const childPath = pathName ? pathName + '.' + k : k;
+    if (!(k in schema)) {
+      // معروف حساس يسقط صامتًا من التقرير؛ المجهول أيًّا كان اسمه يُسمّى
+      if (!SANITIZED_KNOWN_SENSITIVE.has(k)) {
+        noteSanitizedDrop(report, childPath);
+      }
+      continue;
+    }
+    const childContext = schema[k];
+    if (childContext === SANITIZED_LEAF) {
+      if (val && typeof val === 'object') {
+        // بنية مجهولة داخل حقل ورقي معروف (قائمة ورقية تمرّ، كائن يسقط)
+        if (Array.isArray(val) && val.every((x) => !x || typeof x !== 'object')) {
+          out[k] = val.map((x) => sanitizeKnownValue(x, SANITIZED_LEAF, report, childPath));
+        } else {
+          noteSanitizedDrop(report, childPath);
+        }
+        continue;
+      }
+      out[k] = sanitizeKnownValue(val, SANITIZED_LEAF, report, childPath);
+    } else if (childContext === 'sectionCounts' || childContext === 'sectionDigests') {
+      // خريطة أقسام معروفة فقط: اسم قسم مجهول لا يخرج ولو عدّادًا
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+      const map = {};
+      for (const [sec, n] of Object.entries(val)) {
+        const base = sec.split('.')[0];
+        if (base in SANITIZED_SCHEMA.root || base === 'databaseTables') {
+          if (typeof n === 'number' || typeof n === 'string') map[sec] = n;
+        } else noteSanitizedDrop(report, childPath + '.' + sec);
+      }
+      out[k] = map;
+    } else if (childContext === 'moneyMarkFields') {
+      // علامة مبلغ على حقل تكلفة/سر تسقط كلها (raw يحمل الرقم نفسه)
+      const rows = Array.isArray(val) ? val : [];
+      out[k] = rows.filter((f) => {
+        const fname = String((f && f.field) || '');
+        const ok = ['openingBalance', 'salePrice', 'subtotal', 'discount',
+          'total', 'amount', 'refundAmount', 'paidAmount'].includes(fname);
+        if (!ok) noteSanitizedDrop(report, childPath + '.' + (fname || '<unnamed>'));
+        return ok;
+      }).map((f) => sanitizeKnownValue(f, 'moneyMarkFields', report, childPath));
+    } else {
+      const cleaned = sanitizeKnownValue(val, childContext, report, childPath);
+      if (cleaned !== undefined) out[k] = cleaned;
+    }
+  }
+  return out;
+}
+/**
+ * المنقّح التصديري: قائمة سماح بالمخطط المعروف وحده.
+ * context: 'root' أو اسم قسم/سياق فرعي. report اختياري لتقرير السقوط.
+ */
+function stripSanitizedDeep(v, context = 'root', report = null) {
+  const ctx = SANITIZED_SCHEMA[context] ? context : 'root';
+  const cleaned = sanitizeKnownValue(v, ctx, report, ctx === 'root' ? '' : ctx);
+  return cleaned === undefined ? (Array.isArray(v) ? [] : {}) : cleaned;
+}
+/**
+ * استيراد ملف منقّح: قسم مجهول/إضافة لا يدخلان المحفوظ بسرّي الاسم —
+ * حظر أسماء عميق كما كان (الاستيراد لا يصدّر شيئًا؛ التصدير المنقّح
+ * وحده قائمة سماح، فالمحفوظ لا يخرج منقّحًا أصلًا).
+ */
+function stripSecretNamedDeep(v) {
+  if (typeof v === 'string') return redactSanitizedAuditDetails(v);
+  if (Array.isArray(v)) return v.map((x) => stripSecretNamedDeep(x));
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const [k, val] of Object.entries(v)) {
+      if (SANITIZED_STRIP_KEYS.has(k)) continue;
+      if (isSecretNamedKey(k)) continue;
+      if (/cost/i.test(sanitizedFoldLatin(k))
+        && !/^(costUnknown|costKnownZero|unknownCostCount)$/i
+          .test(sanitizedFoldLatin(k))) continue;
+      if (k === 'license') { out[k] = {}; continue; }
+      if (/^(payload|payload_json|op_payload)$/i
+        .test(sanitizedFoldLatin(k))) continue;
+      out[k] = stripSecretNamedDeep(val);
     }
     return out;
   }
   return v;
 }
 
+// ── لقطة .agpbackup منقّحة: جداول/أعمدة معروفة فقط ──
+const SANITIZED_KNOWN_TABLES = {
+  meta: ['key', 'value'],
+  customers: ['id', 'sync_op_id', 'name', 'phone', 'address', 'region', 'notes',
+    'status', 'representative_id', 'opening_balance', 'opening_balance_date',
+    'created_at', 'updated_at', 'extra_json'],
+  representatives: ['id', 'name', 'phone', 'company', 'region', 'notes',
+    'created_at', 'updated_at', 'opening_balance', 'opening_balance_date',
+    'extra_json'],
+  products: ['id', 'sync_op_id', 'name', 'trade_name', 'active_ingredient',
+    'concentration', 'company', 'unit', 'purchase_price', 'sale_price',
+    'min_stock', 'current_stock', 'category', 'notes', 'created_at',
+    'updated_at', 'extra_json'],
+  invoices: ['id', 'number', 'customer_id', 'customer_name', 'items_json',
+    'subtotal', 'discount', 'total', 'notes', 'date', 'created_at',
+    'updated_at', 'printed_at', 'sync_op_id', 'extra_json'],
+  collections: ['id', 'customer_id', 'customer_name', 'amount', 'invoice_id',
+    'date', 'notes', 'created_at', 'sync_op_id', 'extra_json'],
+  customer_settlements: ['id', 'customer_id', 'customer_name', 'amount',
+    'invoice_id', 'invoice_number', 'date', 'notes', 'created_at',
+    'updated_at', 'extra_json'],
+  returns: ['id', 'invoice_id', 'customer_id', 'customer_name', 'items_json',
+    'total', 'total_cost', 'cost_unknown', 'refund_amount', 'discount', 'date',
+    'notes', 'created_at', 'sync_op_id', 'cancel_reason', 'cancelled_at',
+    'cancelled', 'cash_not_returned', 'extra_json'],
+  stock_receipts: ['id', 'representative_id', 'representative_name',
+    'items_json', 'total_value', 'paid_amount', 'date', 'notes', 'created_at',
+    'extra_json'],
+  representative_returns: ['id', 'representative_id', 'representative_name',
+    'items_json', 'total_value', 'paid_amount', 'date', 'notes', 'created_at',
+    'extra_json'],
+  payments: ['id', 'representative_id', 'representative_name', 'amount',
+    'stock_receipt_id', 'date', 'notes', 'created_at', 'extra_json'],
+  expenses: ['id', 'category', 'amount', 'date', 'notes', 'representative_id',
+    'representative_name', 'created_at', 'updated_at', 'extra_json'],
+  stock_movements: ['id', 'product_id', 'product_name', 'type', 'quantity',
+    'reference', 'date', 'notes', 'extra_json'],
+  settings: ['id', 'name', 'phone', 'address', 'logo', 'currency',
+    'profit_password', 'invoice_paper_size', 'extra_json'],
+  license: ['id', 'activated', 'type', 'machine_id', 'expires_at',
+    'activated_at', 'license_code', 'expiry_basis', 'last_seen_at',
+    'hw_fingerprint', 'legacy_paid_at', 'machine_id_hash'],
+  inventory_layers: ['id', 'product_id', 'quantity', 'unit_cost', 'receipt_id',
+    'date', 'seq', 'created_at', 'cost_unknown', 'available_from', 'extra_json'],
+  audit_logs: ['id', 'action', 'entity', 'entity_id', 'details', 'timestamp',
+    'extra_json'],
+  opening_inventory_docs: ['id', 'doc_number', 'opening_date', 'created_at',
+    'updated_at', 'approved_at', 'created_by', 'approved_by', 'status',
+    'entry_mode', 'groups_json', 'items_json', 'item_count', 'total_quantity',
+    'total_valued_amount', 'unknown_cost_count', 'notes', 'extra_json'],
+  opening_inventory_adjustments: ['id', 'doc_id', 'doc_number',
+    'adjustment_type', 'reason', 'adjusted_by', 'date', 'created_at',
+    'items_json', 'notes', 'extra_json'],
+  preserved_unknown_sections: ['section', 'idx', 'kind', 'value_json'],
+  sync_devices: ['id', 'label', 'token_hash', 'paired_ip', 'created_at',
+    'last_seen_at', 'last_seq', 'applied_seq', 'revoked_at', 'token_expires_at'],
+  sync_pair_codes: ['code_hash', 'created_at', 'expires_at', 'used_at'],
+  sync_ops: ['op_id', 'recv_seq', 'device_id', 'device_seq', 'kind', 'at',
+    'payload_json', 'payload_hash', 'invoice_number', 'status', 'reason',
+    'attempts', 'received_at', 'applied_at'],
+  sync_conflicts: ['id', 'entity', 'entity_id', 'field', 'local_value',
+    'remote_value', 'local_at', 'remote_at', 'winner', 'device_id',
+    'device_label', 'detected_at', 'reviewed_at', 'reviewed_by'],
+  stock_ledger: ['id', 'product_id', 'qty_delta', 'kind', 'ref_type', 'ref_id',
+    'source', 'at', 'created_at'],
+  sync_op_rejections: ['device_id', 'device_seq', 'op_id', 'reason', 'message',
+    'at'],
+  sync_applied_ops: ['op_id', 'applied_at']
+};
+const SANITIZED_TABLE_JSON_CONTEXT = {
+  invoices: ['items', 'invoices'], returns: ['items', 'returns'],
+  stock_receipts: ['receiptItems', 'stockReceipts'],
+  representative_returns: ['repReturnItems', 'representativeReturns'],
+  opening_inventory_docs: ['openingItems', 'openingInventoryDocs'],
+  opening_inventory_adjustments: ['adjustmentItems', 'openingInventoryAdjustments']
+};
+const SANITIZED_TABLE_SECTION = {
+  customers: 'customers', representatives: 'representatives',
+  products: 'products', invoices: 'invoices', collections: 'collections',
+  customer_settlements: 'customerSettlements', returns: 'returns',
+  stock_receipts: 'stockReceipts',
+  representative_returns: 'representativeReturns', payments: 'payments',
+  expenses: 'expenses', stock_movements: 'stockMovements',
+  inventory_layers: 'inventoryLayers', audit_logs: 'auditLogs',
+  opening_inventory_docs: 'openingInventoryDocs',
+  opening_inventory_adjustments: 'openingInventoryAdjustments'
+};
 /**
- * 1.7.56 (H1): تنقية لقطة .agpbackup منقّحة — صنف كامل لا قائمة أعمدة
- * ناقصة. كان يتسرّب: returns.total_cost، opening.total_valued_amount،
- * groups_json.unitCost، consumedLayers.unitCost داخل items_json،
- * sync_ops.payload_json وsync_conflicts، meta.profit_recovery_hash،
- * وصف الترخيص (activated/type/machine/legacy)، وunit_cost الطبقات
- * (UPDATE ...=NULL كان يفشل على NOT NULL فيبقى الرقم).
- * الحكم: كل جدول يُفحص بمخططه الحي — عمود تكلفة/سر يُصفَّر بقيمة
- * يقبلها عموده مع وسم مجهول، كل *_json يُنقّى عميقاً (التالف يُفرَّغ
- * لأنه قد يحمل تكلفة نصية)، جداول sync_* وstock_ledger تُفرَّغ،
- * meta بقائمة سماح، الترخيص يرجع trial فارغاً، ونصوص details/notes
- * تُحجب عناوين التكلفة/السر فيها. القاعدة الحية لا تُمسّ (لقطة فقط).
+ * تنقية لقطة .agpbackup منقّحة بقائمة سماح: جدول مجهول يُحذف، عمود
+ * مجهول في جدول معروف يُحذف (أو يُصفَّر إن تعذّر الحذف)، extra_json
+ * حقوله كلها مجهولة فتسقط مسمّاة، الأقسام المحفوظة المجهولة تسقط
+ * مسمّاة، meta بمفتاحين، الترخيص trial فارغ، sync/stock_ledger
+ * تُفرَّغ، التكلفة/السر المعروف يُصفَّر بوسم مجهول، و*_json المعروف
+ * يُنقّى بمخطط قسمه، والنص الحر يُحجب. الحية لا تُمسّ (لقطة فقط).
+ * يرجع تقرير سقوط المجهول (عدد + أسماء، بلا قيم).
  */
 function sanitizeSnapshotDatabase(database) {
-  const tables = database.prepare(
-    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().map((r) => String(r.name));
-  const COST_SECRET_COL = /(cost|purchase_price|total_value|total_valued|profit_password|password|token|secret|license_code|machine|hw_fingerprint|legacy_paid)/i;
+  const report = newSanitizedDropReport();
+  const COST_SECRET_COL = /(cost|purchase_price|purchase_prices|purchasing_price|purchasing_prices|buy_price|buy_prices|buying_price|buying_prices|purchase_cost|purchasing_cost|buy_cost|buying_cost|passwords|api_keys|total_value|total_valued|profit_password|password|passwd|passphrase|token|secret|credential|bearer|otp|mnemonic|recovery|encryption|decryption|cipher|seed_phrase|pin_code|api_key|private_key|access_key|signing_key|session|cookie|license_code|machine|hw_fingerprint|legacy_paid|margin|markup|earning|gain|profitability|income|cogs|roi|dealer_price|trade_price|distributor_price|factory_price|import_price|purchase_rate|supplier_rate|wholesale_rate|dealer_rate|trade_rate|distributor_rate|factory_rate|import_rate|margin_rate|profit_rate|cost_rate|return_on_investment)/i;
+  const costSecretCol = (name) => COST_SECRET_COL
+    .test(sanitizedFoldLatin(String(name || '')))
+    || COST_SECRET_COL.test(sanitizedFoldLatin(String(name || ''), true));
+  const quoteIdent = (n) => '"' + String(n).replace(/"/g, '""') + '"';
+  const tableCols = (table) => {
+    try { return database.prepare(`PRAGMA table_xinfo(${quoteIdent(table)})`).all(); }
+    catch { return database.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all(); }
+  };
+  const sqlUnsafe = (sql) => {
+    const text = String(sql || '');
+    if (redactSanitizedAuditDetails(text) !== text) return true;
+    // حرف نصي داخل SQL يحمل عنوان سر/تكلفة (DEFAULT/CHECK/شرط جزئي) —
+    // أسماء الأعمدة المعروفة وحدها (purchase_price) ليست تسريبًا.
+    for (const lit of text.match(/'([^']|'')*'/g) || []) {
+      const inner = lit.slice(1, -1).replace(/''/g, "'");
+      if (redactSanitizedAuditDetails(inner) !== inner) return true;
+      if (/(password|secret|token|credential|cost|profit|margin|markup|earning|gain|profitability|income|cogs|roi|كلمة السر|كلمة المرور|التكلفة|الربح)\s*[:=]/i.test(sanitizedFoldLatin(inner))) return true;
+    }
+    return false;
+  };
+  const safeDefaultSql = (col) => {
+    if (col.dflt_value === null || col.dflt_value === undefined) return null;
+    const d = String(col.dflt_value).trim();
+    if (costSecretCol(col.name) || isSecretNamedKey(String(col.name))) return null;
+    if (/^(NULL|TRUE|FALSE|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|[+-]?\d+(\.\d+)?)$/i.test(d)) return d;
+    if (/^'([^']|'')*'$/.test(d) || /^"([^"]|"")*"$/.test(d)) {
+      const inner = d.slice(1, -1);
+      if (redactSanitizedAuditDetails(inner) !== inner) return null;
+      if (/(password|secret|token|credential|cost|profit|margin|markup|earning|gain|profitability|income|cogs|roi|كلمة السر|كلمة المرور|التكلفة|الربح)/i.test(sanitizedFoldLatin(inner))) return null;
+      return d;
+    }
+    return null;
+  };
+  try { database.pragma('foreign_keys = OFF'); } catch { /* */ }
+  try { database.pragma('secure_delete = ON'); } catch { /* */ }
+  try { database.pragma('legacy_alter_table = ON'); } catch { /* */ }
+
+  const objects = database.prepare(
+    "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all();
+  const tables = objects.filter((o) => o.type === 'table').map((o) => String(o.name));
+  // ١) views/triggers: لا عرض/مشغّل معروف يحتاج البقاء في منقّح للمشاركة
+  // (المعروف يُعاد إنشاؤه عند فتح القاعدة) — SQL أيٍّ منها قد يحمل عمودًا
+  // مجهولًا أو حرف سرّي، فيسقط الكل ويُسمّى المجهول.
+  for (const o of objects.filter((x) => x.type === 'view' || x.type === 'trigger')) {
+    const knownTrigger = o.type === 'trigger'
+      && /^(damaged_idx_(inv|ins|del)_|stock_ledger_no_)/.test(String(o.name));
+    if (!knownTrigger) noteSanitizedDrop(report, o.type + '.' + String(o.name));
+    try {
+      database.exec(`DROP ${o.type === 'view' ? 'VIEW' : 'TRIGGER'} IF EXISTS ${quoteIdent(o.name)}`);
+    } catch { /* يعاد فحصه في النهاية */ }
+  }
+  // ٢) فهارس: الآمن وحده يبقى (جدول/أعمدة معروفة بلا تكلفة/سر وبلا حرف
+  // سرّي في SQL/الشرط الجزئي) — وغيره يسقط مسمّى ويُعاد بناء الآمن بعد
+  // إعادة بناء جدوله إن لزم.
+  const safeIndexes = [];
+  for (const o of objects.filter((x) => x.type === 'index' && x.sql)) {
+    const knownCols = SANITIZED_KNOWN_TABLES[String(o.tbl_name)];
+    let idxCols = [];
+    try {
+      idxCols = database.prepare(`PRAGMA index_xinfo(${quoteIdent(o.name)})`).all()
+        .filter((c) => Number(c.cid) >= 0).map((c) => String(c.name || ''));
+    } catch { idxCols = []; }
+    const hasExpression = (() => {
+      try {
+        return database.prepare(`PRAGMA index_xinfo(${quoteIdent(o.name)})`).all()
+          .some((c) => Number(c.cid) === -2);
+      } catch { return false; }
+    })();
+    const knownExpressionIndex = String(o.name) === 'idx_invoices_number_trim';
+    const safe = !!knownCols
+      && (!hasExpression || knownExpressionIndex)
+      && (idxCols.length > 0 || knownExpressionIndex)
+      && idxCols.every((c) => knownCols.includes(c)
+        && !costSecretCol(c) && !isSecretNamedKey(c))
+      && !isSecretNamedKey(String(o.name))
+      && !/cost|profit|margin|markup|earning|gain|profitability|income|cogs|roi/i
+        .test(sanitizedFoldLatin(String(o.name)))
+      && !sqlUnsafe(o.sql);
+    if (safe) { safeIndexes.push({ name: String(o.name), sql: String(o.sql) }); continue; }
+    noteSanitizedDrop(report, 'index.' + String(o.name));
+    try { database.exec(`DROP INDEX IF EXISTS ${quoteIdent(o.name)}`); } catch { /* */ }
+  }
+  // ٣) جداول مجهولة تسقط كاملة مسمّاة (بعد سقوط عروضها/مشغّلاتها/فهارسها)
   for (const table of tables) {
-    const cols = database.prepare(`PRAGMA table_info(${table})`).all();
-    const colNames = cols.map((c) => String(c.name));
-    if (/^sync_/.test(table) || table === 'stock_ledger') {
-      if (table === 'stock_ledger') {
-        try { database.exec('DROP TRIGGER IF EXISTS stock_ledger_no_delete'); } catch { /* */ }
-        try { database.exec('DROP TRIGGER IF EXISTS stock_ledger_no_update'); } catch { /* */ }
-        try { database.exec('DROP TRIGGER IF EXISTS stock_ledger_no_replace'); } catch { /* */ }
+    if (SANITIZED_KNOWN_TABLES[table]) continue;
+    noteSanitizedDrop(report, 'table.' + table);
+    try { database.exec(`DROP TABLE IF EXISTS ${quoteIdent(table)}`); }
+    catch { try { database.exec(`DELETE FROM ${quoteIdent(table)}`); } catch { /* */ } }
+  }
+  for (const stat of ['sqlite_stat1', 'sqlite_stat4']) {
+    try { database.exec(`DROP TABLE IF EXISTS ${stat}`); } catch { /* */ }
+  }
+  // ٤) أعمدة مجهولة/افتراضيات غير آمنة في جدول معروف: حذف العمود، وإن
+  // تعذّر (مفتاح/مولّد/قيد) أو بقي SQL الجدول غير آمن (DEFAULT/CHECK
+  // بحرف سرّي) يُعاد بناء الجدول بالأعمدة المعروفة وافتراضيات آمنة فقط.
+  const rebuildTable = (table, knownCols) => {
+    const cols = tableCols(table)
+      .filter((c) => knownCols.includes(String(c.name)));
+    if (!cols.length) return false;
+    const pkCols = cols.filter((c) => Number(c.pk) > 0)
+      .sort((a, b) => Number(a.pk) - Number(b.pk));
+    const defs = cols.map((c) => {
+      const name = String(c.name);
+      const type = /^[A-Za-z0-9_ ()]+$/.test(String(c.type || ''))
+        ? String(c.type) : 'TEXT';
+      let def = quoteIdent(name) + ' ' + type;
+      if (pkCols.length === 1 && Number(c.pk) === 1) def += ' PRIMARY KEY';
+      else if (c.notnull) def += ' NOT NULL';
+      const dflt = safeDefaultSql(c);
+      if (dflt !== null) def += ' DEFAULT ' + dflt;
+      if ((table === 'settings' || table === 'license') && name === 'id') {
+        def += ' CHECK (id = 1)';
       }
-      database.exec(`DELETE FROM ${table}`);
+      return def;
+    });
+    if (pkCols.length > 1) {
+      defs.push('PRIMARY KEY (' + pkCols.map((c) => quoteIdent(c.name)).join(', ') + ')');
+    }
+    const tmp = '__sanitized_rebuild_' + table;
+    database.exec(`DROP TABLE IF EXISTS ${quoteIdent(tmp)}`);
+    database.exec(`CREATE TABLE ${quoteIdent(tmp)} (${defs.join(', ')})`);
+    const names = cols.map((c) => quoteIdent(c.name)).join(', ');
+    database.exec(`INSERT INTO ${quoteIdent(tmp)} (${names}) SELECT ${names} FROM ${quoteIdent(table)}`);
+    database.exec(`DROP TABLE ${quoteIdent(table)}`);
+    database.exec(`ALTER TABLE ${quoteIdent(tmp)} RENAME TO ${quoteIdent(table)}`);
+    return true;
+  };
+  for (const table of tables) {
+    const knownCols = SANITIZED_KNOWN_TABLES[table];
+    if (!knownCols) continue;
+    let needsRebuild = false;
+    for (const col of tableCols(table)) {
+      const name = String(col.name);
+      if (knownCols.includes(name)) {
+        if (col.dflt_value !== null && col.dflt_value !== undefined
+          && safeDefaultSql(col) === null
+          && !/^(NULL|[+-]?\d+(\.\d+)?|''|"")$/i.test(String(col.dflt_value).trim())) {
+          noteSanitizedDrop(report, table + '.' + name + '.default');
+          needsRebuild = true;
+        }
+        if (Number(col.hidden) === 2 || Number(col.hidden) === 3) needsRebuild = true;
+        continue;
+      }
+      noteSanitizedDrop(report, table + '.' + name);
+      let dropped = false;
+      if (!col.pk && !Number(col.hidden)) {
+        try {
+          database.exec(`ALTER TABLE ${quoteIdent(table)} DROP COLUMN ${quoteIdent(name)}`);
+          dropped = true;
+        } catch { dropped = false; }
+      }
+      if (!dropped) needsRebuild = true;
+    }
+    if (!needsRebuild) {
+      const row = database.prepare(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name = ?").get(table);
+      if (row && sqlUnsafe(row.sql)) needsRebuild = true;
+    }
+    if (needsRebuild) {
+      try { rebuildTable(table, knownCols); } catch { /* القيم تُصفَّر تحت */ }
+    }
+    // أي عمود مجهول نجا من الحذف/إعادة البناء: قيمه تُصفَّر ولا تخرج
+    for (const col of tableCols(table)) {
+      const name = String(col.name);
+      if (knownCols.includes(name)) continue;
+      const isText = /TEXT|CHAR|CLOB/i.test(String(col.type || ''));
+      const empty = col.notnull ? (isText ? "''" : '0') : 'NULL';
+      try { database.exec(`UPDATE ${quoteIdent(table)} SET ${quoteIdent(name)} = ${empty}`); } catch { /* */ }
+    }
+  }
+  // إعادة بناء الفهارس الآمنة التي سقطت مع إعادة بناء جدولها
+  for (const idx of safeIndexes) {
+    try {
+      const exists = database.prepare(
+        "SELECT 1 AS x FROM sqlite_master WHERE type='index' AND name = ?").get(idx.name);
+      if (!exists) database.exec(idx.sql.replace(/^CREATE (UNIQUE )?INDEX /i, 'CREATE $1INDEX IF NOT EXISTS '));
+    } catch { /* فهرس أداء لا بيانات */ }
+  }
+
+  // ٥) البيانات: sync/meta/محفوظ/ترخيص، تكلفة/سر معروف، extra/items،
+  // وحجب النص الحر في كل عمود نصي معروف (company/action/name/…).
+  for (const table of tables) {
+    const knownCols = SANITIZED_KNOWN_TABLES[table];
+    if (!knownCols) continue;
+    if (/^sync_/.test(table) || table === 'stock_ledger') {
+      try { database.exec(`DELETE FROM ${quoteIdent(table)}`); } catch { /* */ }
       continue;
     }
     if (table === 'meta') {
-      database.exec("DELETE FROM meta WHERE key NOT IN ('invoice_seq','schema_version')");
+      try {
+        for (const r of database.prepare(
+          "SELECT key FROM meta WHERE key NOT IN ('invoice_seq','schema_version')").all()) {
+          if (!SANITIZED_KNOWN_SENSITIVE.has(String(r.key))
+            && !isSecretNamedKey(String(r.key))) {
+            noteSanitizedDrop(report, 'meta.' + String(r.key));
+          }
+        }
+      } catch { /* */ }
+      try {
+        database.exec("DELETE FROM meta WHERE key NOT IN ('invoice_seq','schema_version')");
+      } catch { /* */ }
       continue;
     }
+    if (table === 'preserved_unknown_sections') {
+      try {
+        for (const r of database.prepare(
+          'SELECT DISTINCT section FROM preserved_unknown_sections').all()) {
+          noteSanitizedDrop(report, 'preserved.' + String(r.section));
+        }
+      } catch { /* جدول قديم */ }
+      try { database.exec('DELETE FROM preserved_unknown_sections'); } catch { /* */ }
+      continue;
+    }
+    const cols = tableCols(table);
+    const colNames = cols.map((c) => String(c.name));
     if (table === 'license') {
+      const vals = { activated: 0, type: 'trial', machine_id: '', expires_at: null,
+        activated_at: null, license_code: '', expiry_basis: null,
+        last_seen_at: null, hw_fingerprint: null, legacy_paid_at: null,
+        machine_id_hash: null };
       const sets = [];
-      const vals = { activated: 0, type: 'trial', machine_id: '', expires_at: null, activated_at: null,
-        license_code: '', expiry_basis: null, last_seen_at: null, hw_fingerprint: null,
-        legacy_paid_at: null, machine_id_hash: null };
       for (const [col, val] of Object.entries(vals)) {
         if (colNames.includes(col)) sets.push(`${col} = ${val === null ? 'NULL' : typeof val === 'number' ? String(val) : `'${val}'`}`);
       }
       if (sets.length) database.exec(`UPDATE license SET ${sets.join(', ')}`);
-      continue;
     }
     for (const col of cols) {
       const name = String(col.name);
-      if (COST_SECRET_COL.test(name) && !/cost_unknown|unknown_cost/.test(name)) {
+      if ((costSecretCol(name) || isSecretNamedKey(name))
+        && !/cost_unknown|unknown_cost/
+          .test(sanitizedFoldLatin(name).toLowerCase())) {
         const isText = /TEXT|CHAR|CLOB/i.test(String(col.type || ''));
         const empty = col.notnull ? (isText ? "''" : '0') : 'NULL';
-        database.exec(`UPDATE ${table} SET ${name} = ${empty}`);
+        try { database.exec(`UPDATE ${quoteIdent(table)} SET ${quoteIdent(name)} = ${empty}`); } catch { /* */ }
       }
     }
     if (colNames.includes('cost_unknown')) {
-      try { database.exec(`UPDATE ${table} SET cost_unknown = 1`); } catch { /* */ }
+      try { database.exec(`UPDATE ${quoteIdent(table)} SET cost_unknown = 1`); } catch { /* */ }
     }
     if (table === 'opening_inventory_docs' && colNames.includes('unknown_cost_count') && colNames.includes('item_count')) {
       try { database.exec('UPDATE opening_inventory_docs SET unknown_cost_count = item_count'); } catch { /* */ }
     }
+    const section = SANITIZED_TABLE_SECTION[table] || table;
     for (const col of cols) {
       const name = String(col.name);
-      if (/_json$/i.test(name)) {
-        const rows = database.prepare(`SELECT rowid AS __rid, ${name} AS __v FROM ${table}`).all();
-        const upd = database.prepare(`UPDATE ${table} SET ${name} = ? WHERE rowid = ?`);
+      if (!knownCols.includes(name)) continue;
+      if (name === 'extra_json') {
+        // حقول extra كلها خارج المخطط المعروف: تسقط مسمّاة (futureCost
+        // منها)، وغير الكائن الحرفي يُسمّى بعموده، والعمود يفرغ.
+        const rows = database.prepare(
+          `SELECT rowid AS __rid, extra_json AS __v FROM ${quoteIdent(table)}
+           WHERE extra_json IS NOT NULL AND extra_json <> ''`).all();
+        for (const r of rows) {
+          let parsed;
+          try { parsed = JSON.parse(String(r.__v)); } catch { parsed = undefined; }
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const k of Object.keys(parsed)) {
+              if (!SANITIZED_KNOWN_SENSITIVE.has(k)) {
+                noteSanitizedDrop(report, section + '.' + k);
+              }
+            }
+          } else {
+            noteSanitizedDrop(report, section + '.extra_json');
+          }
+        }
+        if (rows.length) database.exec(`UPDATE ${quoteIdent(table)} SET extra_json = ''`);
+      } else if (name === 'items_json' || name === 'groups_json') {
+        const ctx = name === 'groups_json' ? 'openingGroups'
+          : (SANITIZED_TABLE_JSON_CONTEXT[table] || ['items'])[0];
+        const rows = database.prepare(
+          `SELECT rowid AS __rid, ${quoteIdent(name)} AS __v FROM ${quoteIdent(table)}`).all();
+        const upd = database.prepare(
+          `UPDATE ${quoteIdent(table)} SET ${quoteIdent(name)} = ? WHERE rowid = ?`);
         for (const r of rows) {
           if (r.__v === null || r.__v === undefined || r.__v === '') continue;
           let parsed;
-          try { parsed = JSON.parse(String(r.__v)); } catch { upd.run('[]', r.__rid); continue; }
-          upd.run(JSON.stringify(stripSanitizedDeep(parsed, table==='representative_returns' ? 'representativeReturns' : table==='stock_receipts' ? 'stockReceipts' : '')), r.__rid);
+          try { parsed = JSON.parse(String(r.__v)); }
+          catch { upd.run('[]', r.__rid); continue; }
+          const cleaned = Array.isArray(parsed)
+            ? parsed.map((x) => sanitizeKnownValue(x, ctx, report, section + '.items'))
+            : sanitizeKnownValue(parsed, ctx, report, section + '.items');
+          upd.run(JSON.stringify(cleaned), r.__rid);
         }
-      } else if (name === 'details' || name === 'notes') {
-        const rows = database.prepare(`SELECT rowid AS __rid, ${name} AS __v FROM ${table} WHERE ${name} IS NOT NULL AND ${name} <> ''`).all();
-        const upd = database.prepare(`UPDATE ${table} SET ${name} = ? WHERE rowid = ?`);
-        for (const r of rows) upd.run(redactSanitizedAuditDetails(String(r.__v || '')), r.__rid);
+      } else {
+        // كل عمود نصي معروف آخر: حجب النص الحر بلا أي ترشيح أولي
+        // بالفاصل/الكلمة — ترشيح قديم بعلامتي : و= وكلمات قليلة كان
+        // يُفلت عنوانًا بفاصل | أو ; أو مسافة أو تاب أو قوس أو جذر
+        // عربي (رمز/سر/مفتاح) من اللقطة المنقّحة أصلًا. كل نص غير
+        // فارغ يمرّ بالحجب نفسه، والتحديث للمتغيّر وحده. الشعار صورة
+        // لا نص حر ما دام data:image، فيُستثنى في SQL حتى لا يُجلب.
+        let rows;
+        try {
+          rows = database.prepare(
+            `SELECT rowid AS __rid, ${quoteIdent(name)} AS __v FROM ${quoteIdent(table)}
+             WHERE typeof(${quoteIdent(name)}) = 'text' AND ${quoteIdent(name)} <> ''`
+            + (name === 'logo'
+              ? ` AND lower(${quoteIdent(name)}) NOT LIKE 'data:image/%'` : '')).all();
+        } catch { rows = []; }
+        if (!rows.length) continue;
+        const upd = database.prepare(
+          `UPDATE ${quoteIdent(table)} SET ${quoteIdent(name)} = ? WHERE rowid = ?`);
+        for (const r of rows) {
+          const raw = String(r.__v || '');
+          if (name === 'logo' && /^data:image\//i.test(raw)) continue;
+          const cleaned = redactSanitizedAuditDetails(raw);
+          if (cleaned !== raw) {
+            try { upd.run(cleaned, r.__rid); } catch { /* قيد فريد: يُفرَّغ */ 
+              try { upd.run('', r.__rid); } catch { /* */ } }
+          }
+        }
       }
     }
   }
   try { database.exec('VACUUM'); } catch { /* اللقطة صالحة حتى لو تعذّر */ }
   try { database.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* */ }
-  return { sanitized: true, tables: tables.length };
+  return { sanitized: true, tables: tables.length,
+    sanitizedDropped: sanitizedDropSummary(report) };
+}
+
+// ── الكامل حرفيًا: جدول/عمود/افتراضي مجهول + extra_json غير الكائن ──
+// أقسام الكيانات تحمل المعروف + extra الكائن؛ ما لا تحمله (جدول مستقبلي،
+// عمود مستقبلي بقيمه وافتراضيه، extra حرفي غير كائن/تالف/بمفاتيح
+// محظورة) يخرج في databaseTables/databaseSchema ويُستعاد: الجدول
+// المجهول يُبنى ببنية منظمة (لا SQL من الملف يُنفَّذ)، العمود المجهول
+// يُضاف وتُكتب قيمه، extra الحرفي يرجع لصفه، والعروض/المشغّلات/
+// الفهارس المجهولة وافتراضي العمود المعروف تُحفظ حرفيًا للتصدير التالي
+// بلا تنفيذ. المنقّح لا يرى أيًّا منها (قائمة سماح + لقطة منقّاة).
+const PRESERVED_SCHEMA_SECTION = '__databaseSchemaPreserved';
+const EXTRA_TABLE_SECTION = Object.fromEntries(
+  Object.entries(ENTITY_EXTRA_SQL).map(([section, table]) => [table, section]));
+EXTRA_TABLE_SECTION.settings = 'settings';
+function extraJsonLiteralAnomalous(section, text) {
+  if (text === null || text === undefined || text === '') return false;
+  let v;
+  try { v = JSON.parse(String(text)); } catch { return true; }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return true;
+  if (section === 'settings') {
+    return Object.keys(v).some((k) => SETTINGS_KNOWN_KEYS.has(k)
+      || EXTRA_FORBIDDEN_KEYS.has(k) || k.startsWith('__'));
+  }
+  if (!ENTITY_KNOWN_SETS[section]) return false;
+  return Object.keys(v).some((k) => !extraKeyAllowed(section, k));
+}
+function tableHasExtraAnomaly(database, table) {
+  const section = EXTRA_TABLE_SECTION[table];
+  if (!section) return false;
+  try {
+    const stmt = database.prepare(
+      `SELECT extra_json FROM "${table}" WHERE extra_json IS NOT NULL AND extra_json <> ''`);
+    const rows = typeof stmt.iterate === 'function' ? stmt.iterate() : stmt.all();
+    for (const r of rows) {
+      if (extraJsonLiteralAnomalous(section, r.extra_json)) return true;
+    }
+  } catch { return false; }
+  return false;
+}
+const KNOWN_INDEX_NAME = /^(idx_|ux_|sqlite_autoindex_)/;
+const KNOWN_TRIGGER_NAME = /^(damaged_idx_(inv|ins|del)_|stock_ledger_no_)/;
+function fullDatabaseExtras(database) {
+  const quoteIdent = (n) => '"' + String(n).replace(/"/g, '""') + '"';
+  const objects = database.prepare(
+    "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
+  const tables = new Set(RAW_EXPORT_TABLES);
+  const schemaObjects = [];
+  const simpleDefault = (d) => d === null || d === undefined
+    || /^(NULL|TRUE|FALSE|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|[+-]?\d+(\.\d+)?|''|"")$/i
+      .test(String(d).trim());
+  for (const o of objects) {
+    const name = String(o.name);
+    if (o.type === 'table') {
+      const knownCols = SANITIZED_KNOWN_TABLES[name];
+      let cols = [];
+      try { cols = database.prepare(`PRAGMA table_xinfo(${quoteIdent(name)})`).all(); } catch { cols = []; }
+      const unknownCols = knownCols
+        ? cols.filter((c) => !knownCols.includes(String(c.name))) : cols;
+      const oddDefault = cols.some((c) => !simpleDefault(c.dflt_value));
+      const extraAnomaly = !!knownCols && tableHasExtraAnomaly(database, name);
+      if (!knownCols || unknownCols.length || extraAnomaly) tables.add(name);
+      if (!knownCols || unknownCols.length || oddDefault) {
+        schemaObjects.push({
+          type: 'table', name, table: name, sql: o.sql || '',
+          columns: cols.map((c) => ({
+            name: String(c.name), type: String(c.type || ''),
+            notnull: Number(c.notnull) ? 1 : 0,
+            default: c.dflt_value === undefined ? null : c.dflt_value,
+            pk: Number(c.pk) || 0
+          }))
+        });
+      }
+    } else if (o.type === 'view' || o.type === 'trigger' || o.type === 'index') {
+      const known = o.type === 'trigger' ? KNOWN_TRIGGER_NAME.test(name)
+        : o.type === 'index' ? KNOWN_INDEX_NAME.test(name) : false;
+      // معروف الاسم لكن SQLه يحمل حرف سر/تكلفة: حرفي في الكامل أيضًا
+      const oddSql = !!o.sql && (redactSanitizedAuditDetails(String(o.sql)) !== String(o.sql)
+        || /(password|secret|token|credential|cost|profit|margin|markup|earning|gain|profitability|income|cogs|roi|كلمة السر|كلمة المرور|التكلفة|الربح)\s*[:=]/i.test(sanitizedFoldLatin(String(o.sql))));
+      if ((!known || oddSql) && o.sql) {
+        schemaObjects.push({
+          type: o.type, name, table: String(o.tbl_name || ''), sql: String(o.sql)
+        });
+      }
+    }
+  }
+  // محفوظ من استيراد كامل سابق (عرض/مشغّل/فهرس/افتراضي معروف): يخرج
+  // حرفيًا ما لم يوجد حيًّا الآن بنفس النوع والاسم (الحي يكسب).
+  try {
+    const preserved = readPreservedValue(database, PRESERVED_SCHEMA_SECTION);
+    const list = preserved && Array.isArray(preserved.objects) ? preserved.objects : [];
+    for (const o of list) {
+      if (!o || !o.type || !o.name) continue;
+      if (!schemaObjects.some((x) => x.type === o.type && x.name === o.name)) {
+        schemaObjects.push(o);
+      }
+    }
+  } catch { /* لا محفوظ */ }
+  return {
+    tables: [...tables].sort(),
+    schema: schemaObjects.length ? { objects: schemaObjects } : undefined
+  };
+}
+function literalDefaultSql(raw) {
+  if (raw === null || raw === undefined) return null;
+  const d = String(raw).trim();
+  if (/^(NULL|TRUE|FALSE|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|[+-]?\d+(\.\d+)?)$/i.test(d)) return d;
+  if (/^'([^']|'')*'$/.test(d) || /^"([^"]|"")*"$/.test(d)) return d;
+  const paren = /^\((.+)\)$/.exec(d);
+  if (paren && literalDefaultSql(paren[1]) !== null) return d;
+  return null;
+}
+/**
+ * تطبيق إضافات الكامل غير الخام (جدول/عمود مجهول، extra حرفي، مخطط
+ * محفوظ) داخل معاملة الاستيراد. rawTables: {table: rows[]} أو دالة
+ * rowsFor(table) للمتدفق. يرجع ملاحظات؛ الفشل يرمي فيرتدّ الاستيراد.
+ */
+function applyFullDatabaseExtras(database, rawTables, schema, rowsFor) {
+  const notes = [];
+  const quoteIdent = (n) => '"' + String(n).replace(/"/g, '""') + '"';
+  const validIdent = (n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(String(n || ''))
+    && !/^sqlite_/i.test(String(n));
+  const objects = schema && Array.isArray(schema.objects) ? schema.objects : [];
+  const getRows = (table) => {
+    if (typeof rowsFor === 'function') return rowsFor(table);
+    const rows = rawTables && rawTables[table];
+    return Array.isArray(rows) ? rows : null;
+  };
+  const preservedObjects = [];
+  const colDefSql = (c, singlePk) => {
+    const type = /^[A-Za-z0-9_ ()]+$/.test(String(c.type || '')) ? String(c.type) : 'TEXT';
+    let def = quoteIdent(c.name) + ' ' + type;
+    if (singlePk && Number(c.pk) === 1) def += ' PRIMARY KEY';
+    const dflt = literalDefaultSql(c.default);
+    if (c.notnull && (dflt !== null || singlePk)) def += ' NOT NULL';
+    if (dflt !== null) def += ' DEFAULT ' + dflt;
+    return def;
+  };
+  for (const o of objects) {
+    if (!o || !validIdent(o.name)) continue;
+    if (o.type !== 'table') { preservedObjects.push(o); continue; }
+    const knownCols = SANITIZED_KNOWN_TABLES[o.name];
+    const cols = Array.isArray(o.columns)
+      ? o.columns.filter((c) => c && validIdent(c.name)) : [];
+    if (!knownCols) {
+      // جدول مستقبلي: يُبنى ببنيته المنظمة وصفوفه، بلا تنفيذ SQL الملف
+      if (!cols.length) { preservedObjects.push(o); continue; }
+      const pkCols = cols.filter((c) => Number(c.pk) > 0)
+        .sort((a, b) => Number(a.pk) - Number(b.pk));
+      const defs = cols.map((c) => colDefSql(c, pkCols.length === 1));
+      if (pkCols.length > 1) {
+        defs.push('PRIMARY KEY (' + pkCols.map((c) => quoteIdent(c.name)).join(', ') + ')');
+      }
+      database.exec(`CREATE TABLE IF NOT EXISTS ${quoteIdent(o.name)} (${defs.join(', ')})`);
+      const rows = getRows(o.name);
+      if (rows) {
+        const liveCols = getTableColumns(database, o.name);
+        database.exec(`DELETE FROM ${quoteIdent(o.name)}`);
+        for (const row of rows) {
+          if (!row || typeof row !== 'object') continue;
+          const useCols = liveCols.filter((c) => Object.prototype.hasOwnProperty.call(row, c));
+          if (!useCols.length) continue;
+          database.prepare(
+            `INSERT OR REPLACE INTO ${quoteIdent(o.name)} (${useCols.map(quoteIdent).join(', ')}) VALUES (${useCols.map(() => '?').join(', ')})`)
+            .run(...useCols.map((c) => (row[c] === undefined ? null : row[c])));
+        }
+      }
+      notes.push(`جدول مستقبلي (${o.name}) رجع بصفوفه من الملف الكامل.`);
+      continue;
+    }
+    // جدول معروف: عمود مجهول يُضاف بافتراضيه الحرفي؛ افتراضي عمود
+    // معروف مختلف يُحفظ حرفيًا (لا إعادة بناء قاعدة حية من ملف).
+    const liveCols = getTableColumns(database, o.name);
+    let addedUnknown = false;
+    for (const c of cols) {
+      if (knownCols.includes(c.name)) {
+        const live = database.prepare(
+          `PRAGMA table_xinfo(${quoteIdent(o.name)})`).all()
+          .find((x) => String(x.name) === c.name);
+        const liveDefault = live ? live.dflt_value : null;
+        if (String(liveDefault == null ? '' : liveDefault)
+          !== String(c.default == null ? '' : c.default)) {
+          preservedObjects.push(o);
+          break;
+        }
+        continue;
+      }
+      if (!liveCols.includes(c.name)) {
+        database.exec(`ALTER TABLE ${quoteIdent(o.name)} ADD COLUMN ${colDefSql(c, false)}`);
+        liveCols.push(c.name);
+      }
+      addedUnknown = true;
+    }
+    if (addedUnknown) {
+      notes.push(`أعمدة مستقبلية في جدول (${o.name}) رجعت بقيمها وافتراضياتها من الملف الكامل.`);
+    }
+  }
+  // صفوف جداول معروفة في databaseTables: العمود المجهول وextra الحرفي
+  // وحدهما يُكتبان (أقسام الكيانات هي مرجع المعروف)، بمطابقة id.
+  const rawTableNames = typeof rowsFor === 'function'
+    ? (rowsFor.tableNames || [])
+    : Object.keys(rawTables || {});
+  for (const table of rawTableNames) {
+    if (RAW_EXPORT_TABLES.includes(table)) continue;
+    if (!SANITIZED_KNOWN_TABLES[table]) continue;
+    const rows = getRows(table);
+    if (!rows) continue;
+    const liveCols = getTableColumns(database, table);
+    if (!liveCols.includes('id')) continue;
+    const writeCols = liveCols.filter((c) => c !== 'id'
+      && (!SANITIZED_KNOWN_TABLES[table].includes(c) || c === 'extra_json'));
+    if (!writeCols.length) continue;
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || row.id === undefined) continue;
+      const useCols = writeCols.filter((c) => Object.prototype.hasOwnProperty.call(row, c)
+        && (c !== 'extra_json'
+          || extraJsonLiteralAnomalous(EXTRA_TABLE_SECTION[table], row[c])));
+      if (!useCols.length) continue;
+      database.prepare(
+        `UPDATE ${quoteIdent(table)} SET ${useCols.map((c) => quoteIdent(c) + ' = ?').join(', ')} WHERE id = ?`)
+        .run(...useCols.map((c) => (row[c] === undefined ? null : row[c])), row.id);
+    }
+  }
+  writePreservedValueSection(database, PRESERVED_SCHEMA_SECTION,
+    preservedObjects.length ? { objects: preservedObjects } : null);
+  return notes;
 }
 
 function exportDigestOf(payload){
@@ -6161,10 +8777,12 @@ function exportJson(options = {}) {
     settingsPasswordHash = hashProfitPassword(settingsPasswordHash);
   }
   const allStockMovements = database.prepare('SELECT * FROM stock_movements ORDER BY date DESC, rowid DESC').all().map(r => ({
+    ...parseEntityExtra('stockMovements', r.extra_json),
     id: r.id, productId: r.product_id, productName: r.product_name, type: r.type,
     quantity: r.quantity, reference: r.reference || '', date: r.date, notes: r.notes || ''
   }));
   const allAuditLogs = database.prepare('SELECT * FROM audit_logs ORDER BY timestamp DESC, rowid DESC').all().map(r => ({
+    ...parseEntityExtra('auditLogs', r.extra_json),
     id: r.id, action: r.action, entity: r.entity, entityId: r.entity_id || '',
     details: r.details || '', timestamp: r.timestamp
   }));
@@ -6214,9 +8832,14 @@ function exportJson(options = {}) {
     items: Array.isArray(row && row.items) ? row.items.map(stripCostFields) : row && row.items
   }));
   const rawTables = {};
+  let fullExtras = null;
   if (mode === 'full') {
-    for (const t of RAW_EXPORT_TABLES) {
-      try { rawTables[t] = database.prepare(`SELECT * FROM ${t}`).all(); } catch { rawTables[t] = []; }
+    fullExtras = fullDatabaseExtras(database);
+    for (const t of fullExtras.tables) {
+      try {
+        rawTables[t] = database.prepare(
+          'SELECT * FROM "' + String(t).replace(/"/g, '""') + '"').all();
+      } catch { rawTables[t] = []; }
     }
   }
   const payload = {
@@ -6225,12 +8848,14 @@ function exportJson(options = {}) {
       kind: 'full-json', mode: 'full', label: 'نسخة كاملة تشمل كل شيء (غير مشفرة)',
       costsStripped: false, includesCosts: true, includesLicenseCode: true,
       includesProfitPassword: true, sensitive: true,
-      safeMode: !!full.safeMode, exportedAt: new Date().toISOString()
+      safeMode: !!full.safeMode, exportedAt: new Date().toISOString(),
+      ...(full.layerRepairNotice ? { layerRepair: full.layerRepairNotice } : {})
     } : {
       kind: 'sanitized-json', mode: 'sanitized', label: 'ملف منقّح للمشاركة (منزوع التكلفة والأسرار)',
       costsStripped: true, includesCosts: false, includesLicenseCode: false,
       includesProfitPassword: false, sensitive: false,
-      safeMode: !!full.safeMode, exportedAt: new Date().toISOString()
+      safeMode: !!full.safeMode, exportedAt: new Date().toISOString(),
+      ...(full.layerRepairNotice ? { layerRepair: full.layerRepairNotice } : {})
     },
     products: mode === 'full' ? (full.products || []) : (full.products || []).map((pr) => ({ ...pr, purchasePrice: undefined })),
     returns: mode === 'full' ? (full.returns || []) : stripItemCosts(full.returns),
@@ -6244,7 +8869,9 @@ function exportJson(options = {}) {
     stockMovements: allStockMovements,
     auditLogs: allAuditLogs,
     ...(mode === 'full' ? { databaseTables: rawTables,
-      uiPreferences: (options && options.uiPreferences) || undefined,
+      ...(fullExtras && fullExtras.schema ? { databaseSchema: fullExtras.schema } : {}),
+      uiPreferences: mergeUiPreferencesForExport(
+        readPreservedUiPreferences(database), options && options.uiPreferences),
       backupConfig: (options && options.backupConfig) || undefined } : {}),
     settings: mode === 'full' ? {
       ...full.settings,
@@ -6258,8 +8885,13 @@ function exportJson(options = {}) {
       hasProfitPassword: undefined
     }
   };
-  const finalPayload = mode === 'sanitized' ? stripSanitizedDeep(payload) : payload;
+  const dropReport = mode === 'sanitized' ? newSanitizedDropReport() : null;
+  const finalPayload = mode === 'sanitized' ? stripSanitizedDeep(payload, 'root', dropReport) : payload;
   finalPayload.exportMeta = payload.exportMeta;
+  if (dropReport) {
+    const dropped = sanitizedDropSummary(dropReport);
+    if (dropped) finalPayload.exportMeta.sanitizedDropped = dropped;
+  }
   finalPayload.exportMeta.digest = exportDigestOf(finalPayload);
   return JSON.stringify(finalPayload, null, 2);
 }
@@ -6412,6 +9044,7 @@ function exportContext(database, mode, options) {
     settingsPasswordHash = hashProfitPassword(settingsPasswordHash);
   }
   const settingsBase = {
+    ...parseSettingsExtra(settingsRow),
     name: settingsRow?.name || 'شركة المبيدات الزراعية',
     phone: settingsRow?.phone || '',
     address: settingsRow?.address || '',
@@ -6424,7 +9057,7 @@ function exportContext(database, mode, options) {
   const licenseSnapshot = computeLicenseSnapshot(database);
   const licenseRow = (() => { try { return database.prepare('SELECT * FROM license WHERE id = 1').get() || null; } catch { return null; } })();
   const license = mode === 'full'
-    ? { ...licenseSnapshot,
+    ? { ...readPreservedLicenseExtra(database), ...licenseSnapshot,
         licenseCode: decLicenseCode(licenseRow?.license_code) || licenseSnapshot.licenseCode || '',
         machineId: licenseRow?.machine_id || licenseSnapshot.machineId || '',
         hwFingerprint: licenseRow?.hw_fingerprint || undefined,
@@ -6487,12 +9120,25 @@ function exportContext(database, mode, options) {
       message: otherProfileNoticeMessage(otherProfileDatabases)
     };
   }
+  let fullExtras = null;
   if (mode === 'full') {
-    if (options && options.uiPreferences !== undefined) values.uiPreferences = options.uiPreferences;
+    const mergedUi = mergeUiPreferencesForExport(
+      readPreservedUiPreferences(database), options && options.uiPreferences);
+    if (mergedUi) values.uiPreferences = mergedUi;
     if (options && options.backupConfig !== undefined) values.backupConfig = options.backupConfig;
+    fullExtras = fullDatabaseExtras(database);
+    if (fullExtras.schema) values.databaseSchema = fullExtras.schema;
+  }
+  const dropReport = mode === 'sanitized' ? newSanitizedDropReport() : null;
+  const preservedInfo = preservedUnknownSectionInfo(database);
+  if (dropReport) {
+    // قسم علوي مجهول يسقط من المنقّح كله أيًّا كان اسمه، ويُسمّى في التقرير
+    for (const info of preservedInfo) noteSanitizedDrop(dropReport, info.section);
   }
   return {
-    mode, damagedReport, damagedByTable, moneyMarks, marksByKey,
+    mode, damagedReport, damagedByTable, moneyMarks, marksByKey, dropReport,
+    preservedInfo: mode === 'full' ? preservedInfo : [],
+    fullTables: fullExtras ? fullExtras.tables : RAW_EXPORT_TABLES,
     openCapacity, values,
     damagedIn: (table, id) => {
       const set = damagedByTable.get(table);
@@ -6515,7 +9161,7 @@ function* exportSectionRows(database, ctx, section) {
     const holder = { [section]: [row] };
     normalizeLoadedAmounts(holder);
     restoreRawMarksOnRow(section, row, ctx.marksByKey);
-    return ctx.mode === 'sanitized' ? stripSanitizedDeep(row) : row;
+    return ctx.mode === 'sanitized' ? stripSanitizedDeep(row, section, ctx.dropReport) : row;
   };
   const iterate = (sql) => {
     const stmt = database.prepare(sql);
@@ -6535,6 +9181,7 @@ function* exportSectionRows(database, ctx, section) {
       for (const r of iterate('SELECT * FROM invoices ORDER BY created_at DESC')) {
         const damaged = ctx.damagedIn('invoices', r.id);
         const row = {
+          ...parseEntityExtra('invoices', r.extra_json),
           id: r.id, number: r.number, customerId: r.customer_id, customerName: r.customer_name,
           items: damaged ? [] : normalizeItems(parseItemsCellForExport(r.items_json)),
           subtotal: r.subtotal, discount: r.discount,
@@ -6549,6 +9196,7 @@ function* exportSectionRows(database, ctx, section) {
     case 'collections':
       for (const r of iterate('SELECT * FROM collections ORDER BY date DESC')) {
         yield finish({
+          ...parseEntityExtra('collections', r.extra_json),
           id: r.id, customerId: r.customer_id, customerName: r.customer_name, amount: r.amount,
           invoiceId: r.invoice_id || undefined, date: r.date, notes: r.notes || '', createdAt: r.created_at,
           ...(r.sync_op_id ? { syncOpId: r.sync_op_id } : {})
@@ -6558,6 +9206,7 @@ function* exportSectionRows(database, ctx, section) {
     case 'customerSettlements':
       for (const r of iterate('SELECT * FROM customer_settlements ORDER BY date DESC')) {
         yield finish({
+          ...parseEntityExtra('customerSettlements', r.extra_json),
           id: r.id, customerId: r.customer_id, customerName: r.customer_name, amount: r.amount,
           ...(r.invoice_id ? { invoiceId: r.invoice_id } : {}),
           ...(r.invoice_number ? { invoiceNumber: r.invoice_number } : {}),
@@ -6583,6 +9232,7 @@ function* exportSectionRows(database, ctx, section) {
         const cancelledCol = (r.cancelled === 1 || r.cancelled === '1');
         const cashCol = moneyOrNull(r.cash_not_returned);
         yield finish({
+          ...parseEntityExtra('returns', r.extra_json),
           id: r.id, invoiceId: r.invoice_id || '', customerId: r.customer_id, customerName: r.customer_name,
           items: retItems, total: r.total, totalCost: r.total_cost || 0,
           refundAmount: moneyOrNull(r.refund_amount), discount: moneyOrNull(r.discount) || 0, date: r.date,
@@ -6603,6 +9253,7 @@ function* exportSectionRows(database, ctx, section) {
     case 'stockReceipts':
       for (const r of iterate('SELECT * FROM stock_receipts ORDER BY date DESC')) {
         yield finish({
+          ...parseEntityExtra('stockReceipts', r.extra_json),
           id: r.id, representativeId: r.representative_id, representativeName: r.representative_name,
           items: parseItemsCellForExport(r.items_json),
           totalValue: moneyOrNull(r.total_value), paidAmount: moneyOrNull(r.paid_amount),
@@ -6614,6 +9265,7 @@ function* exportSectionRows(database, ctx, section) {
     case 'representativeReturns':
       for (const r of iterate('SELECT * FROM representative_returns ORDER BY date DESC')) {
         yield finish({
+          ...parseEntityExtra('representativeReturns', r.extra_json),
           id: r.id, representativeId: r.representative_id, representativeName: r.representative_name,
           items: parseItemsCellForExport(r.items_json),
           totalValue: moneyOrNull(r.total_value), paidAmount: moneyOrNull(r.paid_amount),
@@ -6625,6 +9277,7 @@ function* exportSectionRows(database, ctx, section) {
     case 'payments':
       for (const r of iterate('SELECT * FROM payments ORDER BY date DESC')) {
         yield finish({
+          ...parseEntityExtra('payments', r.extra_json),
           id: r.id, representativeId: r.representative_id, representativeName: r.representative_name,
           amount: r.amount, stockReceiptId: r.stock_receipt_id || undefined,
           date: r.date, notes: r.notes || '', createdAt: r.created_at
@@ -6634,6 +9287,7 @@ function* exportSectionRows(database, ctx, section) {
     case 'expenses':
       for (const r of iterate('SELECT * FROM expenses ORDER BY date DESC')) {
         yield finish({
+          ...parseEntityExtra('expenses', r.extra_json),
           id: r.id, category: r.category || 'أخرى', amount: r.amount, date: r.date,
           notes: r.notes || '', representativeId: r.representative_id || undefined,
           representativeName: r.representative_name || undefined,
@@ -6644,6 +9298,7 @@ function* exportSectionRows(database, ctx, section) {
     case 'stockMovements':
       for (const r of iterate('SELECT * FROM stock_movements ORDER BY date DESC, rowid DESC')) {
         yield finish({
+          ...parseEntityExtra('stockMovements', r.extra_json),
           id: r.id, productId: r.product_id, productName: r.product_name, type: r.type,
           quantity: r.quantity, reference: r.reference || '', date: r.date, notes: r.notes || ''
         });
@@ -6652,8 +9307,9 @@ function* exportSectionRows(database, ctx, section) {
     case 'inventoryLayers':
       for (const r of iterate('SELECT * FROM inventory_layers ORDER BY date ASC, seq ASC, rowid ASC')) {
         yield finish({
+          ...parseEntityExtra('inventoryLayers', r.extra_json),
           id: r.id, productId: r.product_id, quantity: r.quantity, unitCost: r.unit_cost,
-          ...(r.cost_unknown === 1 || r.cost_unknown === '1' ? { costUnknown: true } : {}),
+          ...(r.cost_unknown === 1 || r.cost_unknown === '1' ? { costUnknown: true } : (Number(r.cost_unknown) === 0 && Number(r.unit_cost) === 0 ? { costKnownZero: true, costUnknown: false } : {})),
           receiptId: r.receipt_id, date: r.date,
           ...(r.available_from ? { availableFrom: r.available_from } : {}),
           seq: r.seq || undefined,
@@ -6664,11 +9320,12 @@ function* exportSectionRows(database, ctx, section) {
     case 'openingInventoryDocs':
       for (const r of iterate('SELECT * FROM opening_inventory_docs ORDER BY updated_at DESC')) {
         yield finish({
+          ...parseEntityExtra('openingInventoryDocs', r.extra_json),
           id: r.id, docNumber: r.doc_number, openingDate: r.opening_date,
           createdAt: r.created_at, updatedAt: r.updated_at,
           approvedAt: r.approved_at || undefined,
           createdBy: r.created_by || '', approvedBy: r.approved_by || undefined,
-          status: r.status || 'draft', entryMode: r.entry_mode || 'manual',
+          status: r.status || 'approved', entryMode: r.entry_mode || 'manual',
           groups: parseItemsCellForExport(r.groups_json),
           items: parseItemsCellForExport(r.items_json),
           itemCount: r.item_count || 0, totalQuantity: r.total_quantity || 0,
@@ -6681,6 +9338,7 @@ function* exportSectionRows(database, ctx, section) {
     case 'openingInventoryAdjustments':
       for (const r of iterate('SELECT * FROM opening_inventory_adjustments ORDER BY created_at DESC')) {
         yield finish({
+          ...parseEntityExtra('openingInventoryAdjustments', r.extra_json),
           id: r.id, docId: r.doc_id, docNumber: r.doc_number,
           adjustmentType: r.adjustment_type || 'reconciliation',
           reason: r.reason || '', adjustedBy: r.adjusted_by || '',
@@ -6693,25 +9351,36 @@ function* exportSectionRows(database, ctx, section) {
     case 'auditLogs':
       for (const r of iterate('SELECT * FROM audit_logs ORDER BY timestamp DESC, rowid DESC')) {
         yield finish({
+          ...parseEntityExtra('auditLogs', r.extra_json),
           id: r.id, action: r.action, entity: r.entity, entityId: r.entity_id || '',
           details: r.details || '', timestamp: r.timestamp
         });
       }
       return;
     case 'appliedSyncOpIds':
-      for (const r of iterate('SELECT op_id FROM sync_applied_ops')) yield String(r.op_id);
+      // معرّف عملية قد يحمل نصًا حرًا سرّيًا — المنقّح يحجبه كأي نص معروف
+      for (const r of iterate('SELECT op_id FROM sync_applied_ops')) {
+        yield ctx.mode === 'sanitized'
+          ? redactSanitizedAuditDetails(String(r.op_id)) : String(r.op_id);
+      }
       return;
     case 'damagedJsonCells':
-      for (const cell of ctx.damagedReport) yield ctx.mode === 'sanitized' ? stripSanitizedDeep(cell) : cell;
+      for (const cell of ctx.damagedReport) yield ctx.mode === 'sanitized' ? stripSanitizedDeep(cell, 'damagedCells', ctx.dropReport) : cell;
       return;
     case 'damagedDocuments':
       for (const cell of ctx.damagedReport) {
-        if (cell && cell.field === 'items') yield { table: String(cell.table), id: String(cell.id), error: String(cell.error || '') };
+        if (cell && cell.field === 'items') {
+          const doc = { table: String(cell.table), id: String(cell.id), error: String(cell.error || '') };
+          yield ctx.mode === 'sanitized' ? stripSanitizedDeep(doc, 'damagedCells', ctx.dropReport) : doc;
+        }
       }
       return;
     case 'damagedInvoiceIds':
       for (const cell of ctx.damagedReport) {
-        if (cell && cell.field === 'items' && String(cell.table) === 'invoices') yield cell.id;
+        if (cell && cell.field === 'items' && String(cell.table) === 'invoices') {
+          yield ctx.mode === 'sanitized'
+            ? redactSanitizedAuditDetails(String(cell.id)) : cell.id;
+        }
       }
       return;
     case 'duplicateNumberIds': {
@@ -6720,13 +9389,16 @@ function* exportSectionRows(database, ctx, section) {
       ).all().map((r) => String(r.k)));
       if (dupKeys.size) {
         for (const r of iterate('SELECT id, number FROM invoices ORDER BY created_at DESC')) {
-          if (dupKeys.has(String(r.number === null || r.number === undefined ? '' : r.number).trim())) yield r.id;
+          if (dupKeys.has(String(r.number === null || r.number === undefined ? '' : r.number).trim())) {
+            yield ctx.mode === 'sanitized'
+              ? redactSanitizedAuditDetails(String(r.id)) : r.id;
+          }
         }
       }
       return;
     }
     case 'moneyMarks':
-      for (const m of ctx.moneyMarks) yield ctx.mode === 'sanitized' ? stripSanitizedDeep(m) : m;
+      for (const m of ctx.moneyMarks) yield ctx.mode === 'sanitized' ? stripSanitizedDeep(m, 'moneyMarks', ctx.dropReport) : m;
       return;
     default:
       return;
@@ -6735,7 +9407,7 @@ function* exportSectionRows(database, ctx, section) {
 
 function* exportRawTableRows(database, table) {
   let stmt;
-  try { stmt = database.prepare(`SELECT * FROM ${table}`); } catch { return; }
+  try { stmt = database.prepare('SELECT * FROM "' + String(table).replace(/"/g, '""') + '"'); } catch { return; }
   const rows = typeof stmt.iterate === 'function' ? stmt.iterate() : stmt.all();
   for (const r of rows) yield r;
 }
@@ -6818,6 +9490,10 @@ function exportJsonToFile(destPath, options = {}) {
   } catch { /* القيمة في الملف قد تكون null */ }
 
   const exportedAt = new Date().toISOString();
+  // متوسط ٢٧ (R2): التصدير المتدفق يقرأ القرص مباشرة — الترميم يُكتب
+  // على القرص أولًا فلا يخرج ملف يصف حالة متضررة، والتحذير مسمّى في
+  // exportMeta ونتيجة التصدير (غير المحسوم يبقى موسومًا لا مخترعًا).
+  const exportLayerRepair = repairDamagedLayersInDb(database, { staged: false });
   let result = null;
   // U03: مرور واحد على القاعدة — الصف يُسلسل مرة واحدة بصيغته الثابتة،
   // النص نفسه يُكتب في الملف ويُغذّي بصمة قسمه والبصمة الكلية. مقاطع ما بعد
@@ -6829,7 +9505,9 @@ function exportJsonToFile(destPath, options = {}) {
   const run = database.transaction(() => {
     const ctx = exportContext(database, mode, options);
     const valueKeys = Object.keys(ctx.values);
+    const preservedBySection = new Map((ctx.preservedInfo || []).map((i) => [i.section, i]));
     const topKeys = [...EXPORT_ARRAY_SECTIONS, ...valueKeys, 'exportMeta',
+      ...preservedBySection.keys(),
       ...(mode === 'full' ? ['databaseTables'] : [])].sort();
     const totalSections = topKeys.length;
     const sectionCounts = {};
@@ -6841,7 +9519,9 @@ function exportJsonToFile(destPath, options = {}) {
     const fd = fs.openSync(tmpPath, 'wx', 0o600);
     let segFd = null;
     let metaOffset = -1;
-    const META_RESERVE = 262144;
+    const META_RESERVE = Math.max(262144, topKeys.length * 1024)
+      + (exportLayerRepair.warnings.length ? Buffer.byteLength(exportLayerRepair.warnings.join(' '), 'utf8') * 2 + 1024 : 0)
+      + (options && options.archiveMeta ? Buffer.byteLength(JSON.stringify(options.archiveMeta), 'utf8') * 2 + 1024 : 0);
     try {
       let buffered = '';
       let bytesQueued = 0;
@@ -6901,12 +9581,47 @@ function exportJsonToFile(destPath, options = {}) {
           sectionCounts[key] = count;
           sectionDigests[key] = d.finishArray();
           emit(']');
+        } else if (preservedBySection.has(key)) {
+          // قسم مستقبلي محفوظ: كامل حرفيًا، منقّحًا بعد نزع السرّي/التكلفة
+          // من كل صف/قيمة (والقسم السرّي الاسم مستبعد أصلًا من ctx).
+          const info = preservedBySection.get(key);
+          const clean = (v) => v; // محفوظ مجهول: كامل حرفيًا، ومنقّحًا مستبعد أصلًا من ctx
+          if (info.kind === 'value') {
+            const value = clean(readPreservedValue(database, key));
+            const text = stableStringify(value === undefined ? null : value);
+            const d = jsonStream.createSectionDigest();
+            d.addValueText(text);
+            sectionCounts[key] = Array.isArray(value) ? value.length : 1;
+            sectionDigests[key] = d.finishValue();
+            emit(text);
+          } else {
+            const d = jsonStream.createSectionDigest();
+            emit('[');
+            let count = 0;
+            if (info.kind !== 'emptyArray') {
+              const stmt = database.prepare(
+                'SELECT value_json FROM preserved_unknown_sections WHERE section = ? ORDER BY idx');
+              const rows = typeof stmt.iterate === 'function' ? stmt.iterate(key) : stmt.all(key);
+              for (const r of rows) {
+                let row = null;
+                try { row = JSON.parse(r.value_json); } catch { row = null; }
+                if (count > 0) emit(',');
+                const text = stableStringify(clean(row) === undefined ? null : clean(row));
+                d.addRowText(text);
+                emit(text);
+                count += 1;
+              }
+            }
+            sectionCounts[key] = count;
+            sectionDigests[key] = d.finishArray();
+            emit(']');
+          }
         } else if (key === 'databaseTables') {
           const tableDigests = {};
           let total = 0;
           emit('{');
           let firstTable = true;
-          for (const table of [...RAW_EXPORT_TABLES].sort()) {
+          for (const table of [...(ctx.fullTables || RAW_EXPORT_TABLES)].sort()) {
             if (!firstTable) emit(',');
             firstTable = false;
             emit(JSON.stringify(table) + ':[');
@@ -6929,7 +9644,9 @@ function exportJsonToFile(destPath, options = {}) {
           sectionDigests.databaseTables = jsonStream.sha256Hex(stableStringify(tableDigests));
           emit('}');
         } else {
-          const value = ctx.mode === 'sanitized' ? stripSanitizedDeep(ctx.values[key]) : ctx.values[key];
+          const value = ctx.mode === 'sanitized'
+            ? sanitizeKnownValue({ [key]: ctx.values[key] }, 'root', ctx.dropReport, '')[key]
+            : ctx.values[key];
           const text = stableStringify(value === undefined ? null : value);
           const d = jsonStream.createSectionDigest();
           d.addValueText(text);
@@ -6945,13 +9662,18 @@ function exportJsonToFile(destPath, options = {}) {
         costsStripped: false, includesCosts: true, includesLicenseCode: true,
         includesProfitPassword: true, sensitive: true,
         safeMode: !!(ctx.openCapacity && ctx.openCapacity.state === 'safe'),
-        exportedAt, formatVersion: 2, sectionCounts, sectionDigests
+        exportedAt, formatVersion: 2, sectionCounts, sectionDigests,
+        ...(exportLayerRepair.warnings.length ? { layerRepair: exportLayerRepair.warnings.join(' ') } : {}),
+        ...(options && options.archiveMeta ? { archive: options.archiveMeta } : {})
       } : {
         kind: 'sanitized-json', mode: 'sanitized', label: 'ملف منقّح للمشاركة (منزوع التكلفة والأسرار)',
         costsStripped: true, includesCosts: false, includesLicenseCode: false,
         includesProfitPassword: false, sensitive: false,
         safeMode: !!(ctx.openCapacity && ctx.openCapacity.state === 'safe'),
-        exportedAt, formatVersion: 2, sectionCounts, sectionDigests
+        exportedAt, formatVersion: 2, sectionCounts, sectionDigests,
+        ...(exportLayerRepair.warnings.length ? { layerRepair: exportLayerRepair.warnings.join(' ') } : {}),
+        ...(sanitizedDropSummary(ctx.dropReport)
+          ? { sanitizedDropped: sanitizedDropSummary(ctx.dropReport) } : {})
       };
       // البصمة الكلية: مقاطع قبل exportMeta غُذّيت حية، ثم exportMeta بلا
       // digest، ثم مقاطع ما بعده من ملف المقاطع بالترتيب.
@@ -6992,7 +9714,10 @@ function exportJsonToFile(destPath, options = {}) {
       result = {
         success: true, filePath: target, fileSize: stat.size, mode,
         formatVersion: 2, digest, sectionCounts,
-        safeMode: exportMeta.safeMode
+        safeMode: exportMeta.safeMode,
+        ...(exportLayerRepair.warnings.length ? { warnings: exportLayerRepair.warnings } : {}),
+        ...(exportMeta.sanitizedDropped
+          ? { sanitizedDropped: exportMeta.sanitizedDropped } : {})
       };
     } catch (e) {
       try { fs.closeSync(fd); } catch { /* أُغلق */ }
@@ -7026,7 +9751,7 @@ const IMPORT_OPTIONAL_ARRAYS = [
 ];
 const IMPORT_REQUIRED_ARRAYS = ['customers', 'products', 'invoices'];
 const IMPORT_KNOWN_VALUE_KEYS = new Set([
-  'exportMeta', 'settings', 'license', 'uiPreferences', 'backupConfig',
+  'exportMeta', 'settings', 'license', 'uiPreferences', 'backupConfig', 'databaseSchema',
   'externalModification', 'trialStart', 'trialHighWater', '__loadRevision',
   'damagedNonInvoiceCount', 'stockMovementsTotal', 'oldestActivityDate', 'stockMovementsTruncated',
   'auditLogsTotal', 'auditLogsTruncated', 'migrationNotice', 'invoiceSeqWarning',
@@ -7041,6 +9766,14 @@ const IMPORT_SECTION_SQL = {
   inventoryLayers: 'inventory_layers', openingInventoryDocs: 'opening_inventory_docs',
   openingInventoryAdjustments: 'opening_inventory_adjustments', auditLogs: 'audit_logs'
 };
+// قياس ١٠٠ ألف فاتورة (٣١ ديسمبر): قطعة ٢٠٬٠٠٠ كانت ذروة ذاكرة مقيمة
+// ٩٨٤ ميجا، وقطعة ٥٬٠٠٠ نزلتها لـ٦٤٩ ميجا بزمن مماثل (٤٩٫٥←٥٠٫٩ ثانية،
+// داخل ضجيج القياس) — ذاكرة القطعة وحدها كانت تُبقي المخصّص منتفخاً عبر
+// كل مرور فحص. الكلفة الثابتة للقطعة الأصغر لم تظهر في الزمن الكلي.
+// ٣١ ديسمبر (إصلاح ذروة ٨٤٩MB): إعادة تخصيص FIFO كانت تُحمّل كل فواتير
+// الصنف ولو كل سطورها مختومة التكلفة — التجميع أحادي المرور يصنّف السطور
+// ويتخطى التحميل ما لم يوجد سطر قابل للملء أو طبقات تُبنى. القياس بنفس
+// ملف ١٠٠ ألف فاتورة/٥٠ ألف تحصيل/١٠ آلاف تسوية: ٧٦٣MB ← ٤٧٢MB maxRSS.
 const IMPORT_CHUNK_ROWS = 5000;
 
 function stageError(message, extra) {
@@ -7071,7 +9804,7 @@ function stageJsonFile(filePath) {
   const stage = {
     path: stagePath, db: sdb, filePath: target, fileSize: stat.size,
     values: new Map(), present: new Set(), counts: {}, digests: {},
-    unknownSections: [], unknownRawTables: [], invalidRows: [],
+    unknownSections: [], unpreservableSections: [], unknownRawTables: [], invalidRows: [],
     sectionKinds: {}, warnings: []
   };
   try {
@@ -7109,11 +9842,15 @@ function stageJsonFile(filePath) {
       parseResult = jsonStream.parseTopLevelJson(jsonStream.fileChunkSource(target), {
         arraySections: EXPORT_ARRAY_SECTIONS,
         nestedArraySections: ['databaseTables'],
+        streamUnknownArrays: true,
         onRow(section, row, index) {
           digestOf(section).addRow(row);
+          if (isPreservableUnknownSection(section) && !stage.unknownSections.includes(section)) {
+            stage.unknownSections.push(section);
+          }
           const isObj = row !== null && typeof row === 'object' && !Array.isArray(row);
-          if (!isObj && !['appliedSyncOpIds', 'damagedInvoiceIds', 'duplicateNumberIds'].includes(section)
-            && !section.startsWith('databaseTables.')) {
+          if (!isObj && EXPORT_ARRAY_SECTIONS.includes(section)
+            && !['appliedSyncOpIds', 'damagedInvoiceIds', 'duplicateNumberIds'].includes(section)) {
             stage.invalidRows.push({ section, index });
           }
           const r = isObj ? row : {};
@@ -7147,8 +9884,11 @@ function stageJsonFile(filePath) {
           d.addValue(value);
           stage.digests[key] = d.finishValue();
           stage.counts[key] = Array.isArray(value) ? value.length : 1;
-          if (!IMPORT_KNOWN_VALUE_KEYS.has(key) && !EXPORT_ARRAY_SECTIONS.includes(key) && key !== 'databaseTables') {
-            stage.unknownSections.push(key);
+          if (isPreservableUnknownSection(key)) {
+            if (!stage.unknownSections.includes(key)) stage.unknownSections.push(key);
+          } else if (!IMPORT_KNOWN_VALUE_KEYS.has(key)
+            && !EXPORT_ARRAY_SECTIONS.includes(key) && key !== 'databaseTables') {
+            stage.unpreservableSections.push(key);
           }
         }
       });
@@ -7159,11 +9899,17 @@ function stageJsonFile(filePath) {
     if (inTx) { sdb.exec('COMMIT'); inTx = false; }
     sdb.exec(`CREATE INDEX stage_rows_id ON stage_rows(section, id);
       CREATE INDEX stage_rows_number ON stage_rows(section, number_key);
-      CREATE INDEX stage_items_product ON stage_items(product_id);`);
+      CREATE INDEX stage_items_product ON stage_items(section, product_id, row_id);`);
     for (const key of parseResult.keys) {
       stage.present.add(key);
       const info = parseResult.sections[key];
       stage.sectionKinds[key] = info.kind;
+      // قائمة مستقبلية فارغة لا تستدعي onRow — تُسجَّل من مفاتيح التحليل
+      // حتى يُحفظ غيابها عن فراغها (فراغ صريح ≠ غائب).
+      if (info.kind === 'array' && isPreservableUnknownSection(key)
+        && !stage.unknownSections.includes(key)) {
+        stage.unknownSections.push(key);
+      }
       if (info.kind === 'array') {
         stage.counts[key] = info.count;
         stage.digests[key] = (openDigests.get(key) || jsonStream.createSectionDigest()).finishArray();
@@ -7176,7 +9922,7 @@ function stageJsonFile(filePath) {
           stage.digests[section] = (openDigests.get(section) || jsonStream.createSectionDigest()).finishArray();
           tableDigests[table] = stage.digests[section];
           total += count;
-          if (!RAW_EXPORT_TABLES.includes(table)) stage.unknownRawTables.push(table);
+          if (!RAW_EXPORT_TABLES.includes(table) && !SANITIZED_KNOWN_TABLES[table]) stage.unknownRawTables.push(table);
         }
         stage.counts[key] = total;
         stage.digests[key] = jsonStream.sha256Hex(stableStringify(tableDigests));
@@ -7218,10 +9964,29 @@ function stageJsonFile(filePath) {
       stage.warnings.push(`وضع تصدير غير معروف في الملف («${stage.mode || 'بلا وضع'}») — لم يُعامل كملف كامل، ولم تُطبَّق منه أسرار أو جداول خام.`);
     }
     if (stage.unknownSections.length) {
-      stage.warnings.push(`أقسام غير معروفة في الملف لم تُطبَّق ولم تُحذف صامتًا: ${stage.unknownSections.join('، ')}.`);
+      stage.warnings.push(`أقسام غير معروفة في الملف لم تُطبَّق على أي حساب، لكنها حُفظت حرفيًا وستخرج في التصدير الكامل التالي: ${stage.unknownSections.join('، ')}.`);
+    }
+    if (stage.unpreservableSections.length) {
+      stage.warnings.push(`أقسام في الملف تعذّر حفظها بأمان ولم تُطبَّق: ${stage.unpreservableSections.join('، ')}.`);
+    }
+    {
+      const licValue = stage.values.get('license');
+      const licExtraKeys = Object.keys(licenseExtraOf(licValue));
+      if (licExtraKeys.length) {
+        stage.warnings.push(stage.fullMode
+          ? `حقول ترخيص غير معروفة لم تُطبَّق، لكنها حُفظت حرفيًا للتصدير الكامل التالي: ${licExtraKeys.join('، ')}.`
+          : `حقول ترخيص غير معروفة تعذّر تطبيقها من ملف غير كامل، لكنها حُفظت حرفيًا للتصدير الكامل التالي: ${licExtraKeys.join('، ')}.`);
+      }
+      const uiValue = stage.values.get('uiPreferences');
+      if (uiValue && typeof uiValue === 'object' && !Array.isArray(uiValue)
+        && Object.keys(uiValue).length && !stage.fullMode) {
+        stage.warnings.push('تفضيلات الواجهة في الملف تعذّر تطبيقها من ملف غير كامل، لكنها حُفظت حرفيًا وستخرج في التصدير الكامل التالي.');
+      }
     }
     if (stage.unknownRawTables.length) {
-      stage.warnings.push(`جداول خام غير معروفة في الملف لم تُطبَّق: ${stage.unknownRawTables.join('، ')}.`);
+      stage.warnings.push(stage.fullMode
+        ? `جداول مستقبلية/مجهولة في الملف الكامل رجعت أو حُفظت حرفيًا: ${stage.unknownRawTables.join('، ')}.`
+        : `جداول خام غير معروفة في الملف لم تُطبَّق: ${stage.unknownRawTables.join('، ')}.`);
     }
     // بصمة v1 من المرحلي بنفس ترتيب المفاتيح القانوني
     if (stage.namedMode) {
@@ -7310,15 +10075,35 @@ function stagedV1Digest(stage) {
 }
 
 function* stagedChunkRows(database, sql, params) {
-  // بلا اعتماد على stmt.iterate: قطع LIMIT/OFFSET تعمل على better-sqlite3
-  // وعلى محوّلات الاختبار، ولا تحمل قسمًا كاملًا في الذاكرة.
-  let offset = 0;
+  // بلا اعتماد على stmt.iterate (الكتابة أثناء مؤشر مفتوح تُرفض): قطع
+  // LIMIT تعمل على better-sqlite3 وعلى محوّلات الاختبار، ولا تحمل قسمًا
+  // كاملًا في الذاكرة. الترقيم بمفتاح `idx` لا OFFSET: عند ١٠٠ ألف فاتورة
+  // كان OFFSET يعيد مسح ما قبله في كل قطعة وكل مرور فحص (قياس ٣١ ديسمبر:
+  // stagedChunkRows وحدها ~٥ ثوانٍ من استيراد ٥٩ ثانية)، والمفتاح يمشي
+  // على الفهرس الأساسي (section, idx) مرة واحدة. حذف/تعديل صف أثناء
+  // المرور آمن مع المفتاح كما كان مع OFFSET.
+  const m = /^SELECT (.+) FROM ((?:stage\.)?stage_rows) WHERE (.+) ORDER BY idx$/.exec(sql);
+  if (!m) {
+    let offset = 0;
+    for (;;) {
+      const rows = database.prepare(sql + ' LIMIT ? OFFSET ?').all(...params, IMPORT_CHUNK_ROWS, offset);
+      if (!rows.length) return;
+      yield* rows;
+      if (rows.length < IMPORT_CHUNK_ROWS) return;
+      offset += rows.length;
+    }
+  }
+  const cols = /(^|,)\s*idx\s*(,|$)/.test(m[1]) ? m[1] : 'idx, ' + m[1];
+  const base = `SELECT ${cols} FROM ${m[2]} WHERE ${m[3]}`;
+  let lastIdx = null;
   for (;;) {
-    const rows = database.prepare(sql + ' LIMIT ? OFFSET ?').all(...params, IMPORT_CHUNK_ROWS, offset);
+    const rows = lastIdx === null
+      ? database.prepare(base + ' ORDER BY idx LIMIT ?').all(...params, IMPORT_CHUNK_ROWS)
+      : database.prepare(base + ' AND idx > ? ORDER BY idx LIMIT ?').all(...params, lastIdx, IMPORT_CHUNK_ROWS);
     if (!rows.length) return;
     yield* rows;
     if (rows.length < IMPORT_CHUNK_ROWS) return;
-    offset += rows.length;
+    lastIdx = rows[rows.length - 1].idx;
   }
 }
 
@@ -7492,6 +10277,26 @@ function normalizeExplainedNetReturn(r, invoice) {
       discountSharePi: ex.sharesPi[i]
     }))
   };
+}
+
+/**
+ * عالي ١١ (دمج 1.7.67): ملف بلا قسم دفعات يُبقي دفعات القاعدة الحالية،
+ * فترحيل paidAmount لازم يفحص وجود الصف/مجموع المربوط الحالي قبل
+ * الإضافة — وإلا كل استلام مسدد اتكرر صف دفعة (+1067 صفاً مقاسة).
+ */
+function currentLinkedPayments() {
+  const sum = new Map();
+  const ids = new Set();
+  try {
+    const database = db || initDatabase();
+    for (const r of database.prepare('SELECT id, stock_receipt_id, amount FROM payments').all()) {
+      if (r.id != null) ids.add(String(r.id));
+      const rid = String(r.stock_receipt_id || '');
+      const amt = Number(r.amount);
+      if (rid && Number.isFinite(amt)) sum.set(rid, Math.round(((sum.get(rid) || 0) + amt) * 100) / 100);
+    }
+  } catch { /* قاعدة غير متاحة: لا ترحيل أعمى — المجموع الفارغ هو القديم */ }
+  return { sum, ids };
 }
 
 function validateStagedImport(stage, options = {}) {
@@ -7707,6 +10512,35 @@ function validateStagedImport(stage, options = {}) {
     };
     mismatchCustomer('returns', 'مرتجع');
     mismatchCustomer('collections', 'تحصيل');
+    mismatchCustomer('customerSettlements', 'تسوية عميل');
+    // عالٍ ٢: سقف التسوية المربوطة على صفوف الملف (والحالة النهائية في فحص الروابط المرحلي).
+    const hasLinkedSettlement = stage.sectionKinds.customerSettlements === 'array'
+      && Number(sdb.prepare("SELECT COUNT(*) AS n FROM stage_rows WHERE section = 'customerSettlements' AND invoice_id IS NOT NULL AND TRIM(invoice_id) <> ''").get()?.n || 0) > 0;
+    if (hasLinkedSettlement && stage.sectionKinds.invoices === 'array') {
+      // قياس ١٠٠ ألف فاتورة (٣١ ديسمبر): تحميل الأقسام الأربعة كاملة في
+      // مصفوفات عشان فحص تسويات مربوطة قليلة كان ذروة ذاكرة الاستيراد.
+      // `settlementLinkProblems` لا يقرأ إلا التسوية المربوطة وفاتورتها
+      // وتحصيلات/مرتجعات تلك الفاتورة — التصفية بنفس مفاتيحه (trim لمعرّف
+      // الفاتورة في التسوية/التحصيل/المرتجع، ومعرّف الفاتورة كما هو)
+      // وبنفس ترتيب idx، فالمشاكل المُبلَّغة حرفياً كما كانت.
+      const linkedIdsSql = `(SELECT TRIM(invoice_id) FROM stage_rows
+        WHERE section = 'customerSettlements' AND invoice_id IS NOT NULL AND TRIM(invoice_id) <> '')`;
+      const filteredRows = (section, where) => [...stagedChunkRows(stage.db,
+        `SELECT idx, row_json FROM stage_rows WHERE section = ? AND ${where} ORDER BY idx`, [section])]
+        .map((r) => JSON.parse(r.row_json));
+      const stagedData = {
+        invoices: filteredRows('invoices', `id IN ${linkedIdsSql}`),
+        collections: stage.sectionKinds.collections === 'array'
+          ? filteredRows('collections', `invoice_id IS NOT NULL AND TRIM(invoice_id) IN ${linkedIdsSql}`) : [],
+        returns: stage.sectionKinds.returns === 'array'
+          ? filteredRows('returns', `invoice_id IS NOT NULL AND TRIM(invoice_id) IN ${linkedIdsSql}`) : [],
+        customerSettlements: filteredRows('customerSettlements',
+          `invoice_id IS NOT NULL AND TRIM(invoice_id) <> ''`)
+      };
+      for (const pr of settlementLinkProblems(stagedData)) {
+        if (!problems.includes(pr.message)) problems.push(pr.message);
+      }
+    }
     if (stage.sectionKinds.stockReceipts === 'array' && stage.sectionKinds.payments === 'array') {
       const rows = sdb.prepare(`SELECT id, receipt_id FROM stage_rows WHERE section = 'payments'
         AND receipt_id IS NOT NULL AND TRIM(receipt_id) <> ''
@@ -7835,6 +10669,10 @@ function validateStagedImport(stage, options = {}) {
         const amt = Number(row.amount);
         if (Number.isFinite(amt)) linkedSum.set(rid, round2((linkedSum.get(rid) || 0) + amt));
       }
+    } else if (!stage.fullMode && stage.absentTables.includes('payments')) {
+      // عالي ١١: القسم غائب ⇒ دفعات القاعدة الحالية باقية، فهي المربوط
+      // الذي يُفحص قبل أي إضافة (لا تكرار لصف موجود).
+      for (const [rid, amt] of currentLinkedPayments().sum) linkedSum.set(rid, amt);
     }
     const migrated = [];
     const namedOnly = [];
@@ -7898,6 +10736,65 @@ function validateStagedImport(stage, options = {}) {
     if (migrated.length) warnings.push(`مبالغ مسددة قديمة بلا صفوف دفعات اترحّلت لصفوف دفعات مربوطة (${migrated.length}) عشان تدخل رصيد المندوب (القائمة كاملة): ${migrated.join('؛ ')}`);
     if (namedOnly.length) warnings.push(`مبالغ مسددة لم تُرحَّل (${namedOnly.length}) — مسمّاة هنا بدل ما تضيع صامتًا (القائمة كاملة): ${namedOnly.join('؛ ')}`);
     stage.legacyPaidMigrations = migrated;
+  }
+  // نفس ترحيل مدفوع الفاتورة القديم في الباب المتدفق (paid/paidAmount بلا تحصيل).
+  {
+    const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+    const linked = new Map();
+    if (stage.sectionKinds.collections === 'array') {
+      for (const { row } of stagedRows(stage, 'collections')) {
+        const iid = String((row && row.invoiceId) || '');
+        if (iid && Number.isFinite(Number(row.amount))) linked.set(iid, round2((linked.get(iid) || 0) + Number(row.amount)));
+      }
+    } else if (!stage.fullMode && stage.absentTables.includes('collections')) {
+      try {
+        for (const r of initDatabase().prepare(
+          "SELECT invoice_id, amount FROM collections WHERE invoice_id IS NOT NULL AND invoice_id <> ''").all()) {
+          linked.set(String(r.invoice_id), round2((linked.get(String(r.invoice_id)) || 0) + (Number(r.amount) || 0)));
+        }
+      } catch { /* قاعدة غير مهيأة */ }
+    }
+    let nextIdx = Number(sdb.prepare("SELECT COALESCE(MAX(idx), -1) + 1 AS n FROM stage_rows WHERE section = 'collections'").get().n);
+    const migrated = []; const namedOnly = [];
+    if (stage.sectionKinds.invoices === 'array') {
+      for (const { row: inv } of stagedRows(stage, 'invoices')) {
+        if (!inv) continue;
+        const rawPaid = inv.paidAmount !== undefined && inv.paidAmount !== null && String(inv.paidAmount).trim() !== ''
+          ? inv.paidAmount : inv.paid;
+        if (rawPaid === undefined || rawPaid === null || String(rawPaid).trim() === '') continue;
+        const paid = Number(rawPaid);
+        const label = `فاتورة ${inv.number || inv.id}`;
+        if (!Number.isFinite(paid)) { namedOnly.push(`${label}: مدفوع غير مقروء «${String(rawPaid)}» — لم يُرحَّل ولم يدخل رصيد العميل`); continue; }
+        if (!(paid > 0.005)) continue;
+        if (!String(inv.customerId || '').trim()) { namedOnly.push(`${label}: مدفوع ${round2(paid)} بلا عميل — لم يُرحَّل لتحصيل ولم يدخل أي رصيد`); continue; }
+        const total = Number(inv.total);
+        const capped = Number.isFinite(total) && total >= 0 ? Math.min(paid, total) : paid;
+        if (capped < paid - 0.005) namedOnly.push(`${label}: مدفوعها ${round2(paid)} أكبر من إجماليها ${round2(total)} — اترحّل بالإجمالي فقط والفرق محتاج مراجعة`);
+        const already = linked.get(String(inv.id)) || 0;
+        const missing = round2(capped - already);
+        if (missing <= 0.005) continue;
+        const legacyId = 'import-paid-' + String(inv.id);
+        const exists = sdb.prepare("SELECT 1 AS x FROM stage_rows WHERE section = 'collections' AND id = ?").get(legacyId);
+        if (!exists) {
+          const row = {
+            id: legacyId, customerId: inv.customerId, customerName: inv.customerName || '',
+            amount: missing, invoiceId: inv.id, date: String(inv.date || '').slice(0, 10),
+            notes: 'مسدد مع فاتورة البيع — اترحّل عند الاستيراد من مدفوع قديم على الفاتورة بلا صف تحصيل',
+            createdAt: new Date().toISOString()
+          };
+          sdb.prepare(`INSERT INTO stage_rows (section, idx, id, row_json, customer_id, invoice_id, rep_id, product_id, receipt_id, number_key, date_value, total_value, sync_op_id)
+            VALUES ('collections', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, NULL)`)
+            .run(nextIdx, legacyId, JSON.stringify(row), String(row.customerId || ''), String(row.invoiceId || ''), String(row.date || ''));
+          nextIdx += 1;
+          stage.counts.collections = (stage.counts.collections || 0) + 1;
+          if (!stage.present.has('collections')) { stage.present.add('collections'); stage.sectionKinds.collections = 'array'; }
+        }
+        linked.set(String(inv.id), round2(already + missing));
+        migrated.push(`${label}: مدفوع ${round2(paid)}${already > 0 ? ` وتحصيلاتها المربوطة ${already}` : ' بلا صف تحصيل'} — اترحّل ${missing} لصف تحصيل مربوط`);
+      }
+    }
+    if (migrated.length) warnings.push(`مدفوعات فواتير قديمة بلا صفوف تحصيل اترحّلت لصفوف تحصيل مربوطة (${migrated.length}) عشان تدخل رصيد العميل (القائمة كاملة): ${migrated.join('؛ ')}`);
+    if (namedOnly.length) warnings.push(`مدفوعات فواتير لم تُرحَّل كاملة (${namedOnly.length}) — مسمّاة هنا بدل ما تضيع صامتًا (القائمة كاملة): ${namedOnly.join('؛ ')}`);
   }
   // اختلاف إجمالي مستند/سطر
   {
@@ -7969,6 +10866,11 @@ function applyStagedCostRules(stage, database) {
   let tagged = 0;
   for (const section of ['invoices', 'returns']) {
     if (stage.sectionKinds[section] !== 'array') continue;
+    // عالي ٤: فواتير المنقّح/القديم لا تُوسم قبل إعادة التخصيص — الوسم
+    // المبكر يلتبس بالمجهول الصريح في الملف فيمنع ملء الغياب وحده من
+    // FIFO (استلام ١٠٠ يملأ سطراً غائب التكلفة). الوسم بعد التخصيص
+    // لمن بقي غائباً. الكامل حرفي: يُوسم فوراً ولا يُملأ.
+    if (section === 'invoices' && !stage.fullMode) continue;
     for (const { idx, row } of stagedRows(stage, section)) {
       if (!row || !Array.isArray(row.items)) continue;
       let changed = false;
@@ -7985,11 +10887,6 @@ function applyStagedCostRules(stage, database) {
     }
   }
   const warnings = [];
-  if (tagged > 0) {
-    warnings.push(stage.fullMode
-      ? `${tagged === 1 ? 'سطر واحد' : tagged + ' سطر'} في الملف الكامل بلا تكلفة مخزَّنة — اتوسم «تكلفة غير معروفة» بدل صفر، والربح المؤكد بيستبعده.`
-      : `ملف JSON منقّح/قديم مش نسخة كاملة: التكلفة مش جواه. ${tagged === 1 ? 'سطر واحد' : tagged + ' سطر'} اتوسم «تكلفة غير معروفة» بدل صفر — الربح المؤكد بيستبعدهم. للاسترجاع الكامل استخدم ملف JSON الكامل أو نسخة .agpbackup.`);
-  }
   let fixedLines = 0;
   let unknownLines = 0;
   {
@@ -8069,55 +10966,128 @@ function applyStagedCostRules(stage, database) {
     let rebuiltStockCount = 0;
     const filledAbsentStock = [];
     const filledZeroStock = [];
+    const filledNegativeStock = [];
     const stockMismatches = [];
     const pids = new Set();
     for (const r of sdb.prepare("SELECT id FROM stage_rows WHERE section = 'products' AND id IS NOT NULL AND id <> ''").all()) pids.add(String(r.id));
     for (const r of sdb.prepare("SELECT DISTINCT product_id AS pid FROM stage_items WHERE section = 'invoices'").all()) {
       if (r.pid) pids.add(String(r.pid));
     }
-    for (const pid of pids) {
-      const invoiceEntries = rowsForProduct('invoices', pid);
-      const existingLayers = rowsForProduct('inventoryLayers', pid);
-      const layerCandidate = layersSectionPresent && existingLayers.length === 0;
-      const productEntry = productByPid.get(pid);
-      if (!invoiceEntries.length && !layerCandidate && !productEntry) continue;
-      const receiptRows = rowsForProduct('stockReceipts', pid).map((e) => e.row);
-      const openingRows = rowsForProduct('openingInventoryDocs', pid).map((e) => e.row);
-      const returnRows = fifoMod.liveReturns(rowsForProduct('returns', pid).map((e) => e.row));
-      const adjustmentRows = rowsForProduct('openingInventoryAdjustments', pid).map((e) => e.row);
-      const repReturnRows = rowsForProduct('representativeReturns', pid).map((e) => e.row);
-      let realloc;
-      // الكامل حرفي: لا إعادة تخصيص أصلاً — المصالحة تحت بتقرا الكميات بس.
-      if (stage.fullMode) realloc = { lineCosts: new Map(), layers: [] };
-      try {
-        if (!stage.fullMode) realloc = fifoMod.reallocateProductFifo({
-          productId: pid,
-          invoices: invoiceEntries.map((e) => e.row),
-          receipts: receiptRows,
-          openingDocs: openingRows,
-          returns: returnRows,
-          adjustments: adjustmentRows,
-          repReturns: repReturnRows,
-          layers: existingLayers
+    // قياس ١٠٠ ألف فاتورة (٣١ ديسمبر): في الملف الكامل لا إعادة تخصيص،
+    // والمصالحة تقرأ عدّات وكميات فقط — لكن `rowsForProduct` كان يفكّ كل
+    // فاتورة مرة لكل صنف فيها (٣ بنود = ٣٠٠ ألف فكّ) وكل قسم لكل صنف.
+    // التجميع هنا مرور واحد لكل قسم بنفس قواعد الاحتواء/الكمية حرفياً:
+    // الاحتواء بقاعدة stage_items، والكمية بقاعدة qtyOf (بنود مصفوفة فقط،
+    // مطابقة String(productId || '')), والمرتجع الحيّ cancelled !== true،
+    // وأول المدة المعتمد/بلا حالة لكمية الافتتاح وكل مستنداته للعدّ.
+    const costAgg = (() => {
+      const agg = new Map();
+      const slot = (pid) => {
+        if (!agg.has(pid)) agg.set(pid, {
+          invCount: 0, invQty: 0, recCount: 0, recQty: 0, openCount: 0, openQty: 0,
+          retCount: 0, retQty: 0, adjCount: 0, adjQty: 0, repRetCount: 0, repRetQty: 0,
+          layerCount: 0, layerQty: 0, fillable: 0, fixedCount: 0, unknownCount: 0, touch: 0
         });
-      } catch { continue; }
-      if (!realloc || !realloc.lineCosts) continue;
+        return agg.get(pid);
+      };
+      const sectionSpecs = [
+        ['invoices', 'invCount', 'invQty', 'quantity', null],
+        ['stockReceipts', 'recCount', 'recQty', 'quantity', null],
+        ['openingInventoryDocs', 'openCount', 'openQty', 'quantity',
+          (row) => !row.status || row.status === 'approved'],
+        ['returns', 'retCount', 'retQty', 'quantity', null],
+        ['openingInventoryAdjustments', 'adjCount', 'adjQty', 'deltaQuantity', null],
+        ['representativeReturns', 'repRetCount', 'repRetQty', 'quantity', null]
+      ];
+      for (const [section, countKey, qtyKey, field, qtyGate] of sectionSpecs) {
+        const effective = stage.absentTables.includes(section) ? 'borrow.' + section : section;
+        if (effective === section && stage.sectionKinds[section] !== 'array') continue;
+        for (const { row } of stagedRows(stage, effective)) {
+          if (!row || typeof row !== 'object') continue;
+          if (section === 'returns' && row.cancelled === true) continue;
+          let items = Array.isArray(row.items) ? row.items : null;
+          const qtyCountable = items !== null;
+          if (!items && typeof row.items === 'string') {
+            try { const p = JSON.parse(row.items); if (Array.isArray(p)) items = p; } catch { items = null; }
+          }
+          if (!items) continue;
+          const seenInRow = new Set();
+          for (const it of items) {
+            if (!it || typeof it !== 'object') continue;
+            if (it.productId === undefined || it.productId === null || String(it.productId) === '') continue;
+            const pid = String(it.productId);
+            if (!seenInRow.has(pid)) { seenInRow.add(pid); slot(pid)[countKey] += 1; }
+            if (qtyCountable && String(it.productId || '') === pid
+              && (!qtyGate || qtyGate(row))) {
+              slot(pid)[qtyKey] += Number(it[field]) || 0;
+            }
+            // تصنيف سطر البيع: المختوم/المجهول الصريح لا يحتاج إعادة تخصيص
+            // (fillUnknown:false) — تحميل كل فواتير الصنف كان ذروة الذاكرة.
+            if (section === 'invoices' && qtyCountable && row.dataDamaged !== true && !stage.fullMode) {
+              const cls = fifoMod.classifyImportLineCost(it);
+              const sl = slot(pid);
+              if (cls.kind === 'fillable') sl.fillable += 1;
+              else if (cls.kind !== 'skip') {
+                if (cls.unknown) sl.unknownCount += 1; else sl.fixedCount += 1;
+                if (cls.touch) sl.touch += 1;
+              }
+            }
+          }
+        }
+      }
+      {
+        const effectiveLayers = stage.absentTables.includes('inventoryLayers')
+          ? 'borrow.inventoryLayers' : 'inventoryLayers';
+        const layersRows = (effectiveLayers !== 'inventoryLayers'
+          || stage.sectionKinds.inventoryLayers === 'array')
+          ? stagedRows(stage, effectiveLayers) : [];
+        for (const { row } of layersRows) {
+          if (!row || row.productId === undefined || row.productId === null) continue;
+          const s = slot(String(row.productId));
+          s.layerCount += 1;
+          s.layerQty += Number(row.quantity) || 0;
+        }
+      }
+      return agg;
+    })();
+    const touchPids = new Set();
+    for (const pid of pids) {
+      const agg = costAgg.get(pid) || {
+        invCount: 0, invQty: 0, recCount: 0, recQty: 0, openCount: 0, openQty: 0,
+        retCount: 0, retQty: 0, adjCount: 0, adjQty: 0, repRetCount: 0, repRetQty: 0,
+        layerCount: 0, layerQty: 0, fillable: 0, fixedCount: 0, unknownCount: 0, touch: 0
+      };
+      const layerCandidate = layersSectionPresent && agg.layerCount === 0;
+      const productEntry = productByPid.get(pid);
+      if (!agg.invCount && !layerCandidate && !productEntry) continue;
+      // إعادة التخصيص تُحمّل فواتير الصنف كلها: لا تُشغَّل إلا لسطر قابل
+      // للملء أو بناء طبقات محتمل. المختوم/المجهول الصريح عدّهما من التجميع.
+      const mayRebuild = layerCandidate && docsComplete && !stage.fullMode;
+      const needRealloc = !stage.fullMode && (agg.fillable > 0 || mayRebuild);
+      let invoiceEntries = [];
+      let realloc = { lineCosts: new Map(), layers: [] };
+      if (needRealloc) {
+        invoiceEntries = rowsForProduct('invoices', pid);
+        try {
+          realloc = fifoMod.reallocateProductFifo({
+            productId: pid,
+            invoices: invoiceEntries.map((e) => e.row),
+            receipts: rowsForProduct('stockReceipts', pid).map((e) => e.row),
+            openingDocs: rowsForProduct('openingInventoryDocs', pid).map((e) => e.row),
+            returns: fifoMod.liveReturns(rowsForProduct('returns', pid).map((e) => e.row)),
+            adjustments: rowsForProduct('openingInventoryAdjustments', pid).map((e) => e.row),
+            repReturns: rowsForProduct('representativeReturns', pid).map((e) => e.row),
+            layers: rowsForProduct('inventoryLayers', pid)
+          });
+        } catch { continue; }
+        if (!realloc || !realloc.lineCosts) continue;
+      }
       let rebuildForPid = false;
       {
-        const qtyOf = (rows, field = 'quantity') => rows.reduce((sum, row) => sum
-          + (Array.isArray(row && row.items) ? row.items : [])
-            .filter((it) => it && String(it.productId || '') === pid)
-            .reduce((x, it) => x + (Number(it[field]) || 0), 0), 0);
-        const openingQty = openingRows
-          .filter((d) => !d.status || d.status === 'approved')
-          .reduce((sum, d) => sum + (Array.isArray(d.items) ? d.items : [])
-            .filter((it) => it && String(it.productId || '') === pid)
-            .reduce((x, it) => x + (Number(it.quantity) || 0), 0), 0);
-        const net = Math.round((openingQty + qtyOf(receiptRows) + qtyOf(returnRows)
-          + qtyOf(adjustmentRows, 'deltaQuantity')
-          - qtyOf(invoiceEntries.map((e) => e.row)) - qtyOf(repReturnRows)) * 10000) / 10000;
-        const layerQty = Math.round(existingLayers.reduce((sum, l) => sum + (Number(l.quantity) || 0), 0) * 10000) / 10000;
-        const hasLayers = existingLayers.length > 0;
+        const net = Math.round((agg.openQty + agg.recQty + agg.retQty + agg.adjQty
+          - agg.invQty - agg.repRetQty) * 10000) / 10000;
+        const layerQty = Math.round(agg.layerQty * 10000) / 10000;
+        const hasLayers = agg.layerCount > 0;
         const prod = productEntry && productEntry.row;
         const prodName = String((prod && prod.name) || pid);
         const stockMissing = !prod || prod.currentStock === undefined || prod.currentStock === null || prod.currentStock === '';
@@ -8125,23 +11095,26 @@ function applyStagedCostRules(stage, database) {
         // ملاحظة قبل التسليم (٣٠ ديسمبر): صنف برصيد وبلا أي مستند وبلا طبقات
         // (ملف منقّح/قديم) — غياب المستندات مش دليل إن رصيده صفر، فلا تحذير
         // اختلاف زيادة ولا ملء. المستندات الحاضرة المخالفة تفضل محذَّرة.
-        const hasDocs = invoiceEntries.length > 0 || receiptRows.length > 0 || openingRows.length > 0
-          || returnRows.length > 0 || adjustmentRows.length > 0 || repReturnRows.length > 0;
+        const hasDocs = agg.invCount > 0 || agg.recCount > 0 || agg.openCount > 0
+          || agg.retCount > 0 || agg.adjCount > 0 || agg.repRetCount > 0;
         const expected = hasLayers ? layerQty : (docsComplete && (hasDocs || stockMissing) ? net : null);
         const expectedSource = hasLayers ? 'طبقاته' : 'صافي مستنداته';
         if (productEntry && stockMissing) {
-          if (expected !== null) {
+          if (expected !== null && Math.abs(expected) <= 1000000000) {
             updateStagedRow(stage, 'products', productEntry.idx, { ...prod, currentStock: expected });
             rebuiltStockCount += 1;
             filledAbsentStock.push(`«${prodName}» = ${expected} من ${expectedSource}`);
+            // متوسط ٣٠ (دمج 1.7.67): ملء سالب بتحذير صريح مسمّى وحدّ مقدار.
+            if (expected < 0) filledNegativeStock.push(`«${prodName}» اتملى رصيده الناقص بقيمة سالبة ${expected} من ${expectedSource} — مستنداته باعت/خرجت أكتر ما استلمت بمقدار ${Math.abs(expected)}، راجع مستنداته`);
           }
           rebuildForPid = layerCandidate && docsComplete;
         } else if (productEntry && Number.isFinite(stock) && expected !== null
           && Math.abs(stock - expected) > 0.005) {
-          if (stock === 0 && !stage.fullMode) {
+          if (stock === 0 && !stage.fullMode && Math.abs(expected) <= 1000000000) {
             updateStagedRow(stage, 'products', productEntry.idx, { ...prod, currentStock: expected });
             rebuiltStockCount += 1;
             filledZeroStock.push(`«${prodName}» كان صفراً صريحاً وبقى ${expected} من ${expectedSource}`);
+            if (expected < 0) filledNegativeStock.push(`«${prodName}» اتملى رصيده الصفر بقيمة سالبة ${expected} من ${expectedSource} — مستنداته باعت/خرجت أكتر ما استلمت بمقدار ${Math.abs(expected)}، راجع مستنداته`);
             rebuildForPid = layerCandidate && docsComplete;
           } else {
             // صريح مخالف (أو صفر في ملف كامل حرفي): يُسمّى ولا يُكتب فوقه.
@@ -8153,7 +11126,12 @@ function applyStagedCostRules(stage, database) {
         }
         if (stage.fullMode) rebuildForPid = false;
       }
-      for (const entry of stage.fullMode ? [] : invoiceEntries) {
+      if (!stage.fullMode && !needRealloc) {
+        fixedLines += agg.fixedCount;
+        unknownLines += agg.unknownCount;
+        if (agg.touch > 0) touchPids.add(pid);
+      }
+      for (const entry of needRealloc ? invoiceEntries : []) {
         const inv = entry.row;
         if (!Array.isArray(inv.items)) continue;
         let changed = false;
@@ -8162,30 +11140,11 @@ function applyStagedCostRules(stage, database) {
           const lc = realloc.lineCosts.get(`${inv.id}#${itemIdx}`);
           if (!lc) return it;
           changed = true;
-          const { stockShortfall: _sh, costEstimated: _ce, unknownQty: _uq, ...rest } = it;
-          // XLSX33-12 (قاعدة المالك): تكلفة وقت البيع المختومة في الملف لا
-          // تُعاد كتابتها بإعادة تخصيص FIFO — إعادة الحساب للسطور بلا تكلفة فقط.
-          const preservedCost = it.costAtSale !== null && it.costAtSale !== undefined
-            && String(it.costAtSale).trim() !== '' && Number.isFinite(Number(it.costAtSale))
-            ? Number(it.costAtSale) : null;
-          const partial = preservedCost === null && Number(lc.stockShortfall || 0) > 0.000001;
-          const isUnknown = preservedCost !== null
-            ? (it.costUnknown === true || !(preservedCost > 0))
-            : (lc.costUnknown === true || partial);
-          if (isUnknown) unknownLines += 1; else fixedLines += 1;
-          const next = {
-            ...rest,
-            costAtSale: preservedCost !== null ? preservedCost : lc.costAtSale,
-            consumedLayers: Array.isArray(it.consumedLayers) && it.consumedLayers.length
-              ? it.consumedLayers : lc.consumedLayers
-          };
-          if (isUnknown) next.costUnknown = true; else delete next.costUnknown;
-          if (partial) {
-            next.costEstimated = true;
-            next.unknownQty = lc.stockShortfall;
-            next.stockShortfall = lc.stockShortfall;
-          }
-          return next;
+          // عالي ٤ (تحقق 1.7.67): الختم رقماً وشرائحَ، والمجهول
+          // الصريح في الملف لا يُملأ FIFO — الغياب وحده يُملأ.
+          const merged = fifoMod.mergeReallocatedLineCost(it, lc, { fillUnknown: false });
+          if (merged.unknown) unknownLines += 1; else fixedLines += 1;
+          return merged.item;
         });
         if (changed) updateStagedRow(stage, 'invoices', entry.idx, inv);
       }
@@ -8208,6 +11167,22 @@ function applyStagedCostRules(stage, database) {
         stage.counts.inventoryLayers = (stage.counts.inventoryLayers || 0) + realloc.layers.length;
       }
     }
+    // سطور مختومة/مجهولة تحتاج لمسة الدمج فقط (ختم صفر/حذف وسم): مرور
+    // مقطع واحد بلا تحميل القسم، وبنفس merge بلا نتيجة FIFO.
+    if (touchPids.size && stage.sectionKinds.invoices === 'array') {
+      for (const { idx, row } of stagedRows(stage, 'invoices')) {
+        if (!row || !Array.isArray(row.items) || row.dataDamaged === true) continue;
+        let changed = false;
+        row.items = row.items.map((it) => {
+          if (!it || !touchPids.has(String(it.productId || ''))) return it;
+          const cls = fifoMod.classifyImportLineCost(it);
+          if (!cls.touch) return it;
+          changed = true;
+          return fifoMod.mergeReallocatedLineCost(it, null, { fillUnknown: false }).item;
+        });
+        if (changed) updateStagedRow(stage, 'invoices', idx, row);
+      }
+    }
     if (rebuiltLayers > 0 || rebuiltStockCount > 0) {
       warnings.push(`المخزون اتبنى من مستنداته (استلامات/بيع/مرتجعات بنفس ترتيب FIFO): اتبنت ${rebuiltLayers} طبقة متبقية${rebuiltStockCount > 0 ? ` وأرصدة ${rebuiltStockCount} صنف` : ''}، عشان تقييم المخزون وبيع الغد يقرأوا من طبقة حقيقية لا من صفر.`);
     }
@@ -8215,6 +11190,9 @@ function applyStagedCostRules(stage, database) {
     const namedList = (rows) => rows.slice(0, 8).join('، ') + (rows.length > 8 ? ` و${rows.length - 8} غيرها` : '');
     if (filledAbsentStock.length) {
       warnings.push(`أرصدة أصناف كانت غايبة من الملف واتملت (${filledAbsentStock.length}): ${namedList(filledAbsentStock)}.`);
+    }
+    if (filledNegativeStock.length) {
+      warnings.push(`⚠️ أرصدة سالبة عند ملء الناقص (${filledNegativeStock.length}): ${namedList(filledNegativeStock)}.`);
     }
     if (filledZeroStock.length) {
       warnings.push(`أرصدة أصناف كانت صفراً صريحاً ومستنداتها/طبقاتها تقول غير صفر، فاتملت (${filledZeroStock.length}): ${namedList(filledZeroStock)}. راجعها لو الصفر كان مقصوداً.`);
@@ -8226,6 +11204,29 @@ function applyStagedCostRules(stage, database) {
       warnings.push(`اتحسبت التكلفة من طبقات المخزون (الملف مش نسخة احتياطية كاملة): ${fixedLines} سطر`
         + (unknownLines > 0 ? ` · و${unknownLines} سطر فضل «تكلفة غير معروفة» (مستبعد من الربح المؤكد)` : ''));
     }
+  }
+  // وسم ما بقي غائب التكلفة بعد التخصيص (عالي ٤): الغياب الذي لم
+  // يُملأ يبقى مجهولاً مسمّى، لا صفراً.
+  if (!stage.fullMode && stage.sectionKinds.invoices === 'array') {
+    for (const { idx, row } of stagedRows(stage, 'invoices')) {
+      if (!row || !Array.isArray(row.items)) continue;
+      let changed = false;
+      row.items = row.items.map((it) => {
+        if (!it || typeof it !== 'object' || it.costUnknown === true) return it;
+        const raw = it.costAtSale;
+        if (raw === null || raw === undefined || String(raw).trim() === '') {
+          tagged += 1; changed = true;
+          return { ...it, costUnknown: true };
+        }
+        return it;
+      });
+      if (changed) updateStagedRow(stage, 'invoices', idx, row);
+    }
+  }
+  if (tagged > 0) {
+    warnings.push(stage.fullMode
+      ? `${tagged === 1 ? 'سطر واحد' : tagged + ' سطر'} في الملف الكامل بلا تكلفة مخزَّنة — اتوسم «تكلفة غير معروفة» بدل صفر، والربح المؤكد بيستبعده.`
+      : `ملف JSON منقّح/قديم مش نسخة كاملة: التكلفة مش جواه. ${tagged === 1 ? 'سطر واحد' : tagged + ' سطر'} اتوسم «تكلفة غير معروفة» بدل صفر — الربح المؤكد بيستبعدهم. للاسترجاع الكامل استخدم ملف JSON الكامل أو نسخة .agpbackup.`);
   }
   return { warnings, fixedLines, unknownLines, tagged };
 }
@@ -8385,6 +11386,65 @@ function stagedDanglingRefs(stage, database) {
       source: 'file', table: check.table, field: check.field, parent: check.parent,
       count: rows.length, inFile: true, sample: rows.slice(0, 3).map((r) => String(r.id))
     });
+  }
+  // عالٍ ٢: ملكية/سقف التسوية المربوطة على الحالة النهائية (ملف أو محفوظ).
+  {
+    const linkedFinal = (() => {
+      try {
+        if (stage.sectionKinds.customerSettlements === 'array' && !absent.has('customerSettlements')) {
+          // بعد attachStage قاعدة المرحلي مقفولة وملحقة بالحية باسم stage.
+          return Number(database.prepare("SELECT COUNT(*) AS n FROM stage.stage_rows WHERE section = 'customerSettlements' AND invoice_id IS NOT NULL AND TRIM(invoice_id) <> ''").get()?.n || 0) > 0;
+        }
+        return Number(database.prepare("SELECT COUNT(*) AS n FROM customer_settlements WHERE invoice_id IS NOT NULL AND TRIM(invoice_id) <> ''").get()?.n || 0) > 0;
+      } catch { return true; }
+    })();
+    const storedRows = (sql, mapRow) => {
+      try { return database.prepare(sql).all().map(mapRow); } catch { return []; }
+    };
+    // قياس ١٠٠ ألف فاتورة: صفوف الملف تُصفّى لما يقرأه فحص التسوية فعلاً
+    // (المربوطة وفاتورتها وتحصيلات/مرتجعات تلك الفاتورة) بدل فكّ كل قسم
+    // كاملاً في مصفوفة. مصدر معرّفات الربط هو مصدر التسويات النهائي نفسه
+    // (ملف أو محفوظ)، وبنفس مفاتيح trim في `settlementLinkProblems`.
+    const settlementsFromStage = stage.sectionKinds.customerSettlements === 'array'
+      && !absent.has('customerSettlements');
+    const linkedIdsSql = settlementsFromStage
+      ? `(SELECT TRIM(invoice_id) FROM stage.stage_rows
+          WHERE section = 'customerSettlements' AND invoice_id IS NOT NULL AND TRIM(invoice_id) <> '')`
+      : `(SELECT TRIM(invoice_id) FROM customer_settlements
+          WHERE invoice_id IS NOT NULL AND TRIM(invoice_id) <> '')`;
+    const stageFilterFor = (key) => key === 'invoices' ? `id IN ${linkedIdsSql}`
+      : key === 'customerSettlements' ? `invoice_id IS NOT NULL AND TRIM(invoice_id) <> ''`
+      : `invoice_id IS NOT NULL AND TRIM(invoice_id) IN ${linkedIdsSql}`;
+    const finalRows = (key, stored) => (stage.sectionKinds[key] === 'array' && !absent.has(key))
+      ? [...stagedChunkRows(database,
+          `SELECT idx, row_json FROM stage.stage_rows WHERE section = ? AND ${stageFilterFor(key)} ORDER BY idx`, [key])]
+        .map((r) => JSON.parse(r.row_json))
+      : stored;
+    const finalData = linkedFinal ? {
+      invoices: finalRows('invoices', storedRows(
+        'SELECT id, number, customer_id, total FROM invoices',
+        (r) => ({ id: r.id, number: r.number, customerId: r.customer_id, total: r.total }))),
+      collections: finalRows('collections', storedRows(
+        'SELECT invoice_id, amount FROM collections',
+        (r) => ({ invoiceId: r.invoice_id || '', amount: r.amount }))),
+      returns: finalRows('returns', storedRows(
+        'SELECT invoice_id, total, refund_amount, cancelled, cancelled_at FROM returns',
+        (r) => ({ invoiceId: r.invoice_id || '', total: r.total, refundAmount: r.refund_amount, cancelled: r.cancelled, cancelledAt: r.cancelled_at }))),
+      customerSettlements: finalRows('customerSettlements', storedRows(
+        'SELECT id, customer_id, amount, invoice_id FROM customer_settlements',
+        (r) => ({ id: r.id, customerId: r.customer_id, amount: r.amount, invoiceId: r.invoice_id || '' })))
+    } : { invoices: [], collections: [], returns: [], customerSettlements: [] };
+    const linkProblems = linkedFinal ? settlementLinkProblems(finalData)
+      .filter((pr) => !/غير موجودة/.test(pr.message)) : [];
+    if (linkProblems.length) {
+      orphans += linkProblems.length;
+      problems.push({
+        source: 'file', table: 'customerSettlements', field: 'invoiceId', parent: 'invoices',
+        count: linkProblems.length, inFile: true,
+        sample: linkProblems.slice(0, 3).map((pr) => pr.id),
+        detail: linkProblems.slice(0, 3).map((pr) => pr.message).join('؛ ')
+      });
+    }
   }
   return { problems, checkedRows, orphans };
 }
@@ -8771,15 +11831,27 @@ function applyStagedImport(stage, database, checked, options) {
     if (stage.sectionKinds.inventoryLayers === 'array') {
       let seqRows = null;
       try {
-        seqRows = database.prepare(`SELECT idx, json_extract(row_json, '$.seq') AS seq
+        seqRows = database.prepare(`SELECT idx, json_extract(row_json, '$.seq') AS seq,
+            json_extract(row_json, '$.productId') AS productId
           FROM stage.stage_rows WHERE section = 'inventoryLayers' ORDER BY idx`).all();
       } catch { seqRows = null; }
       if (!seqRows) {
         seqRows = database.prepare(`SELECT idx, row_json FROM stage.stage_rows
           WHERE section = 'inventoryLayers' ORDER BY idx`).all()
-          .map((r) => { try { return { idx: r.idx, seq: JSON.parse(r.row_json)?.seq }; } catch { return { idx: r.idx, seq: null }; } });
+          .map((r) => { try { const row = JSON.parse(r.row_json); return { idx: r.idx, seq: row?.seq, productId: row?.productId }; } catch { return { idx: r.idx, seq: null, productId: null }; } });
       }
-      const resolved = resolveLayerSeqs(seqRows.map((r) => r.seq));
+      // اتحاد الاستيراد: طبقات الهدف الباقية خارج الملف تحتفظ بأرقامها؛
+      // الوارد المصطدم بها داخل صنفه وحده يأخذ رقمًا صحيحًا جديدًا.
+      const reservedStagedSeqs = new Map();
+      try {
+        for (const r of database.prepare(`SELECT product_id, seq FROM inventory_layers
+          WHERE id NOT IN (SELECT id FROM stage.stage_rows WHERE section = 'inventoryLayers' AND id IS NOT NULL)`).all()) {
+          const k = String(r.product_id == null ? '' : r.product_id);
+          if (!reservedStagedSeqs.has(k)) reservedStagedSeqs.set(k, []);
+          reservedStagedSeqs.get(k).push(r.seq);
+        }
+      } catch { /* لا حجز */ }
+      const resolved = resolveLayerSeqs(seqRows.map((r) => r.seq), seqRows.map((r) => r.productId), reservedStagedSeqs);
       seqRows.forEach((r, i) => stagedLayerSeqByIdx.set(r.idx, resolved[i]));
     }
     // قطع بترتيب الأقسام
@@ -8793,11 +11865,17 @@ function applyStagedImport(stage, database, checked, options) {
     for (const section of sectionsToApply) {
       const count = stage.counts[section] || 0;
       const chunks = Math.max(1, Math.ceil(count / IMPORT_CHUNK_ROWS));
+      let lastIdx = null;
       for (let c = 0; c < chunks; c += 1) {
         chunkNo += 1;
-        const rows = database.prepare(`SELECT idx, row_json FROM stage.stage_rows
-          WHERE section = ? ORDER BY idx LIMIT ? OFFSET ?`)
-          .all(section, IMPORT_CHUNK_ROWS, c * IMPORT_CHUNK_ROWS)
+        // ترقيم بمفتاح idx لا OFFSET (نفس قياس stagedChunkRows).
+        const rawRows = lastIdx === null
+          ? database.prepare(`SELECT idx, row_json FROM stage.stage_rows
+              WHERE section = ? ORDER BY idx LIMIT ?`).all(section, IMPORT_CHUNK_ROWS)
+          : database.prepare(`SELECT idx, row_json FROM stage.stage_rows
+              WHERE section = ? AND idx > ? ORDER BY idx LIMIT ?`).all(section, lastIdx, IMPORT_CHUNK_ROWS);
+        if (rawRows.length) lastIdx = rawRows[rawRows.length - 1].idx;
+        const rows = rawRows
           .map((r) => {
             const row = JSON.parse(r.row_json);
             if (section === 'inventoryLayers' && row && typeof row === 'object'
@@ -8862,6 +11940,8 @@ function applyStagedImport(stage, database, checked, options) {
     // M1: إضافات الملف الكامل داخل نفس المعاملة — ترخيص وجداول خام وmeta
     // تُطبق أو يتراجع الاستيراد كله؛ لا نجاح جزئي بعد الالتزام.
     if (stage.fullMode) fullExtrasNotes.push(...applyStagedFullExtrasDb(stage, database, options));
+    // أقسام مجهولة/إضافات ترخيص وواجهة: محفوظة حرفيًا داخل نفس المعاملة
+    applyPreservedFromStage(stage, database, options);
     // روابط مناديب يتيمة + تعمير قيم المستندات داخل نفس المعاملة
     let linkReport = null;
     try { linkReport = clearOrphanRepresentativeLinks(database); } catch { linkReport = null; }
@@ -8885,6 +11965,7 @@ function applyStagedImport(stage, database, checked, options) {
     }
     return { linkReport, backfill };
   };
+  try { database.pragma('cache_size = -65536'); } catch { /* كاش فقط */ }
   database.exec('BEGIN IMMEDIATE');
   streamImportApplying = true;
   let applied;
@@ -9006,6 +12087,25 @@ function applyStagedFullExtrasDb(stage, database, options = {}) {
     }
     if (appliedAny) notes.push('الجداول الخام (مزامنة/سجل) رجعت من الملف الكامل؛ حالة تجربة/ختم هذا الجهاز لم تُمسّ.');
   }
+  // جدول/عمود/افتراضي مجهول + extra حرفي + مخطط محفوظ (كامل حرفيًا)
+  {
+    const tableNames = Object.keys(stage.counts || {})
+      .filter((k) => k.startsWith('databaseTables.'))
+      .map((k) => k.slice('databaseTables.'.length));
+    const rowsFor = (table) => {
+      if (!tableNames.includes(table)) return null;
+      const rows = [];
+      for (const r of stagedChunkRows(database,
+        'SELECT row_json FROM stage.stage_rows WHERE section = ? ORDER BY idx',
+        ['databaseTables.' + table])) {
+        try { rows.push(JSON.parse(r.row_json)); } catch { rows.push(null); }
+      }
+      return rows;
+    };
+    rowsFor.tableNames = tableNames;
+    notes.push(...applyFullDatabaseExtras(
+      database, null, stage.values.get('databaseSchema'), rowsFor));
+  }
   if (!metaReplaced) {
     // ملف كامل بلا قسم meta: هاش استرداد الهدف لا يقترن بكلمة سر الملف —
     // والعدّادات/الأقفال/منع إعادة الاستخدام حالة جهاز تفضل كما هي
@@ -9013,6 +12113,66 @@ function applyStagedFullExtrasDb(stage, database, options = {}) {
     notes.push('الملف الكامل بلا قسم meta — مفاتيح استرداد الهدف القديمة اتشالت حتى لا تقترن بكلمة سر الملف.');
   }
   return notes;
+}
+
+/**
+ * حفظ الأقسام المجهولة وإضافات الترخيص/الواجهة من ملف مرحلي، داخل
+ * معاملة الاستيراد نفسها. كامل = المجموعة حرفيًا (غياب = لا شيء)،
+ * غيره = الحاضر يستبدل قسمه والغائب يُبقي الحالي. منقّح = لا سرّي
+ * يدخل المحفوظ (قسم سرّي الاسم يسقط، والحقول السرية تُنزع عميقًا).
+ * mergeOnly (دمج أرشيف): لا دهس لقسم محفوظ قائم.
+ */
+function applyPreservedFromStage(stage, database, options = {}) {
+  ensurePreservedUnknownTable(database);
+  const sanitizedMode = stage.mode === 'sanitized';
+  const clean = (v) => (sanitizedMode ? stripSecretNamedDeep(v) : v);
+  if (stage.fullMode && !options.mergeOnly) {
+    database.exec(`DELETE FROM preserved_unknown_sections
+      WHERE section NOT LIKE '\\_\\_%' ESCAPE '\\'`);
+  }
+  const existing = new Set(preservedUnknownSectionInfo(database).map((i) => i.section));
+  for (const section of stage.unknownSections || []) {
+    if (options.mergeOnly && existing.has(section)) continue;
+    if (sanitizedMode && isSecretNamedKey(section)) {
+      database.prepare('DELETE FROM preserved_unknown_sections WHERE section = ?').run(section);
+      continue;
+    }
+    const kind = stage.sectionKinds[section];
+    if (kind === 'array') {
+      database.prepare('DELETE FROM preserved_unknown_sections WHERE section = ?').run(section);
+      const ins = database.prepare(
+        'INSERT INTO preserved_unknown_sections (section, idx, kind, value_json) VALUES (?, ?, ?, ?)');
+      let idx = 0;
+      for (const r of stagedChunkRows(database,
+        'SELECT idx, row_json FROM stage.stage_rows WHERE section = ? ORDER BY idx', [section])) {
+        const row = clean(JSON.parse(r.row_json));
+        ins.run(section, idx, 'row', JSON.stringify(row === undefined ? null : row));
+        idx += 1;
+      }
+      if (!idx) ins.run(section, 0, 'emptyArray', 'null');
+    } else if (stage.values.has(section)) {
+      writePreservedSection(database, section, clean(stage.values.get(section)));
+    }
+  }
+  const licValue = stage.values.get('license');
+  const licExtra = clean(licenseExtraOf(licValue));
+  if (stage.fullMode && !options.mergeOnly) {
+    writePreservedValueSection(database, PRESERVED_LICENSE_SECTION,
+      Object.keys(licExtra).length ? licExtra : null);
+  } else if (Object.keys(licExtra).length
+    && !(options.mergeOnly && Object.keys(readPreservedLicenseExtra(database)).length)) {
+    writePreservedValueSection(database, PRESERVED_LICENSE_SECTION, licExtra);
+  }
+  const uiValue = stage.values.get('uiPreferences');
+  const uiObject = uiValue && typeof uiValue === 'object' && !Array.isArray(uiValue)
+    ? clean(uiValue) : null;
+  if (stage.fullMode && !options.mergeOnly) {
+    writePreservedValueSection(database, PRESERVED_UI_SECTION,
+      uiObject && Object.keys(uiObject).length ? uiObject : null);
+  } else if (uiObject && Object.keys(uiObject).length
+    && !(options.mergeOnly && readPreservedUiPreferences(database))) {
+    writePreservedValueSection(database, PRESERVED_UI_SECTION, uiObject);
+  }
 }
 
 /** تفضيلات/إعداد نسخ (ملفات خارج القاعدة): فشلها = لا نجاح، ونسخة الأمان تبقى. */
@@ -9148,6 +12308,13 @@ function importConfirmationGate({ sanitized, noFingerprint, differences, options
   };
 }
 
+function importPerfMark(label) {
+  if (process.env.AGRI_IMPORT_PERF === '1') {
+    const m = process.memoryUsage();
+    console.error('[import-perf] ' + label + ' rssMB=' + Math.round(m.rss / 1048576)
+      + ' heapMB=' + Math.round(m.heapUsed / 1048576) + ' t=' + Date.now());
+  }
+}
 function importJsonFromFile(filePath, options = {}) {
   let stage = null;
   let safetyCopyPath = '';
@@ -9160,12 +12327,14 @@ function importJsonFromFile(filePath, options = {}) {
   try {
     progress('staging', 5, 'جارٍ قراءة الملف وترحيل صفوفه للفحص...');
     stage = stageJsonFile(filePath);
+    importPerfMark('staged');
     progress('validating', 25, 'جارٍ فحص الملف وبصمته وعلاقاته...');
     const licenseValue = stage.values.get('license');
     stage.importedLicense = stage.fullMode && licenseValue && typeof licenseValue === 'object' ? licenseValue : null;
     const licenseRowInFile = !!(licenseValue && typeof licenseValue === 'object'
       && (licenseValue.licenseCode || licenseValue.activated || licenseValue.machineId));
     const checked = validateStagedImport(stage, options);
+    importPerfMark('validated');
     if (!checked.ok) {
       return {
         success: false, error: checked.error, message: checked.error,
@@ -9174,8 +12343,10 @@ function importJsonFromFile(filePath, options = {}) {
     }
     progress('cost-rules', 35, 'جارٍ فحص التكلفة والبوابات قبل الكتابة...');
     const cost = applyStagedCostRules(stage, database);
+    importPerfMark('cost-rules');
     checked.warnings.push(...cost.warnings);
     const pre = stagedSavePrechecks(stage, database);
+    importPerfMark('prechecks');
     checked.warnings.push(...pre.warnings);
     if (pre.refusals.length) {
       const msg = describeRefusals(pre.refusals);
@@ -9198,13 +12369,14 @@ function importJsonFromFile(filePath, options = {}) {
     const capacityWarning = stagedCapacityWarning(stage, database);
     attachStage(database, stage);
     const dangling = stagedDanglingRefs(stage, database);
+    importPerfMark('dangling');
     if (dangling.problems.length > 0) {
       const storedProblems = dangling.problems.filter((p) => p.source === 'stored');
       const fileProblems = dangling.problems.filter((p) => p.source === 'file');
       const causes = [];
       if (storedProblems.length > 0) causes.push('صفوف محفوظة عندك هتفضل مربوطة بسجلات مش في الملف');
       if (fileProblems.length > 0) causes.push('صفوف جوّه الملف مربوطة بسجلات مش موجودة فيه');
-      const detail = dangling.problems.map((p) => `${p.count} صف في ${p.table} (${p.field}) بيشاور على ${p.parent}`).join('؛ ');
+      const detail = dangling.problems.map((p) => p.detail || `${p.count} صف في ${p.table} (${p.field}) بيشاور على ${p.parent}`).join('؛ ');
       const msg = 'الاستيراد لم يُنفَّذ: ' + dangling.orphans + ' صف مربوط بسجل مش موجود — ' + causes.join(' · ') +
         '. لم يُستبدل شيء ولم تُمس بياناتك. (' + detail + ')';
       return { success: false, error: msg, message: msg, danglingRefs: dangling.problems, retryable: false };
@@ -9253,6 +12425,7 @@ function importJsonFromFile(filePath, options = {}) {
     // نسخة أمان قبل الكتابة (مشفرة بالتدفق، نفس الصيغة)
     try {
       safetyCopyPath = createPreImportSafetyCopy(database);
+      importPerfMark('safety-copy');
     } catch (copyErr) {
       try { if (safetyCopyPath && fs.existsSync(safetyCopyPath)) fs.unlinkSync(safetyCopyPath); } catch { /* */ }
       const msg = 'تعذّر إنشاء نسخة أمان سليمة قبل الاستيراد، فما تمّش استيراد أي حاجة. بياناتك كما هي.';
@@ -9263,6 +12436,7 @@ function importJsonFromFile(filePath, options = {}) {
     let applied;
     try {
       applied = applyStagedImport(stage, database, checked, options);
+      importPerfMark('applied');
     } catch (applyErr) {
       try { if (safetyCopyPath && fs.existsSync(safetyCopyPath)) fs.unlinkSync(safetyCopyPath); } catch { /* */ }
       try { purgePreImportBackups(path.join(path.dirname(getDbPath()), 'pre-import-backups')); } catch { /* */ }
@@ -9300,7 +12474,7 @@ function importJsonFromFile(filePath, options = {}) {
     const backupConfig = stage.fullMode ? stage.values.get('backupConfig') : undefined;
     return {
       success: true,
-      message: 'تم الاستيراد بنجاح' + (() => {
+      message: '✓ نجح الاستيراد' + (() => {
         if (stage.mode === 'sanitized') {
           safetyCopyPath = keepPreImportSafetyCopy(safetyCopyPath);
           return safetyCopyPath ? ` — ونسخة الأمان قبل الاستيراد محفوظة في ${safetyCopyPath}` : '';
@@ -9555,33 +12729,43 @@ function missingCustomerLinkRefusal(payload) {
 }
 
 
-/** 1.7.58: ترميم طبقات متضررة داخل قاعدة مرحلية (أرشيف) قبل التبديل. */
-function repairDamagedLayersInDb(database) {
-  const empty = { warnings: [], report: null };
+/** ترميم طبقات متضررة داخل قاعدة (مرحلية أرشيف أو حية قبل تصدير) وكتابته على قرصها. */
+function repairDamagedLayersInDb(database, opts = {}) {
+  const empty = { warnings: [], report: null, persisted: false, changed: 0 };
   try {
     const has = (t) => !!database.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?").get(t);
     if (!has('inventory_layers') || !has('products')) return empty;
     const damaged = database.prepare(`SELECT COUNT(*) AS n FROM inventory_layers
       WHERE product_id IS NULL OR TRIM(product_id) IN ('','undefined','null')
         OR product_id NOT IN (SELECT id FROM products)`).get().n;
-    if (!damaged) return empty;
     const rows = (sql) => { try { return database.prepare(sql).all(); } catch { return []; } };
     const parseItems = (r) => { try { const v = JSON.parse(r.items_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
+    const repReturns = has('representative_returns')
+      ? rows('SELECT id, items_json FROM representative_returns').map((r) => ({ id: r.id, items: parseItems(r) })) : [];
+    const custReturns = has('returns')
+      ? rows('SELECT id, items_json FROM returns').map((r) => ({ id: r.id, items: parseItems(r) })) : [];
+    // جزء مستهلك بلا صنف ضرر وحده حتى لو الطبقة سليمة (تصدير R2).
+    const partDamaged = [...repReturns, ...custReturns].some((row) => (row.items || []).some((item) =>
+      ['consumedLayers', 'restoredLayers', 'returnCostParts'].some((key) =>
+        (Array.isArray(item && item[key]) ? item[key] : []).some((part) =>
+          part && !String(part.productId || '').trim()))));
+    if (!damaged && !partDamaged) return empty;
     const data = {
       products: rows('SELECT id FROM products'),
-      stockReceipts: rows('SELECT id, items_json FROM stock_receipts').map((r) => ({ id: r.id, items: parseItems(r) })),
-      openingInventoryDocs: rows('SELECT id, items_json FROM opening_inventory_docs').map((r) => ({ id: r.id, items: parseItems(r) })),
-      representativeReturns: rows('SELECT id, items_json FROM representative_returns').map((r) => ({ id: r.id, items: parseItems(r) })),
-      returns: rows('SELECT id, items_json FROM returns').map((r) => ({ id: r.id, items: parseItems(r) })),
+      stockReceipts: has('stock_receipts') ? rows('SELECT id, items_json FROM stock_receipts').map((r) => ({ id: r.id, items: parseItems(r) })) : [],
+      openingInventoryDocs: has('opening_inventory_docs') ? rows('SELECT id, items_json FROM opening_inventory_docs').map((r) => ({ id: r.id, items: parseItems(r) })) : [],
+      representativeReturns: repReturns,
+      returns: custReturns,
       inventoryLayers: rows('SELECT * FROM inventory_layers').map((r) => ({
         id: r.id, productId: r.product_id, quantity: r.quantity, unitCost: r.unit_cost,
-        ...(r.cost_unknown === 1 ? { costUnknown: true } : {}),
+        ...(r.cost_unknown === 1 ? { costUnknown: true } : (Number(r.cost_unknown) === 0 && Number(r.unit_cost) === 0 ? { costKnownZero: true, costUnknown: false } : {})),
         receiptId: r.receipt_id, date: r.date, seq: r.seq,
         ...(r.available_from ? { availableFrom: r.available_from } : {})
       })),
       invoices: []
     };
     let result = repairLayerData(data);
+    let before = data;
     if (result.report.unresolved > 0 && has('invoices')) {
       const evidence = [];
       for (const l of result.data.inventoryLayers.filter((x) => x && !String(x.productId || '').trim()).slice(0, 50)) {
@@ -9589,24 +12773,11 @@ function repairDamagedLayersInDb(database) {
           evidence.push({ id: r.id, items: parseItems(r) });
         }
       }
-      if (evidence.length) result = repairLayerData({ ...data, invoices: evidence });
+      if (evidence.length) { before = { ...data, invoices: evidence }; result = repairLayerData(before); }
     }
     if (!result.report.warnings.length) return empty;
-    const tx = database.transaction(() => {
-      const upd = database.prepare('UPDATE inventory_layers SET product_id = ?, cost_unknown = ? WHERE id = ?');
-      for (const l of result.data.inventoryLayers) {
-        upd.run(String(l.productId || ''), l.costUnknown === true ? 1 : null, String(l.id));
-      }
-      for (const [table, section] of [['representative_returns', 'representativeReturns'], ['returns', 'returns']]) {
-        const updItems = database.prepare(`UPDATE ${table} SET items_json = ? WHERE id = ?`);
-        const before = new Map(data[section].map((r) => [String(r.id), JSON.stringify(r.items)]));
-        for (const row of result.data[section]) {
-          if (before.get(String(row.id)) !== JSON.stringify(row.items)) updItems.run(JSON.stringify(row.items), String(row.id));
-        }
-      }
-    });
-    tx();
-    return { warnings: result.report.warnings, report: result.report };
+    const persisted = persistLayerRepairToDb(database, before, result, { staged: opts.staged !== false });
+    return { warnings: result.report.warnings, report: result.report, persisted: persisted.persisted, changed: persisted.changed };
   } catch { return empty; }
 }
 
@@ -9919,12 +13090,94 @@ function importNumericValue(raw) {
   }
   return { unreadable: text };
 }
+function importNumericSignProblem(raw) {
+  if (typeof raw !== 'string') return false;
+  const text = raw.trim();
+  if (!text) return false;
+  if (/[()（）]/.test(text)) return true;
+  if (/[\u200E\u200F\u202A-\u202E\u2066-\u2069\u061C\u2212\u2010-\u2015\uFE58\uFE63\uFF0D]/.test(text)) return true;
+  // تحقق لاحق ١٣: إشارة مع عملة/حروف أو في الآخر أو بعد العملة
+  // («-1000 ج.م» و«1000 -» و«1000 ج.م-» و«ج.م -1000») كانت تمرّ
+  // وتتخزن فيخرج الرصيد +1000. الإشارة المقبولة ملتصقة أول رقم
+  // صريح وحده («-1000»)؛ «1000 ج.م» بلا إشارة تمرّ كما كانت.
+  const plainSigned = /^[+-]?(?:[\d\u0660-\u0669\u06F0-\u06F9][\d.,\u066B\u066C\u0660-\u0669\u06F0-\u06F9]*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text);
+  if (/[+-]/.test(text) && !plainSigned) return true;
+  if (/[\d\u0660-\u0669\u06F0-\u06F9]\s+[\d\u0660-\u0669\u06F0-\u06F9]/.test(text)) return true;
+  return false;
+}
+// تحقق لاحق ١٣: الحقول الرقمية المتداخلة أعمق من البند (شرائح
+// consumedLayers وreturnCostParts وrestoredLayers، وunknownQty،
+// وتكلفة حركة المخزون، ورصيد المندوب balance) كانت خارج المواصفات
+// فتمرّ «(60)» وتُقرأ ربحاً/رصيداً مخترعاً. المسح بالاسم الرقمي في
+// أي عمق — عائلة جديدة لا تحتاج مواصفة جديدة — عدا ما فحصته
+// المواصفة أصلاً في الصف وبنوده حتى لا يتكرر الرفض.
+const IMPORT_NUMERIC_KEY_CAPS = {
+  openingBalance: 1000000000, balance: 1000000000, quantity: 10000000,
+  unitCost: 100000000, cost: 100000000, manualUnitCost: 100000000,
+  costAtSale: 100000000, unitPrice: 100000000, unitPriceAfterDiscount: 100000000,
+  purchasePrice: 100000000, salePrice: 100000000, total: 1000000000,
+  subtotal: 1000000000, discount: 1000000000, paidAmount: 1000000000,
+  amount: 1000000000, totalValue: 1000000000, totalCost: 1000000000,
+  refundAmount: 1000000000, totalValuedAmount: 1000000000,
+  minStock: 1000000000, currentStock: 1000000000, unknownQty: 10000000,
+  stockShortfall: 10000000, shortfallQty: 10000000, consumedFutureStock: 10000000,
+  deltaQuantity: 10000000, previousStock: 1000000000, newStock: 1000000000,
+  totalQuantity: 1000000000, discountSharePi: 1000000000, seq: 1000000000
+};
+const IMPORT_NEGATIVE_OK_KEYS = new Set(['openingBalance', 'balance', 'currentStock', 'deltaQuantity', 'previousStock', 'newStock']);
+function importNestedNumericProblems(spec, row, index) {
+  const [, label, fields, itemFields] = spec;
+  const problems = [];
+  if (!row || typeof row !== 'object') return problems;
+  const name = String(row.number || row.docNumber || row.receiptNumber || row.name || row.id || '#' + (index + 1));
+  const coveredRow = new Set((fields || []).map(([f]) => f));
+  const coveredItem = new Set((itemFields || []).map(([f]) => f));
+  const walk = (node, pathLabel, depth) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach((v, i) => walk(v, `${pathLabel}[${i + 1}]`, depth)); return; }
+    for (const [key, raw] of Object.entries(node)) {
+      const here = pathLabel ? `${pathLabel}.${key}` : key;
+      const covered = (depth === 0 && coveredRow.has(key))
+        || (depth === 1 && pathLabel.startsWith('items[') && coveredItem.has(key));
+      if (!covered && Object.prototype.hasOwnProperty.call(IMPORT_NUMERIC_KEY_CAPS, key)
+        && raw !== null && raw !== undefined && !(typeof raw === 'string' && raw.trim() === '')) {
+        if (typeof raw === 'string' && importNumericSignProblem(raw)) {
+          problems.push(`${label} ${name}: ${here} = «${raw.trim()}» (أقواس/إشارة ملتبسة مرفوضة في الاستيراد — اكتب الرقم صريحاً بإشارته إن كان سالباً)`);
+        } else {
+          const r = importNumericValue(raw);
+          if (r.bad !== undefined) problems.push(`${label} ${name}: ${here} = ${r.bad} (قيمة غير محدودة)`);
+          else if (r.unreadable !== undefined && (key === 'quantity' || key === 'unknownQty' || key === 'stockShortfall')) {
+            problems.push(`${label} ${name}: ${here} = «${r.unreadable}» (كمية غير مقروءة)`);
+          } else if (r.value !== undefined) {
+            if (Math.abs(r.value) > IMPORT_NUMERIC_KEY_CAPS[key]) {
+              problems.push(`${label} ${name}: ${here} = ${r.value} أكبر من الحد المسموح ${IMPORT_NUMERIC_KEY_CAPS[key]}`);
+            } else if (r.value < 0 && !IMPORT_NEGATIVE_OK_KEYS.has(key)) {
+              problems.push(`${label} ${name}: ${here} = ${r.value} (قيمة سالبة مرفوضة في الاستيراد)`);
+            }
+          }
+        }
+      }
+      if (raw && typeof raw === 'object') walk(raw, here, depth + 1);
+    }
+  };
+  walk(row, '', 0);
+  return problems;
+}
 function importNumericProblemsForRow(spec, row, index) {
   const [, label, fields, itemFields] = spec;
   const problems = [];
   if (!row || typeof row !== 'object') return problems;
   const name = String(row.number || row.docNumber || row.receiptNumber || row.name || row.id || '#' + (index + 1));
   const check = (raw, field, cap, where) => {
+    // عالي ١٣ (تحقق 1.7.67): عائلة الأقواس/الإشارة كلها مرفوضة
+    // بالاسم في كل حقل رقمي — «(1000)» و«-(1000)» و«+(1000)» و
+    // «(1000 1000)» وإشارة RTL في الآخر «1000-» وعلامات الاتجاه
+    // والناقص اليونيكودي. كانت تمرّ وتتخزن نصاً فيخرج الرصيد +1000.
+    // السالب الصريح وحده «-1000» يمر حيث هو مسموح أصلاً.
+    if (typeof raw === 'string' && importNumericSignProblem(raw)) {
+      problems.push(`${label} ${name}${where}: ${field} = «${raw.trim()}» (أقواس/إشارة ملتبسة مرفوضة في الاستيراد — اكتب الرقم صريحاً بإشارته إن كان سالباً)`);
+      return;
+    }
     const r = importNumericValue(raw);
     if (r.absent || r.ambiguous) return;
     if (r.bad !== undefined) { problems.push(`${label} ${name}${where}: ${field} = ${r.bad} (قيمة غير محدودة)`); return; }
@@ -9941,6 +13194,7 @@ function importNumericProblemsForRow(spec, row, index) {
       for (const [field, cap] of itemFields) if (field in it) check(it[field], field, cap, ` — بند ${i + 1}`);
     });
   }
+  problems.push(...importNestedNumericProblems(spec, row, index));
   return problems;
 }
 function importNumericRefusal(problems) {
@@ -10162,6 +13416,8 @@ function validateAndSanitizeImportPayload(raw) {
       const inv = row && row.invoiceId ? invoiceById.get(String(row.invoiceId)) : null;
       if (inv && row.customerId && inv.customerId && String(inv.customerId) !== String(row.customerId)) problems.push(`تحصيل ${row.id || ''} عميله لا يطابق عميل فاتورته`);
     }
+    // عالٍ ٢: تسوية مربوطة — وجود/ملكية/سقف متبقي (الحالة النهائية تُعاد في فحص الروابط).
+    for (const pr of settlementLinkProblems(raw)) problems.push(pr.message);
     if (receiptIds) for (const row of raw.payments || []) {
       if (row && row.stockReceiptId && !receiptIds.has(String(row.stockReceiptId))) problems.push(`دفعة ${row.id || ''} مربوطة باستلام غير موجود (${row.stockReceiptId})`);
     }
@@ -10192,6 +13448,39 @@ function validateAndSanitizeImportPayload(raw) {
     openingInventoryDocs: raw.openingInventoryDocs || [],
     openingInventoryAdjustments: raw.openingInventoryAdjustments || []
   };
+
+  // متوسط ١٥ (دمج 1.7.67): معرّف رقمي في الملف (representativeId: 5)
+  // كان يسقط من كل قارئ يقارن بنص «5» فينقص الرصيد (1000 بدل 1500).
+  // التطبيع عند حد الاستيراد: كل معرّف/رابط رقماً يصير نصاً، في الصف
+  // وبنوده وأجزاء طبقاته — فلا قارئ مستقبلي يعيد العيب.
+  {
+    const ID_FIELDS = ['id', 'customerId', 'representativeId', 'productId', 'invoiceId', 'stockReceiptId', 'receiptId', 'layerId'];
+    const normIds = (row) => {
+      if (!row || typeof row !== 'object') return row;
+      let out = row;
+      for (const f of ID_FIELDS) {
+        if (typeof out[f] === 'number' && Number.isFinite(out[f])) {
+          if (out === row) out = { ...row };
+          out[f] = String(out[f]);
+        }
+      }
+      if (Array.isArray(out.items)) {
+        const items = out.items.map((it) => {
+          let next = normIds(it);
+          if (next && Array.isArray(next.consumedLayers)) {
+            const parts = next.consumedLayers.map(normIds);
+            if (parts.some((p, i) => p !== next.consumedLayers[i])) next = { ...next, consumedLayers: parts };
+          }
+          return next;
+        });
+        if (items.some((it, i) => it !== out.items[i])) out = { ...out, items };
+      }
+      return out;
+    };
+    for (const key of Object.keys(sanitized)) {
+      if (Array.isArray(sanitized[key])) sanitized[key] = sanitized[key].map(normIds);
+    }
+  }
 
   const warnings = [...layerRepair.report.warnings];
 
@@ -10314,6 +13603,13 @@ function validateAndSanitizeImportPayload(raw) {
       const amt = Number(p.amount);
       if (Number.isFinite(amt)) linkedSum.set(rid, round2((linkedSum.get(rid) || 0) + amt));
     }
+    // عالي ١١: قسم الدفعات غائب ⇒ الحالية باقية وتُفحص قبل الإضافة.
+    const paymentsAbsent = absentTables.includes('payments')
+      && !(sanitized.exportMeta && sanitized.exportMeta.mode === 'full');
+    const currentPayments = paymentsAbsent ? currentLinkedPayments() : { sum: new Map(), ids: new Set() };
+    for (const [rid, amt] of currentPayments.sum) {
+      linkedSum.set(rid, round2((linkedSum.get(rid) || 0) + amt));
+    }
     const migrated = [];
     const namedOnly = [];
     for (const rec of sanitized.stockReceipts || []) {
@@ -10332,6 +13628,12 @@ function validateAndSanitizeImportPayload(raw) {
           continue;
         }
         const amount = round2(paid - linked);
+        const legacyId = 'legacy-paid-' + String(rec.id);
+        if (currentPayments.ids.has(legacyId)
+          || sanitized.payments.some((p) => String(p && p.id) === legacyId)) {
+          linkedSum.set(String(rec.id), round2(linked + amount));
+          continue;
+        }
         sanitized.payments.push({
           id: 'legacy-paid-' + String(rec.id),
           representativeId: rec.representativeId,
@@ -10362,6 +13664,64 @@ function validateAndSanitizeImportPayload(raw) {
       warnings.push(`مبالغ مسددة قديمة بلا صفوف دفعات اترحّلت لصفوف دفعات مربوطة (${migrated.length}) عشان تدخل رصيد المندوب (القائمة كاملة): ${migrated.join('؛ ')}`);
     }
     if (namedOnly.length) warnings.push(`مبالغ مسددة لم تُرحَّل (${namedOnly.length}) — مسمّاة هنا بدل ما تضيع صامتًا (القائمة كاملة): ${namedOnly.join('؛ ')}`);
+  }
+
+  // فاتورة قديمة/موبايل بمدفوع على الفاتورة نفسها (paid/paidAmount) بلا تحصيل:
+  // الرصيد يقرأ التحصيلات وحدها، فالمدفوع كان يضيع ومديونية العميل تزيد بقدره.
+  // يُرحَّل الناقص عن تحصيلاتها المربوطة لصف تحصيل حتمي المعرّف، مسقوفًا
+  // بإجمالي الفاتورة، وبنفس قاعدة غياب قسم التحصيلات (الحالي يُفحص).
+  {
+    const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+    sanitized.collections = [...(sanitized.collections || [])];
+    const linked = new Map();
+    for (const c of sanitized.collections) {
+      const iid = String((c && c.invoiceId) || '');
+      if (iid && Number.isFinite(Number(c.amount))) linked.set(iid, round2((linked.get(iid) || 0) + Number(c.amount)));
+    }
+    const collectionsAbsent = absentTables.includes('collections')
+      && !(sanitized.exportMeta && sanitized.exportMeta.mode === 'full');
+    const currentIds = new Set();
+    if (collectionsAbsent) {
+      try {
+        for (const r of initDatabase().prepare(
+          "SELECT id, invoice_id, amount FROM collections WHERE invoice_id IS NOT NULL AND invoice_id <> ''").all()) {
+          currentIds.add(String(r.id));
+          linked.set(String(r.invoice_id), round2((linked.get(String(r.invoice_id)) || 0) + (Number(r.amount) || 0)));
+        }
+      } catch { /* قاعدة غير مهيأة */ }
+    }
+    const migrated = []; const namedOnly = [];
+    for (const inv of sanitized.invoices || []) {
+      if (!inv) continue;
+      const rawPaid = inv.paidAmount !== undefined && inv.paidAmount !== null && String(inv.paidAmount).trim() !== ''
+        ? inv.paidAmount : inv.paid;
+      if (rawPaid === undefined || rawPaid === null || String(rawPaid).trim() === '') continue;
+      const paid = Number(rawPaid);
+      const label = `فاتورة ${inv.number || inv.id}`;
+      if (!Number.isFinite(paid)) { namedOnly.push(`${label}: مدفوع غير مقروء «${String(rawPaid)}» — لم يُرحَّل ولم يدخل رصيد العميل`); continue; }
+      if (!(paid > 0.005)) continue;
+      if (!String(inv.customerId || '').trim()) { namedOnly.push(`${label}: مدفوع ${round2(paid)} بلا عميل — لم يُرحَّل لتحصيل ولم يدخل أي رصيد`); continue; }
+      const total = Number(inv.total);
+      const capped = Number.isFinite(total) && total >= 0 ? Math.min(paid, total) : paid;
+      if (capped < paid - 0.005) namedOnly.push(`${label}: مدفوعها ${round2(paid)} أكبر من إجماليها ${round2(total)} — اترحّل بالإجمالي فقط والفرق محتاج مراجعة`);
+      const already = linked.get(String(inv.id)) || 0;
+      const missing = round2(capped - already);
+      if (missing <= 0.005) continue;
+      const legacyId = 'import-paid-' + String(inv.id);
+      if (currentIds.has(legacyId) || sanitized.collections.some((c) => String(c && c.id) === legacyId)) {
+        linked.set(String(inv.id), round2(already + missing)); continue;
+      }
+      sanitized.collections.push({
+        id: legacyId, customerId: inv.customerId, customerName: inv.customerName || '',
+        amount: missing, invoiceId: inv.id, date: String(inv.date || '').slice(0, 10),
+        notes: 'مسدد مع فاتورة البيع — اترحّل عند الاستيراد من مدفوع قديم على الفاتورة بلا صف تحصيل',
+        createdAt: now
+      });
+      linked.set(String(inv.id), round2(already + missing));
+      migrated.push(`${label}: مدفوع ${round2(paid)}${already > 0 ? ` وتحصيلاتها المربوطة ${already}` : ' بلا صف تحصيل'} — اترحّل ${missing} لصف تحصيل مربوط`);
+    }
+    if (migrated.length) warnings.push(`مدفوعات فواتير قديمة بلا صفوف تحصيل اترحّلت لصفوف تحصيل مربوطة (${migrated.length}) عشان تدخل رصيد العميل (القائمة كاملة): ${migrated.join('؛ ')}`);
+    if (namedOnly.length) warnings.push(`مدفوعات فواتير لم تُرحَّل كاملة (${namedOnly.length}) — مسمّاة هنا بدل ما تضيع صامتًا (القائمة كاملة): ${namedOnly.join('؛ ')}`);
   }
 
   {
@@ -10647,20 +14007,48 @@ function importJson(jsonStr, absentFromFile, opts) {
   let licenseRowInFile = false;
   let importedLicense = null;
   let importedRawTables = null;
+  let importedDatabaseSchema = null;
   let importedUiPreferences = null;
   let importedBackupConfig = null;
+  // إضافات ترخيص/واجهة مجهولة: لا تُطبَّق من غير الكامل، لكنها تُحفظ
+  // حرفيًا للتصدير الكامل التالي (نفس حكم الباب المتدفق).
+  let preservedLicenseExtra = null;
+  let preservedUiPreferences = null;
+  const preservedWarnings = [];
   if (parsed && typeof parsed === 'object') {
     if (parsed.license && typeof parsed.license === 'object') {
       const lic = parsed.license;
       licenseRowInFile = !!(lic.licenseCode || lic.activated || lic.machineId);
       if (fullModeFile) importedLicense = lic;
+      const extra = licenseExtraOf(lic);
+      if (Object.keys(extra).length) {
+        preservedLicenseExtra = extra;
+        preservedWarnings.push(fullModeFile
+          ? `حقول ترخيص غير معروفة لم تُطبَّق، لكنها حُفظت حرفيًا للتصدير الكامل التالي: ${Object.keys(extra).join('، ')}.`
+          : `حقول ترخيص غير معروفة تعذّر تطبيقها من ملف غير كامل، لكنها حُفظت حرفيًا للتصدير الكامل التالي: ${Object.keys(extra).join('، ')}.`);
+      } else if (fullModeFile) preservedLicenseExtra = {};
       delete parsed.license;
-    }
+    } else if (fullModeFile) preservedLicenseExtra = {};
     if (fullModeFile && parsed.databaseTables && typeof parsed.databaseTables === 'object') importedRawTables = parsed.databaseTables;
     delete parsed.databaseTables;
-    if (fullModeFile && parsed.uiPreferences && typeof parsed.uiPreferences === 'object') importedUiPreferences = parsed.uiPreferences;
+    if (fullModeFile && parsed.databaseSchema && typeof parsed.databaseSchema === 'object') importedDatabaseSchema = parsed.databaseSchema;
+    delete parsed.databaseSchema;
+    if (parsed.uiPreferences && typeof parsed.uiPreferences === 'object'
+      && !Array.isArray(parsed.uiPreferences)) {
+      if (fullModeFile) importedUiPreferences = parsed.uiPreferences;
+      if (Object.keys(parsed.uiPreferences).length) {
+        preservedUiPreferences = parsed.uiPreferences;
+        if (!fullModeFile) {
+          preservedWarnings.push('تفضيلات الواجهة في الملف تعذّر تطبيقها من ملف غير كامل، لكنها حُفظت حرفيًا وستخرج في التصدير الكامل التالي.');
+        }
+      } else if (fullModeFile) preservedUiPreferences = {};
+    } else if (fullModeFile) preservedUiPreferences = {};
     if (fullModeFile && parsed.backupConfig && typeof parsed.backupConfig === 'object') importedBackupConfig = parsed.backupConfig;
     delete parsed.uiPreferences; delete parsed.backupConfig;
+    const unknownTop = Object.keys(parsed).filter(isPreservableUnknownSection);
+    if (unknownTop.length) {
+      preservedWarnings.push(`أقسام غير معروفة في الملف لم تُطبَّق على أي حساب، لكنها حُفظت حرفيًا وستخرج في التصدير الكامل التالي: ${unknownTop.join('، ')}.`);
+    }
   }
   // مبلغ غامض: لا قراءة ولا كتابة — الصفوف تُعرض على المالك بقائمة مراجعة.
   const ambiguousMoney = collectAmbiguousMoneyRows(parsed);
@@ -10732,7 +14120,7 @@ function importJson(jsonStr, absentFromFile, opts) {
     const causes = [];
     if (storedProblems.length > 0) causes.push('صفوف محفوظة عندك هتفضل مربوطة بسجلات مش في الملف');
     if (fileProblems.length > 0) causes.push('صفوف جوّه الملف مربوطة بسجلات مش موجودة فيه');
-    const detail = dangling.problems.map((p) => `${p.count} صف في ${p.table} (${p.field}) بيشاور على ${p.parent}`).join('؛ ');
+    const detail = dangling.problems.map((p) => p.detail || `${p.count} صف في ${p.table} (${p.field}) بيشاور على ${p.parent}`).join('؛ ');
     const msg = 'الاستيراد لم يُنفَّذ: ' + dangling.orphans + ' صف مربوط بسجل مش موجود — ' + causes.join(' · ') +
       '. لم يُستبدل شيء ولم تُمس بياناتك. (' + detail + ')';
     return { success: false, error: msg, message: msg, danglingRefs: dangling.problems, retryable: false };
@@ -10790,7 +14178,7 @@ function importJson(jsonStr, absentFromFile, opts) {
     return {
       success: true,
       prepared: true,
-      data: { ...checked.data, ...(fullModeFile ? { exportMeta: parsed.exportMeta, license: importedLicense, databaseTables: importedRawTables, uiPreferences: importedUiPreferences, backupConfig: importedBackupConfig } : {}) },
+      data: { ...checked.data, ...(fullModeFile ? { exportMeta: parsed.exportMeta, license: importedLicense, databaseTables: importedRawTables, databaseSchema: importedDatabaseSchema, uiPreferences: importedUiPreferences, backupConfig: importedBackupConfig } : {}) },
       absentTables: Array.isArray(checked.absentTables) ? checked.absentTables.slice() : [],
       warnings: [...(legacyNoDigestWarning ? [legacyNoDigestWarning] : []), ...checked.warnings.slice()],
       rowComparison,
@@ -10889,7 +14277,26 @@ function importJson(jsonStr, absentFromFile, opts) {
     return parts.length ? parts.join(' · ') : null;
   })();
 
-  const saveRes = saveAllData(checked.data, { replaceAll: true, keepTables: fullModeFile ? [] : checked.absentTables, internal: true, preserveSecrets: true, applyImportedSecrets: fullModeFile, importFileWins: true, fullImportReplace: fullModeFile, preserveExistingActivation: fullModeFile });
+  if (parsed && parsed.exportMeta && parsed.exportMeta.mode === 'sanitized') {
+    // ملف منقّح لا يُدخل سرًّا إلى المحفوظ: قسم سرّي الاسم يسقط،
+    // والحقول السرية تُنزع عميقًا من الأقسام المجهولة والإضافات.
+    for (const key of Object.keys(checked.data).filter(isPreservableUnknownSection)) {
+      if (isSecretNamedKey(key)) delete checked.data[key];
+      else checked.data[key] = stripSecretNamedDeep(checked.data[key]);
+    }
+    if (preservedLicenseExtra) preservedLicenseExtra = stripSecretNamedDeep(preservedLicenseExtra);
+    if (preservedUiPreferences) preservedUiPreferences = stripSecretNamedDeep(preservedUiPreferences);
+  }
+  if (preservedLicenseExtra !== null
+    && (fullModeFile || Object.keys(preservedLicenseExtra).length)) {
+    checked.data.__preservedLicenseExtra = preservedLicenseExtra;
+  }
+  if (preservedUiPreferences !== null
+    && (fullModeFile || Object.keys(preservedUiPreferences).length)) {
+    checked.data.__preservedUiPreferences =
+      Object.keys(preservedUiPreferences).length ? preservedUiPreferences : null;
+  }
+  const saveRes = saveAllData(checked.data, { replaceAll: true, keepTables: fullModeFile ? [] : checked.absentTables, internal: true, preserveSecrets: true, applyImportedSecrets: fullModeFile, importFileWins: true, fullImportReplace: fullModeFile, preserveExistingActivation: fullModeFile, preservedReplaceAll: fullModeFile });
   if (saveRes && saveRes.success === false) {
     // AG-P1-12: الحفظ رفض الحمولة — الاستيراد يفشل ويقول السبب بدل أن يعلن نجاحاً لم يقع.
     // PC-031: البيانات ما اتلمستش (الحفظ رفض) ⇒ النسخة المؤقتة تتمسح، مفيش نسخة خام تفضل على القرص.
@@ -10983,9 +14390,21 @@ function importJson(jsonStr, absentFromFile, opts) {
         } catch (e) { extrasFailures.push(`تعذّرت استعادة جدول ${table} الخام: ${String((e && e.message) || e)}`); }
       }
       fullApplyNotes.push('الجداول الخام (مزامنة/سجل) رجعت من الملف الكامل؛ حالة تجربة/ختم هذا الجهاز لم تُمسّ.');
+      try {
+        fullApplyNotes.push(...applyFullDatabaseExtras(
+          database, importedRawTables, importedDatabaseSchema, null));
+      } catch (e) {
+        extrasFailures.push('تعذّرت استعادة الجداول/الأعمدة المستقبلية: ' + String((e && e.message) || e));
+      }
     } else {
       try { database.exec(`DELETE FROM meta WHERE key IN ('profit_recovery_hash', 'profit_recovery_created_at')`); } catch { /* */ }
       fullApplyNotes.push('الملف الكامل بلا جداول خام — مفاتيح استرداد الهدف القديمة اتشالت حتى لا تقترن بكلمة سر الملف.');
+      try {
+        fullApplyNotes.push(...applyFullDatabaseExtras(
+          database, null, importedDatabaseSchema, null));
+      } catch (e) {
+        extrasFailures.push('تعذّرت استعادة مخطط قاعدة البيانات المستقبلي: ' + String((e && e.message) || e));
+      }
     }
   }
   if (fullModeFile && (importedUiPreferences || importedBackupConfig)) {
@@ -11016,7 +14435,7 @@ function importJson(jsonStr, absentFromFile, opts) {
   }
   return {
     success: true,
-    message: 'تم الاستيراد بنجاح' + (() => {
+    message: '✓ نجح الاستيراد' + (() => {
       if (parsed.exportMeta && parsed.exportMeta.mode === 'sanitized') {
         safetyCopyPath = keepPreImportSafetyCopy(safetyCopyPath);
         return safetyCopyPath ? ` — ونسخة الأمان قبل الاستيراد محفوظة في ${safetyCopyPath}` : '';
@@ -11028,7 +14447,7 @@ function importJson(jsonStr, absentFromFile, opts) {
     })(),
     ...(parsed.exportMeta && parsed.exportMeta.mode === 'sanitized' && safetyCopyPath ? { safetyCopyPath } : {}),
     uiPreferences: importedUiPreferences, backupConfig: importedBackupConfig,
-    warnings: [...(legacyNoDigestWarning ? [legacyNoDigestWarning] : []), ...checked.warnings, ...(comparisonWarning ? [comparisonWarning] : []), fullModeFile ? 'استيراد كامل: كل البيانات اتستبدلت من الملف، وكود التفعيل الحالي فضل كما هو إن كان موجودًا.' : 'استيراد: الأقسام الحاضرة تستبدل، وحركات المخزون وسجل التدقيق اتحاد — صفوفك غير الموجودة في الملف تبقى، وعند نفس المعرّف الملف يكسب.', ...(licenseRowInFile && !fullModeFile ? ['الملف كان حامل صف ترخيص/كود تفعيل لكنه مش ملف كامل — اتشال ولم يُطبَّق.'] : []), ...fullApplyNotes, ...(returnFixNote ? [returnFixNote] : []), ...(futureDateNote ? [futureDateNote] : []), ...restoreLinkWarnings(linkReport), ...(backfillNote ? [backfillNote] : []), ...(unknownNote ? [unknownNote] : []), ...(saveRes && Array.isArray(saveRes.warnings) ? saveRes.warnings : [])],
+    warnings: [...(legacyNoDigestWarning ? [legacyNoDigestWarning] : []), ...preservedWarnings, ...checked.warnings, ...(comparisonWarning ? [comparisonWarning] : []), fullModeFile ? 'استيراد كامل: كل البيانات اتستبدلت من الملف، وكود التفعيل الحالي فضل كما هو إن كان موجودًا.' : 'استيراد: الأقسام الحاضرة تستبدل، وحركات المخزون وسجل التدقيق اتحاد — صفوفك غير الموجودة في الملف تبقى، وعند نفس المعرّف الملف يكسب.', ...(licenseRowInFile && !fullModeFile ? ['الملف كان حامل صف ترخيص/كود تفعيل لكنه مش ملف كامل — اتشال ولم يُطبَّق.'] : []), ...fullApplyNotes, ...(returnFixNote ? [returnFixNote] : []), ...(futureDateNote ? [futureDateNote] : []), ...restoreLinkWarnings(linkReport), ...(backfillNote ? [backfillNote] : []), ...(unknownNote ? [unknownNote] : []), ...(saveRes && Array.isArray(saveRes.warnings) ? saveRes.warnings : [])],
     keptTables: saveRes && Array.isArray(saveRes.keptTables) ? saveRes.keptTables : [],
     // AG-P2-M01: الأعداد قبل/بعد والأقسام الغايبة عن الملف ترجع مع النتيجة، مش تتقال بعد الكتابة.
     rowComparison,
@@ -11559,6 +14978,11 @@ const OPEN_GUARD_BASE_MB = 20;
 const OPEN_GUARD_KB_PER_INVOICE = 2.3;
 const OPEN_GUARD_WARN_RATIO = 0.75;
 const OPEN_GUARD_MIN_LIMIT = 150000;
+// متوسط ١٨ (قرار المالك): التحذير قبل ٥٠٠ ألف والوضع الآمن عندها مهما كبرت
+// ذاكرة الجهاز — الجدار المقاس كان 988,382 والتحذير 741,286، أي بعد السقف
+// المعلن. الجهاز الأضعف جداره الأصغر يبقى كما هو (لا نرفعه فوق ذاكرته).
+const OPEN_GUARD_WARN_CAP = 400000;
+const OPEN_GUARD_WALL_CAP = 500000;
 
 /**
  * AG-P1-س2: الجدار مربوط بسقف الـheap الحقيقي لا بنصف الذاكرة الكلية وحده.
@@ -11573,10 +14997,12 @@ function assessOpenCapacity(invoiceCount, totalMemBytes, heapLimitBytes) {
   const usableMb = (mem / (1024 * 1024)) * 0.5;
   const heapUsableMb = heap > 0 ? (heap / (1024 * 1024)) : Infinity;
   const effectiveMb = Math.min(usableMb, heapUsableMb);
-  const wall = effectiveMb > OPEN_GUARD_BASE_MB
+  const measuredWall = effectiveMb > OPEN_GUARD_BASE_MB
     ? Math.floor(((effectiveMb - OPEN_GUARD_BASE_MB) * 1024) / OPEN_GUARD_KB_PER_INVOICE)
     : 0;
-  const limit = Math.max(OPEN_GUARD_MIN_LIMIT, Math.floor(wall * OPEN_GUARD_WARN_RATIO));
+  const wall = Math.min(measuredWall, OPEN_GUARD_WALL_CAP);
+  const limit = Math.min(OPEN_GUARD_WARN_CAP,
+    Math.max(OPEN_GUARD_MIN_LIMIT, Math.floor(wall * OPEN_GUARD_WARN_RATIO)));
   const state = count >= wall ? 'safe' : (count >= limit ? 'warn' : 'normal');
   return {
     state, count, wall, limit,
@@ -12133,6 +15559,246 @@ function writeTrialStart(value) {
  * فتفضل أرصدة العملاء كما هي بالقرش. المخزون والطبقات والمناديب لا تُمس.
  * بلا تأكيد صريح وبلا ملف أرشيف ناجح لا يُحذف صف واحد.
  */
+function archiveCashKeptOf(row) {
+  // مرآة cashKeptOf (src/lib/returnCancel.ts): الكاش المحتفظ به بعد إلغاء
+  // مرتجع مديونية على العميل، بسقف/وسم مطابق — لا يُطوى رقم مزوَّر كاملًا.
+  const mig = migrateReturnMarkers(row.notes);
+  const cashCol = moneyOrNull(row.cash_not_returned);
+  const value = cashCol != null ? cashCol : mig.cash;
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const marker = String(row.notes || '').match(/\[كاش لم يُرَد:\s*(-?[\d.,]+)\]/);
+  if (marker && Math.abs(Number(marker[1].replace(/,/g, '')) - value) < 0.005) {
+    return Math.round(value * 100) / 100;
+  }
+  const refund = moneyOrNull(row.refund_amount);
+  const total = moneyOrNull(row.total);
+  const cancelled = row.cancelled === 1 || row.cancelled === '1' || mig.cancelled;
+  if (cancelled) {
+    const cap = Math.max(total || 0, refund || 0);
+    if (cap > 0) return Math.round(Math.min(value, cap) * 100) / 100;
+    if (total !== null || refund !== null) return 0;
+    return Math.round(value * 100) / 100;
+  }
+  if (total !== null && total > 0) {
+    const cap = Math.max(0, total - Math.max(0, refund || 0));
+    return Math.round(Math.min(value, cap) * 100) / 100;
+  }
+  if (refund !== null) return Math.round(Math.min(value, Math.max(0, refund)) * 100) / 100;
+  return Math.round(value * 100) / 100;
+}
+
+function archivePlan(database, before) {
+  const q = (sql, ...args) => database.prepare(sql).all(...args);
+  const one = (sql, ...args) => database.prepare(sql).get(...args) || {};
+  const tables = [
+    ['invoices', 'invoices', 'total'],
+    ['collections', 'collections', 'amount'],
+    ['customerSettlements', 'customer_settlements', 'amount'],
+    ['returns', 'returns', 'total']
+  ];
+  const counts = {}; const keptOrphans = {}; const deletable = {};
+  for (const [key, sqlTable, amountCol] of tables) {
+    counts[key] = Number(one(`SELECT COUNT(*) AS n FROM ${sqlTable} WHERE substr(date,1,10) < ?`, before).n || 0);
+    const orphan = one(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(${amountCol}),0) AS v FROM ${sqlTable}
+       WHERE substr(date,1,10) < ?
+         AND NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = ${sqlTable}.customer_id)`, before);
+    keptOrphans[key] = { count: Number(orphan.n || 0), amount: roundMoney2(Number(orphan.v) || 0) };
+    deletable[key] = counts[key] - keptOrphans[key].count;
+  }
+  keptOrphans.total = tables.reduce((n, [key]) => n + keptOrphans[key].count, 0);
+  // مستند باقٍ (تاريخه بعد القطع أو يتيم العميل محفوظ) مربوط بفاتورة ستُحذف:
+  // تحصيل/تسوية يُفكّ ربطهما بنفس المعاملة (رصيد العميل لا يتغيّر)، ومرتجع
+  // باقٍ يمنع الأرشفة بالاسم لأن فكّه يغيّر نسبة المرتجع لفاتورته ومخزونه.
+  const deletedInvoice = `SELECT id FROM invoices WHERE substr(date,1,10) < ?
+    AND EXISTS (SELECT 1 FROM customers c WHERE c.id = invoices.customer_id)`;
+  const surviving = (sqlTable, amountCol) => {
+    const r = one(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(${amountCol}),0) AS v FROM ${sqlTable}
+       WHERE invoice_id IS NOT NULL AND TRIM(invoice_id) <> ''
+         AND TRIM(invoice_id) IN (${deletedInvoice})
+         AND NOT (substr(date,1,10) < ?
+           AND EXISTS (SELECT 1 FROM customers c WHERE c.id = ${sqlTable}.customer_id))`,
+      before, before);
+    return { count: Number(r.n || 0), amount: roundMoney2(Number(r.v) || 0) };
+  };
+  return {
+    counts, keptOrphans, deletable,
+    unlinkedCollections: surviving('collections', 'amount'),
+    unlinkedSettlements: surviving('customer_settlements', 'amount'),
+    survivingReturns: surviving('returns', 'total'),
+    stockMovements: Number(one('SELECT COUNT(*) AS n FROM stock_movements WHERE substr(date,1,10) < ?', before).n || 0),
+    totalInvoices: Number(one('SELECT COUNT(*) AS n FROM invoices').n || 0)
+  };
+}
+
+// ── متوسط ١٦ (إصلاح المحقق): ملف الأرشيف لازم يكون قابلًا للاستعادة فعلًا
+// قبل حذف أي صف، ومشفرًا بكلمة سر الأرباح إن وُجدت، وإلا تحذير صريح إنه
+// ملف كامل غير مشفر حساس. وبيانات الطيّ تُختم في الملف نفسه حتى لا يخترع
+// الدمج رصيدًا افتتاحيًا لملف لم يُطوَ أصلًا.
+function archiveHasProfitPassword(database) {
+  try {
+    const row = database.prepare('SELECT profit_password FROM settings WHERE id = 1').get();
+    return !!(row && row.profit_password && String(row.profit_password).trim()
+      && !isLegacyDefaultStored(row.profit_password));
+  } catch { return false; }
+}
+function archiveSensitivityNote(hasPassword) {
+  return hasPassword
+    ? ' ملف الأرشيف هيتشفر بكلمة سر الأرباح، واستعادته بالدمج هتطلبها.'
+    : ' تنبيه حساسية: مفيش كلمة سر أرباح، فملف الأرشيف هيبقى JSON كامل غير مشفر يشمل التكاليف والأرباح وكود التفعيل — احفظه في مكان آمن وما تبعتهوش لحد.';
+}
+function orphanDocumentsReport(database) {
+  const specs = [
+    ['invoices', 'invoices', 'customer_id', 'customers', 'total', 'فاتورة'],
+    ['collections', 'collections', 'customer_id', 'customers', 'amount', 'تحصيل'],
+    ['customerSettlements', 'customer_settlements', 'customer_id', 'customers', 'amount', 'تسوية'],
+    ['returns', 'returns', 'customer_id', 'customers', 'total', 'مرتجع'],
+    ['collections', 'collections', 'invoice_id', 'invoices', 'amount', 'تحصيل مربوط بفاتورة غائبة'],
+    ['customerSettlements', 'customer_settlements', 'invoice_id', 'invoices', 'amount', 'تسوية مربوطة بفاتورة غائبة'],
+    ['returns', 'returns', 'invoice_id', 'invoices', 'total', 'مرتجع مربوط بفاتورة غائبة']
+  ];
+  const groups = [];
+  let total = 0;
+  for (const [key, table, col, parent, amountCol, label] of specs) {
+    try {
+      const r = database.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(${amountCol}),0) AS v FROM ${table}
+        WHERE ${col} IS NOT NULL AND TRIM(${col}) <> ''
+          AND TRIM(${col}) NOT IN (SELECT id FROM ${parent})`).get();
+      const n = Number(r && r.n) || 0;
+      if (n > 0) { total += n; groups.push({ key, label, count: n, amount: roundMoney2(Number(r.v) || 0) }); }
+    } catch { /* جدول غائب */ }
+  }
+  return { total, groups,
+    detail: groups.map((g) => `${g.count} ${g.label} بمبلغ ${g.amount}`).join('، ') };
+}
+function writeArchiveEnvelope(encPath, plainPath, password) {
+  const archiveMod = require('./backupArchive.cjs');
+  const payloadTmp = encPath + '.payload-' + process.pid + '.tmp';
+  const outTmp = encPath + '.tmp-' + process.pid;
+  try {
+    const meta = archiveMod.encryptFileStream(plainPath, payloadTmp, password);
+    const header = Buffer.from(JSON.stringify({
+      kind: 'agri-archive-encrypted', v: 1, encryption: meta
+    }) + '\n', 'utf8');
+    const outFd = fs.openSync(outTmp, 'wx', 0o600);
+    try {
+      fs.writeSync(outFd, header);
+      const inFd = fs.openSync(payloadTmp, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(1024 * 1024);
+        let n;
+        while ((n = fs.readSync(inFd, buf, 0, buf.length, null)) > 0) fs.writeSync(outFd, buf.subarray(0, n));
+      } finally { fs.closeSync(inFd); }
+      fs.fsyncSync(outFd);
+    } finally { fs.closeSync(outFd); }
+    fs.renameSync(outTmp, encPath);
+    fsyncDirBestEffort(path.dirname(encPath));
+    return meta;
+  } finally {
+    try { fs.unlinkSync(payloadTmp); } catch { /* */ }
+    try { fs.unlinkSync(outTmp); } catch { /* */ }
+  }
+}
+function readArchiveEnvelopeHeader(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(8192);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const text = buf.subarray(0, n).toString('utf8');
+      const nl = text.indexOf('\n');
+      if (nl < 0) return null;
+      const header = JSON.parse(text.slice(0, nl));
+      if (header && header.kind === 'agri-archive-encrypted' && header.encryption) {
+        return { header, headerBytes: Buffer.byteLength(text.slice(0, nl + 1), 'utf8') };
+      }
+    } finally { fs.closeSync(fd); }
+  } catch { /* ملف عادي */ }
+  return null;
+}
+function decryptArchiveEnvelope(filePath, envelope, password, destPath) {
+  const archiveMod = require('./backupArchive.cjs');
+  const payloadTmp = destPath + '.payload-' + process.pid + '.tmp';
+  try {
+    const inFd = fs.openSync(filePath, 'r');
+    const outFd = fs.openSync(payloadTmp, 'wx', 0o600);
+    try {
+      const buf = Buffer.allocUnsafe(1024 * 1024);
+      let pos = envelope.headerBytes;
+      let n;
+      while ((n = fs.readSync(inFd, buf, 0, buf.length, pos)) > 0) {
+        fs.writeSync(outFd, buf.subarray(0, n));
+        pos += n;
+      }
+      fs.fsyncSync(outFd);
+    } finally { fs.closeSync(inFd); fs.closeSync(outFd); }
+    archiveMod.decryptFileToFile(payloadTmp, destPath, envelope.header.encryption, password);
+  } finally {
+    try { fs.unlinkSync(payloadTmp); } catch { /* */ }
+  }
+}
+/**
+ * يكتب ملف الأرشيف ويتحقق إنه قابل للاستعادة (بصمة/أعداد + لا يتامى يجعلون
+ * استيراده مرفوضًا) قبل أي حذف. بكلمة سر أرباح: مشفر ويُفك ويُتحقق منه
+ * قبل حذف النص الصريح. بلا كلمة سر: عادي مع تحذير حساسية في النتيجة.
+ */
+function prepareArchiveFile(database, dir, baseName, archiveMeta, options = {}) {
+  const orphans = orphanDocumentsReport(database);
+  if (orphans.total > 0) {
+    return { success: false, orphanDocuments: orphans,
+      error: `الأرشفة لم تُنفَّذ ولم يُحذف شيء: في البرنامج ${orphans.total} مستند يتيم (${orphans.detail}) — ملف الأرشيف الكامل بيهم هيبقى غير قابل للاستعادة (البرنامج بيرفض استيراد مستند لعميل/فاتورة غير موجودة)، فالحذف اعتمادًا عليه خطر فقد. صحّح روابط اليتامى أو أعد إنشاء العميل/الفاتورة أولًا ثم أرشف.` };
+  }
+  const hasPassword = archiveHasProfitPassword(database);
+  const password = options && typeof options.password === 'string' ? options.password : '';
+  if (hasPassword) {
+    if (!password) {
+      return { success: false, needsArchivePassword: true,
+        error: 'الأرشفة محتاجة كلمة سر الأرباح لتشفير ملف الأرشيف — لم يُحذف شيء ولم يُكتب ملف غير مشفر.' };
+    }
+    const verdict = verifyProfitPassword(password);
+    if (!verdict.valid) {
+      return { success: false, needsArchivePassword: true,
+        error: (verdict.error || 'كلمة سر الأرباح غلط') + ' — لم يُحذف شيء ولم يُكتب ملف أرشيف.' };
+    }
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const plainPath = path.join(dir, baseName + '.json');
+  const exported = exportJsonToFile(plainPath, { mode: 'full', archiveMeta });
+  if (!exported || !exported.success) {
+    return { success: false, error: 'تعذّر تصدير ملف الأرشيف، فلم يُحذف شيء: ' + String((exported && exported.error) || '') };
+  }
+  try {
+    verifyExportedJsonFile(plainPath, { sectionCounts: exported.sectionCounts }, exported.digest);
+  } catch (e) {
+    try { fs.unlinkSync(plainPath); } catch { /* */ }
+    return { success: false,
+      error: 'ملف الأرشيف اتكتب لكن التحقق منه فشل، فلم يُحذف شيء وحُذف الملف غير الموثوق: ' + String((e && e.message) || e) };
+  }
+  if (!hasPassword) {
+    return { success: true, archivePath: plainPath, encrypted: false, exported,
+      plainWarning: 'تنبيه حساسية: ملف الأرشيف JSON كامل غير مشفر (مفيش كلمة سر أرباح) يشمل التكاليف والأرباح وكود التفعيل — احفظه في مكان آمن وما تبعتهوش لحد.' };
+  }
+  const encPath = plainPath + '.enc';
+  const verifyPath = path.join(dir, '.archive-verify-' + process.pid + '.json');
+  try {
+    writeArchiveEnvelope(encPath, plainPath, password);
+    const envelope = readArchiveEnvelopeHeader(encPath);
+    if (!envelope) throw new Error('ترويسة الملف المشفر غير مقروءة');
+    decryptArchiveEnvelope(encPath, envelope, password, verifyPath);
+    verifyExportedJsonFile(verifyPath, { sectionCounts: exported.sectionCounts }, exported.digest);
+  } catch (e) {
+    try { fs.unlinkSync(encPath); } catch { /* */ }
+    try { fs.unlinkSync(plainPath); } catch { /* */ }
+    return { success: false,
+      error: 'تشفير ملف الأرشيف أو التحقق من فكّه فشل، فلم يُحذف شيء وحُذف النص الصريح: ' + String((e && e.message) || e) };
+  } finally {
+    try { fs.unlinkSync(verifyPath); } catch { /* */ }
+  }
+  try { fs.unlinkSync(plainPath); } catch { /* النص الصريح لا يبقى */ }
+  return { success: true, archivePath: encPath, encrypted: true, exported };
+}
+
 function archivePreview(cutoffYear) {
   const year = Number(cutoffYear);
   if (!Number.isInteger(year) || year < 2000 || year > 2100) {
@@ -12140,62 +15806,142 @@ function archivePreview(cutoffYear) {
   }
   const database = initDatabase();
   const before = `${year}-01-01`;
-  const count = (sql) => Number(database.prepare(sql).get(before)?.n || 0);
+  const plan = archivePlan(database, before);
   return {
     success: true, cutoffYear: year, before,
-    invoices: count('SELECT COUNT(*) AS n FROM invoices WHERE substr(date,1,10) < ?'),
-    collections: count('SELECT COUNT(*) AS n FROM collections WHERE substr(date,1,10) < ?'),
-    customerSettlements: count('SELECT COUNT(*) AS n FROM customer_settlements WHERE substr(date,1,10) < ?'),
-    returns: count('SELECT COUNT(*) AS n FROM returns WHERE substr(date,1,10) < ?'),
-    stockMovements: count('SELECT COUNT(*) AS n FROM stock_movements WHERE substr(date,1,10) < ?'),
-    totalInvoices: Number(database.prepare('SELECT COUNT(*) AS n FROM invoices').get()?.n || 0)
+    invoices: plan.counts.invoices,
+    collections: plan.counts.collections,
+    customerSettlements: plan.counts.customerSettlements,
+    returns: plan.counts.returns,
+    stockMovements: plan.stockMovements,
+    totalInvoices: plan.totalInvoices,
+    deletable: plan.deletable,
+    keptOrphanDocuments: plan.keptOrphans,
+    unlinkedCollections: plan.unlinkedCollections,
+    unlinkedSettlements: plan.unlinkedSettlements,
+    survivingReturns: plan.survivingReturns,
+    orphanDocuments: orphanDocumentsReport(database),
+    hasProfitPassword: archiveHasProfitPassword(database),
+    writeLocked: !!writeLocked
   };
 }
 function archiveOldYears(cutoffYear, options = {}) {
   const preview = archivePreview(cutoffYear);
   if (!preview.success) return preview;
+  const kept = preview.keptOrphanDocuments;
+  const keptNote = kept.total > 0
+    ? ` تنبيه مانع: ${kept.total} مستند قديم لعميل غير موجود (${kept.invoices.count} فاتورة بمبلغ ${kept.invoices.amount}، ${kept.collections.count} تحصيل بمبلغ ${kept.collections.amount}، ${kept.customerSettlements.count} تسوية بمبلغ ${kept.customerSettlements.amount}، ${kept.returns.count} مرتجع بمبلغ ${kept.returns.amount}) — ملف الأرشيف بيهم غير قابل للاستعادة، فالأرشفة هتترفض لحد ما يتصحح رابطهم. مش هيتحذفوا بصمت.`
+    : '';
+  const unlinkNote = (preview.unlinkedCollections.count + preview.unlinkedSettlements.count) > 0
+    ? ` و${preview.unlinkedCollections.count} تحصيل باقٍ بمبلغ ${preview.unlinkedCollections.amount} و${preview.unlinkedSettlements.count} تسوية باقية بمبلغ ${preview.unlinkedSettlements.amount} مربوطين بفواتير هتتأرشف: هيتفك ربطهم بالفاتورة في نفس الحفظ ويتفضلوا على حساب العميل بنفس المبلغ، فالتصدير بعدها يقبل الاستيراد.`
+    : '';
+  if (preview.survivingReturns.count > 0) {
+    return { ...preview, success: false,
+      error: `الأرشفة لم تُنفَّذ: ${preview.survivingReturns.count} مرتجع باقٍ بمبلغ ${preview.survivingReturns.amount} مربوط بفاتورة قبل ${preview.cutoffYear} هتتأرشف، وحذف الفاتورة يسيبه يتيمًا وفكّ ربطه يغيّر نسبته. اختر سنة قطع بعد تاريخ المرتجع، أو عالجه الأول. لم يُحذف شيء.` };
+  }
   if (options.confirmed !== true) {
     return { ...preview, needsArchiveConfirmation: true,
-      message: `أرشفة ما قبل ${preview.cutoffYear}: ${preview.invoices} فاتورة و${preview.collections} تحصيل و${preview.customerSettlements} تسوية عميل و${preview.returns} مرتجع هتتصدّر ملف أرشيف كامل الأول، وبعدها تتشال من القاعدة الحية وصافي كل عميل يتطوى في رصيده الافتتاحي — رصيد كل عميل يفضل كما هو بالقرش، والمخزون لا يُمس. أكمل؟` };
+      message: `أرشفة ما قبل ${preview.cutoffYear}: ${preview.deletable.invoices} فاتورة و${preview.deletable.collections} تحصيل و${preview.deletable.customerSettlements} تسوية عميل و${preview.deletable.returns} مرتجع هتتصدّر ملف أرشيف كامل الأول، وبعدها تتشال من القاعدة الحية وصافي كل عميل يتطوى في رصيده الافتتاحي — رصيد كل عميل يفضل كما هو بالقرش، والمخزون لا يُمس.${keptNote}${unlinkNote}${archiveSensitivityNote(preview.hasProfitPassword)} أكمل؟` };
   }
-  if (preview.invoices === 0 && preview.collections === 0 && preview.customerSettlements === 0 && preview.returns === 0) {
-    return { success: false, error: `مفيش مستندات قبل ${preview.cutoffYear} للأرشفة — لم يُحذف شيء.` };
+  // عالٍ ٨: الأرشفة كتابة — قفل الكتابة (استعادة جارية) يمنعها قبل أي تصدير/حذف.
+  if (writeLocked) {
+    return { success: false, restoreInProgress: true,
+      error: 'استعادة نسخة احتياطية جارية الآن. استنى لما تخلص وبعدها أرشف — لم يُحذف شيء ولم يُصدَّر ملف أرشيف.' };
+  }
+  const deletableTotal = preview.deletable.invoices + preview.deletable.collections
+    + preview.deletable.customerSettlements + preview.deletable.returns;
+  if (deletableTotal === 0) {
+    return { ...preview, success: false,
+      error: kept.total > 0
+        ? `مفيش مستندات قبل ${preview.cutoffYear} لعملاء موجودين للأرشفة، و${kept.total} مستند لعميل غير موجود اتساب زي ما هو — لم يُحذف شيء.`
+        : `مفيش مستندات قبل ${preview.cutoffYear} للأرشفة — لم يُحذف شيء.` };
   }
   const database = initDatabase();
   const dir = path.join(path.dirname(getDbPath()), 'archives');
-  fs.mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const archivePath = path.join(dir, `agri-archive-before-${preview.cutoffYear}-${stamp}.json`);
-  const exported = exportJsonToFile(archivePath, { mode: 'full' });
-  if (!exported || !exported.success) {
-    return { success: false, error: 'تعذّر تصدير ملف الأرشيف، فلم يُحذف شيء: ' + String((exported && exported.error) || '') };
-  }
   const before = preview.before;
+  const foldedIdsOf = () => {
+    const own = (t) => `EXISTS (SELECT 1 FROM customers c WHERE c.id = ${t}.customer_id)`;
+    const ids = (table) => database.prepare(
+      `SELECT id FROM ${table} WHERE substr(date,1,10) < ? AND ${own(table)}`).all(before).map((r) => String(r.id));
+    return { invoices: ids('invoices'), collections: ids('collections'),
+      customerSettlements: ids('customer_settlements'), returns: ids('returns') };
+  };
+  const foldedIds = foldedIdsOf();
+  const prepared = prepareArchiveFile(database, dir,
+    `agri-archive-before-${preview.cutoffYear}-${stamp}`,
+    { kind: 'archive-old-years', cutoff: before, foldedIds }, options);
+  if (!prepared.success) return { ...preview, ...prepared };
+  const archivePath = prepared.archivePath;
   let foldedCustomers = 0;
+  let writeRevision = 0;
   const run = database.transaction(() => {
+    // إعادة الفحص داخل المعاملة: ما تغيّر بين المعاينة والتنفيذ لا يُحذف بصمت.
+    const plan = archivePlan(database, before);
+    if (plan.survivingReturns.count > 0) {
+      throw new Error(`${plan.survivingReturns.count} مرتجع باقٍ مربوط بفاتورة هتتأرشف`);
+    }
+    const nowIds = foldedIdsOf();
+    for (const k of Object.keys(foldedIds)) {
+      if (nowIds[k].length !== foldedIds[k].length
+        || nowIds[k].some((id, i) => id !== foldedIds[k][i])) {
+        throw new Error('بيانات الأرشفة اتغيّرت بين كتابة الملف والحذف — تراجعت الأرشفة كلها ولم يُحذف شيء');
+      }
+    }
     const nets = new Map();
     const add = (rows, sign) => {
       for (const r of rows) nets.set(String(r.customer_id), (nets.get(String(r.customer_id)) || 0) + sign * (Number(r.v) || 0));
     };
-    add(database.prepare('SELECT customer_id, SUM(total) AS v FROM invoices WHERE substr(date,1,10) < ? GROUP BY customer_id').all(before), 1);
-    add(database.prepare('SELECT customer_id, SUM(amount) AS v FROM collections WHERE substr(date,1,10) < ? GROUP BY customer_id').all(before), -1);
-    add(database.prepare('SELECT customer_id, SUM(amount) AS v FROM customer_settlements WHERE substr(date,1,10) < ? GROUP BY customer_id').all(before), -1);
-    // المرتجع الملغي لا يدخل الرصيد إلا كاشه المحتفظ به — المحفوظ هنا صافي الساري فقط:
-    // total للساري، وrefund للساري يرجع مديونية.
-    add(database.prepare("SELECT customer_id, SUM(total) AS v FROM returns WHERE substr(date,1,10) < ? AND (cancelled_at IS NULL OR cancelled_at = '') GROUP BY customer_id").all(before), -1);
-    add(database.prepare("SELECT customer_id, SUM(refund_amount) AS v FROM returns WHERE substr(date,1,10) < ? AND (cancelled_at IS NULL OR cancelled_at = '') GROUP BY customer_id").all(before), 1);
+    const ownCustomer = (t) => `EXISTS (SELECT 1 FROM customers c WHERE c.id = ${t}.customer_id)`;
+    add(database.prepare(`SELECT customer_id, SUM(total) AS v FROM invoices WHERE substr(date,1,10) < ? AND ${ownCustomer('invoices')} GROUP BY customer_id`).all(before), 1);
+    add(database.prepare(`SELECT customer_id, SUM(amount) AS v FROM collections WHERE substr(date,1,10) < ? AND ${ownCustomer('collections')} GROUP BY customer_id`).all(before), -1);
+    add(database.prepare(`SELECT customer_id, SUM(amount) AS v FROM customer_settlements WHERE substr(date,1,10) < ? AND ${ownCustomer('customer_settlements')} GROUP BY customer_id`).all(before), -1);
+    // المرتجع الساري بتعريف قارئ الرصيد: عمود الإلغاء أو وسمه، لا cancelled_at وحده.
+    const liveReturn = `COALESCE(cancelled,0) = 0 AND COALESCE(notes,'') NOT LIKE '%[ملغي%'`;
+    add(database.prepare(`SELECT customer_id, SUM(total) AS v FROM returns WHERE substr(date,1,10) < ? AND ${ownCustomer('returns')} AND ${liveReturn} GROUP BY customer_id`).all(before), -1);
+    add(database.prepare(`SELECT customer_id, SUM(refund_amount) AS v FROM returns WHERE substr(date,1,10) < ? AND ${ownCustomer('returns')} AND ${liveReturn} GROUP BY customer_id`).all(before), 1);
+    // عالٍ ٥: كاش مرتجع ملغي لم يُرَد (1050 صار 1000 قبلها) يُطوى مديونية
+    // كما يقرأه الرصيد بالحرف — لكل مرتجع محذوف ساريًا كان أو ملغيًا.
+    const cashRows = database.prepare(
+      `SELECT customer_id, total, refund_amount, cancelled, cash_not_returned, notes FROM returns
+       WHERE substr(date,1,10) < ? AND ${ownCustomer('returns')}
+         AND (COALESCE(cash_not_returned,0) > 0 OR COALESCE(notes,'') LIKE '%[كاش لم يُرَد:%')`).all(before);
+    for (const r of cashRows) {
+      const cash = archiveCashKeptOf(r);
+      if (cash > 0) nets.set(String(r.customer_id), (nets.get(String(r.customer_id)) || 0) + cash);
+    }
     const upd = database.prepare('UPDATE customers SET opening_balance = COALESCE(opening_balance,0) + ?, opening_balance_date = ? WHERE id = ?');
     for (const [cid, net] of nets) {
       if (Math.abs(net) < 0.0000001) continue;
-      const res = upd.run(Math.round(net * 100) / 100, before, cid);
+      const res = upd.run(roundMoney2(net), before, cid);
       if (res.changes > 0) foldedCustomers += 1;
     }
-    database.prepare('DELETE FROM returns WHERE substr(date,1,10) < ?').run(before);
-    database.prepare('DELETE FROM collections WHERE substr(date,1,10) < ?').run(before);
-    database.prepare('DELETE FROM customer_settlements WHERE substr(date,1,10) < ?').run(before);
-    database.prepare('DELETE FROM invoices WHERE substr(date,1,10) < ?').run(before);
+    // عالٍ ٦: فك ربط الباقي قبل حذف الفواتير، بنفس المعاملة وبالمبلغ نفسه.
+    const deletedInvoice = `SELECT id FROM invoices WHERE substr(date,1,10) < ? AND ${ownCustomer('invoices')}`;
+    database.prepare(
+      `UPDATE collections SET invoice_id = ''
+       WHERE invoice_id IS NOT NULL AND TRIM(invoice_id) <> '' AND TRIM(invoice_id) IN (${deletedInvoice})
+         AND NOT (substr(date,1,10) < ? AND ${ownCustomer('collections')})`).run(before, before);
+    database.prepare(
+      `UPDATE customer_settlements SET invoice_id = '', invoice_number = ''
+       WHERE invoice_id IS NOT NULL AND TRIM(invoice_id) <> '' AND TRIM(invoice_id) IN (${deletedInvoice})
+         AND NOT (substr(date,1,10) < ? AND ${ownCustomer('customer_settlements')})`).run(before, before);
+    // عالٍ ٧: مستند عميل غير موجود لا يُحذف ولا يُطوى — يبقى مسمّى في النتيجة.
+    database.prepare(`DELETE FROM returns WHERE substr(date,1,10) < ? AND ${ownCustomer('returns')}`).run(before);
+    database.prepare(`DELETE FROM collections WHERE substr(date,1,10) < ? AND ${ownCustomer('collections')}`).run(before);
+    database.prepare(`DELETE FROM customer_settlements WHERE substr(date,1,10) < ? AND ${ownCustomer('customer_settlements')}`).run(before);
+    database.prepare(`DELETE FROM invoices WHERE substr(date,1,10) < ? AND ${ownCustomer('invoices')}`).run(before);
     try { database.prepare('DELETE FROM stock_movements WHERE substr(date,1,10) < ?').run(before); } catch { /* جدول اختياري */ }
     try { database.prepare('DELETE FROM audit_logs WHERE substr(timestamp,1,10) < ?').run(before); } catch { /* جدول اختياري */ }
+    try {
+      database.prepare('INSERT INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES (?,?,?,?,?,?)')
+        .run('archive-' + Date.now(), 'archive', 'database', '',
+          `أرشفة ما قبل ${preview.cutoffYear}: حُذف ${plan.deletable.invoices} فاتورة و${plan.deletable.collections} تحصيل و${plan.deletable.customerSettlements} تسوية و${plan.deletable.returns} مرتجع بعد تصدير ${archivePath}، وطُوي صافي ${foldedCustomers} عميل في الافتتاحي، وفُكّ ربط ${plan.unlinkedCollections.count} تحصيل باقٍ و${plan.unlinkedSettlements.count} تسوية باقية، وبقي ${plan.keptOrphans.total} مستند لعميل غير موجود بلا حذف`,
+          new Date().toISOString());
+    } catch { /* التدقيق لا يوقف الأرشفة */ }
+    // عالٍ ٨: رفع مراجعة الكتابة بنفس المعاملة — حفظ شاشة قديمة بعدها يُرفض
+    // بالاسم بدل ما يحيي المؤرشف فوق القاعدة.
+    writeRevision = bumpWriteRevision(database, 'archive-old-years');
   });
   try {
     withSeal(database, () => run());
@@ -12205,13 +15951,380 @@ function archiveOldYears(cutoffYear, options = {}) {
   try { writeDbSeal(database); } catch { /* الختم يتجدد */ }
   const remaining = Number(database.prepare('SELECT COUNT(*) AS n FROM invoices').get()?.n || 0);
   return {
-    success: true, archivePath, cutoffYear: preview.cutoffYear,
-    archivedInvoices: preview.invoices, archivedCollections: preview.collections, archivedSettlements: preview.customerSettlements,
-    archivedReturns: preview.returns, foldedCustomers, remainingInvoices: remaining,
-    message: `تمت أرشفة ما قبل ${preview.cutoffYear}: ${preview.invoices} فاتورة في ملف ${archivePath}، والباقي في البرنامج ${remaining} فاتورة. أرصدة العملاء كما هي، وتقدر تكمل بيع.`
+    success: true, archivePath, encrypted: prepared.encrypted, cutoffYear: preview.cutoffYear,
+    archivedInvoices: preview.deletable.invoices, archivedCollections: preview.deletable.collections,
+    archivedSettlements: preview.deletable.customerSettlements,
+    archivedReturns: preview.deletable.returns, foldedCustomers, remainingInvoices: remaining,
+    keptOrphanDocuments: preview.keptOrphanDocuments,
+    unlinkedCollections: preview.unlinkedCollections,
+    unlinkedSettlements: preview.unlinkedSettlements,
+    writeRevision,
+    message: `✓ نجح التصدير والأرشفة ما قبل ${preview.cutoffYear}: ${preview.deletable.invoices} فاتورة في ملف ${archivePath}${prepared.encrypted ? ' (مشفر بكلمة سر الأرباح واتحقق من فكّه)' : ''}، والباقي في البرنامج ${remaining} فاتورة. أرصدة العملاء كما هي، وتقدر تكمل بيع.${unlinkNote}${prepared.plainWarning ? ' ' + prepared.plainWarning : ''}`
   };
 }
 
+// ── متوسط ١٦ (قرار المالك): أرشفة اختيارية للفواتير المسددة كاملة الأقدم من
+// ٣ سنوات فقط. العميل لا يُحذف أبدًا، المصروفات ودفعات/توريدات المندوبين لا
+// تُمس (تغيّر الربح/أرصدة المندوبين لو حُذفت)، ملف الأرشيف كامل يُكتب ويُعاد
+// قراءته والتحقق من بصمته وأعداده قبل أي حذف، والاستعادة دمج بالمعرّف
+// (إدخال الناقص فقط + فك طي الافتتاحي) لا استبدال.
+function paidArchiveCutoff(now = new Date()) {
+  const d = new Date(now.getFullYear() - 3, now.getMonth(), now.getDate());
+  // ٢٩ فبراير قبل ٣ سنوات قد لا يوجد: Date يرحّله لمارس، فنرجع لآخر فبراير.
+  if (d.getMonth() !== now.getMonth()) d.setDate(0);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+function paidArchivePlan(database, cutoff) {
+  const rows = database.prepare(`
+    SELECT i.id, i.customer_id, i.total,
+      COALESCE((SELECT SUM(amount) FROM collections c WHERE TRIM(c.invoice_id) = i.id), 0) AS paid_collections,
+      COALESCE((SELECT SUM(amount) FROM customer_settlements s WHERE TRIM(s.invoice_id) = i.id), 0) AS paid_settlements,
+      COALESCE((SELECT SUM(total - COALESCE(refund_amount,0)) FROM returns r
+        WHERE TRIM(r.invoice_id) = i.id AND COALESCE(r.cancelled,0) = 0
+          AND COALESCE(r.notes,'') NOT LIKE '%[ملغي%'), 0) AS returns_net
+    FROM invoices i
+    WHERE substr(i.date,1,10) < ?
+      AND EXISTS (SELECT 1 FROM customers c WHERE c.id = i.customer_id)`).all(cutoff);
+  const eligible = [];
+  let unpaidOld = 0;
+  for (const r of rows) {
+    const remaining = roundMoney2((Number(r.total) || 0) - (Number(r.paid_collections) || 0)
+      - (Number(r.paid_settlements) || 0) - (Number(r.returns_net) || 0));
+    if (remaining <= 0.005) eligible.push({ id: String(r.id), customerId: String(r.customer_id), total: Number(r.total) || 0, remaining });
+    else unpaidOld += 1;
+  }
+  const ids = eligible.map((e) => e.id);
+  const linkedIds = (table) => ids.length
+    ? database.prepare(`SELECT id FROM ${table} WHERE TRIM(invoice_id) IN (${ids.map(() => '?').join(',')}) ORDER BY id`).all(...ids).map((r) => String(r.id))
+    : [];
+  const foldedIds = {
+    invoices: [...ids].sort(),
+    collections: linkedIds('collections'),
+    customerSettlements: linkedIds('customer_settlements'),
+    returns: linkedIds('returns')
+  };
+  return {
+    cutoff, eligible, unpaidOld, foldedIds,
+    collections: foldedIds.collections.length,
+    customerSettlements: foldedIds.customerSettlements.length,
+    returns: foldedIds.returns.length,
+    totalValue: roundMoney2(eligible.reduce((s, e) => s + e.total, 0))
+  };
+}
+function archivePaidPreview(options = {}) {
+  const database = initDatabase();
+  const cutoff = options.cutoff || paidArchiveCutoff(options.now instanceof Date ? options.now : new Date());
+  const plan = paidArchivePlan(database, cutoff);
+  return {
+    success: true, cutoff,
+    invoices: plan.eligible.length, totalValue: plan.totalValue,
+    collections: plan.collections, customerSettlements: plan.customerSettlements,
+    returns: plan.returns, unpaidOldKept: plan.unpaidOld,
+    orphanDocuments: orphanDocumentsReport(database),
+    hasProfitPassword: archiveHasProfitPassword(database),
+    writeLocked: !!writeLocked
+  };
+}
+function archivePaidOldInvoices(options = {}) {
+  const preview = archivePaidPreview(options);
+  const keptNote = preview.unpaidOldKept > 0
+    ? ` و${preview.unpaidOldKept} فاتورة قديمة غير مسددة كاملة هتفضل في البرنامج زي ما هي.`
+    : '';
+  if (options.confirmed !== true) {
+    return { ...preview, needsArchiveConfirmation: true,
+      message: `أرشفة اختيارية: ${preview.invoices} فاتورة مسددة كاملة أقدم من ٣ سنوات (قبل ${preview.cutoff}) بقيمة ${preview.totalValue}، مع ${preview.collections} تحصيل و${preview.customerSettlements} تسوية و${preview.returns} مرتجع مربوطين بيها، هتتصدّر ملف أرشيف كامل ويتتحقق منه الأول، وبعدها تتشال من البرنامج. العميل نفسه مش هيتحذف، ورصيده يفضل كما هو بالقرش، والمصروفات ودفعات وتوريدات المندوبين مش هتتمس.${keptNote}${preview.orphanDocuments.total > 0 ? ` تنبيه مانع: ${preview.orphanDocuments.total} مستند يتيم (${preview.orphanDocuments.detail}) هيخلي ملف الأرشيف غير قابل للاستعادة فالأرشفة هتترفض لحد تصحيح روابطهم.` : ''}${archiveSensitivityNote(preview.hasProfitPassword)} أكمل؟` };
+  }
+  if (writeLocked) {
+    return { success: false, restoreInProgress: true,
+      error: 'استعادة نسخة احتياطية جارية الآن. استنى لما تخلص وبعدها أرشف — لم يُحذف شيء.' };
+  }
+  if (preview.invoices === 0) {
+    return { ...preview, success: false,
+      error: `مفيش فواتير مسددة كاملة أقدم من ٣ سنوات (قبل ${preview.cutoff}) للأرشفة — لم يُحذف شيء.${keptNote}` };
+  }
+  const database = initDatabase();
+  const dir = path.join(path.dirname(getDbPath()), 'archives');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const planBefore = paidArchivePlan(database, preview.cutoff);
+  const prepared = prepareArchiveFile(database, dir,
+    `agri-archive-paid-before-${preview.cutoff}-${stamp}`,
+    { kind: 'archive-paid-old', cutoff: preview.cutoff, foldedIds: planBefore.foldedIds }, options);
+  if (!prepared.success) return { ...preview, ...prepared };
+  const archivePath = prepared.archivePath;
+  let foldedCustomers = 0;
+  let writeRevision = 0;
+  let archived = null;
+  const run = database.transaction(() => {
+    const plan = paidArchivePlan(database, preview.cutoff);
+    archived = plan;
+    for (const k of Object.keys(planBefore.foldedIds)) {
+      if (plan.foldedIds[k].length !== planBefore.foldedIds[k].length
+        || plan.foldedIds[k].some((id, i) => id !== planBefore.foldedIds[k][i])) {
+        throw new Error('بيانات الأرشفة اتغيّرت بين كتابة الملف والحذف — تراجعت الأرشفة كلها ولم يُحذف شيء');
+      }
+    }
+    const ids = plan.eligible.map((e) => e.id);
+    if (!ids.length) return;
+    const marks = ids.map(() => '?').join(',');
+    // طي صافي كل فاتورة مؤرشفة في افتتاحي عميلها حتى يفضل الرصيد بالقرش.
+    const nets = new Map();
+    const add = (rows, sign) => {
+      for (const r of rows) nets.set(String(r.customer_id), (nets.get(String(r.customer_id)) || 0) + sign * (Number(r.v) || 0));
+    };
+    add(database.prepare(`SELECT customer_id, SUM(total) AS v FROM invoices WHERE id IN (${marks}) GROUP BY customer_id`).all(...ids), 1);
+    add(database.prepare(`SELECT customer_id, SUM(amount) AS v FROM collections WHERE TRIM(invoice_id) IN (${marks}) GROUP BY customer_id`).all(...ids), -1);
+    add(database.prepare(`SELECT customer_id, SUM(amount) AS v FROM customer_settlements WHERE TRIM(invoice_id) IN (${marks}) GROUP BY customer_id`).all(...ids), -1);
+    const liveReturn = `COALESCE(cancelled,0) = 0 AND COALESCE(notes,'') NOT LIKE '%[ملغي%'`;
+    add(database.prepare(`SELECT customer_id, SUM(total) AS v FROM returns WHERE TRIM(invoice_id) IN (${marks}) AND ${liveReturn} GROUP BY customer_id`).all(...ids), -1);
+    add(database.prepare(`SELECT customer_id, SUM(refund_amount) AS v FROM returns WHERE TRIM(invoice_id) IN (${marks}) AND ${liveReturn} GROUP BY customer_id`).all(...ids), 1);
+    const cashRows = database.prepare(
+      `SELECT customer_id, total, refund_amount, cancelled, cash_not_returned, notes FROM returns
+       WHERE TRIM(invoice_id) IN (${marks})
+         AND (COALESCE(cash_not_returned,0) > 0 OR COALESCE(notes,'') LIKE '%[كاش لم يُرَد:%')`).all(...ids);
+    for (const r of cashRows) {
+      const cash = archiveCashKeptOf(r);
+      if (cash > 0) nets.set(String(r.customer_id), (nets.get(String(r.customer_id)) || 0) + cash);
+    }
+    const upd = database.prepare('UPDATE customers SET opening_balance = COALESCE(opening_balance,0) + ? WHERE id = ?');
+    for (const [cid, net] of nets) {
+      if (Math.abs(net) < 0.0000001) continue;
+      if (upd.run(roundMoney2(net), cid).changes > 0) foldedCustomers += 1;
+    }
+    database.prepare(`DELETE FROM returns WHERE TRIM(invoice_id) IN (${marks})`).run(...ids);
+    database.prepare(`DELETE FROM collections WHERE TRIM(invoice_id) IN (${marks})`).run(...ids);
+    database.prepare(`DELETE FROM customer_settlements WHERE TRIM(invoice_id) IN (${marks})`).run(...ids);
+    database.prepare(`DELETE FROM invoices WHERE id IN (${marks})`).run(...ids);
+    try {
+      database.prepare('INSERT INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES (?,?,?,?,?,?)')
+        .run('archive-paid-' + Date.now(), 'archive', 'database', '',
+          `أرشفة مسدد قبل ${preview.cutoff}: حُذف ${plan.eligible.length} فاتورة مسددة كاملة و${plan.collections} تحصيل و${plan.customerSettlements} تسوية و${plan.returns} مرتجع بعد كتابة ملف الأرشيف ${archivePath} والتحقق منه، وطُوي صافي ${foldedCustomers} عميل في الافتتاحي. العميل والمصروفات ودفعات/توريدات المندوبين لم تُمس.`,
+          new Date().toISOString());
+    } catch { /* التدقيق لا يوقف الأرشفة */ }
+    writeRevision = bumpWriteRevision(database, 'archive-paid-old-invoices');
+  });
+  try {
+    withSeal(database, () => run());
+  } catch (e) {
+    return { success: false, archivePath, error: 'الأرشفة فشلت وتراجعت كلها — ملف الأرشيف محفوظ في ' + archivePath + ': ' + String((e && e.message) || e) };
+  }
+  try { writeDbSeal(database); } catch { /* الختم يتجدد */ }
+  return {
+    success: true, archivePath, encrypted: prepared.encrypted, cutoff: preview.cutoff,
+    archivedInvoices: archived ? archived.eligible.length : 0,
+    archivedCollections: archived ? archived.collections : 0,
+    archivedSettlements: archived ? archived.customerSettlements : 0,
+    archivedReturns: archived ? archived.returns : 0,
+    unpaidOldKept: preview.unpaidOldKept, foldedCustomers, writeRevision,
+    message: `✓ نجح التصدير والأرشفة: ${archived ? archived.eligible.length : 0} فاتورة مسددة كاملة قبل ${preview.cutoff} في ملف ${archivePath}${prepared.encrypted ? ' (مشفر بكلمة سر الأرباح واتحقق من فكّه)' : ''} بعد التحقق منه. أرصدة العملاء كما هي والعميل لم يُحذف.${keptNote}${prepared.plainWarning ? ' ' + prepared.plainWarning : ''}`
+  };
+}
+// استعادة الأرشيف بالدمج: إدخال المستندات الناقصة فقط بالمعرّف، بلا حذف أي
+// صف حالي وبلا استبدال إعدادات/ترخيص، وفك طي الافتتاحي بنفس صافي المُدخل
+// حتى يرجع الرصيد كما كان قبل الأرشفة بالقرش. تكرار الدمج لا يكرر شيئًا.
+function mergeArchiveFile(filePath, options = {}) {
+  if (writeLocked) {
+    return { success: false, restoreInProgress: true, error: 'استعادة جارية الآن — لم يُدمج شيء.' };
+  }
+  const envelope = readArchiveEnvelopeHeader(filePath);
+  if (envelope) {
+    const password = options && typeof options.password === 'string' ? options.password : '';
+    if (!password) {
+      return { success: false, needsArchivePassword: true,
+        error: 'ملف الأرشيف ده مشفر بكلمة سر الأرباح — اكتبها عشان يتم الدمج. لم يُدمج شيء.' };
+    }
+    const tmpPlain = path.join(path.dirname(filePath),
+      '.archive-merge-' + process.pid + '-' + Date.now() + '.json');
+    try {
+      decryptArchiveEnvelope(filePath, envelope, password, tmpPlain);
+    } catch (e) {
+      try { fs.unlinkSync(tmpPlain); } catch { /* */ }
+      return { success: false,
+        error: 'فك تشفير ملف الأرشيف فشل — كلمة سر الأرباح غلط أو الملف متلاعب فيه. لم يُدمج شيء ولم تتغير القاعدة.' };
+    }
+    try {
+      const inner = mergeArchiveFile(tmpPlain, { _decryptedFrom: filePath });
+      return { ...inner, encrypted: true };
+    } finally {
+      try { fs.unlinkSync(tmpPlain); } catch { /* النص الصريح لا يبقى */ }
+    }
+  }
+  const displayPath = (options && options._decryptedFrom) || filePath;
+  const database = initDatabase();
+  let stage = null;
+  try {
+    stage = stageJsonFile(filePath);
+    const checked = validateStagedImport(stage, {});
+    if (!checked.ok) {
+      // مستند لعميل موجود في القاعدة الحالية وغائب من الملف فقط قابل للدمج؛
+      // الغائب من الاثنين يتيم حقيقي يُرفض بعدده ومبلغه ولا يدخل يتيم جديد.
+      const missingCustomers = (checked.brokenLinks || [])
+        .filter((b) => b.targetSection === 'customers');
+      const onlyDbCustomers = missingCustomers.length > 0
+        && (checked.brokenLinks || []).length === missingCustomers.length
+        && missingCustomers.every((b) => !!database.prepare('SELECT 1 FROM customers WHERE id = ?').get(String(b.targetId)));
+      if (!onlyDbCustomers) {
+        if (missingCustomers.length > 0) {
+          let n = 0; let v = 0;
+          const gone = new Set(missingCustomers.map((b) => String(b.targetId)));
+          for (const section of ['invoices', 'collections', 'customerSettlements', 'returns']) {
+            for (const r of stage.db.prepare(
+              'SELECT row_json FROM stage_rows WHERE section = ?').all(section)) {
+              try {
+                const row = JSON.parse(r.row_json);
+                if (row && gone.has(String(row.customerId || ''))) {
+                  n += 1; v += Number(row.total ?? row.amount) || 0;
+                }
+              } catch { /* */ }
+            }
+          }
+          const msg = `الدمج لم يُنفَّذ ولم يتغير شيء: الملف فيه ${n} مستند لعميل غير موجود لا في الملف ولا في البرنامج بمبلغ ${roundMoney2(v)} — إدخاله هيخلق يتيمًا غير قابل للاستعادة. أعد إنشاء العميل أو صحّح الملف أولًا.`;
+          return { success: false, error: msg, message: msg };
+        }
+        return { success: false, error: checked.error, message: checked.error };
+      }
+    }
+    const archiveMeta = (() => {
+      try {
+        const meta = stage.values.get('exportMeta');
+        return meta && meta.archive && meta.archive.foldedIds ? meta.archive : null;
+      } catch { return null; }
+    })();
+    const foldedSet = (key) => new Set(
+      archiveMeta && Array.isArray(archiveMeta.foldedIds[key])
+        ? archiveMeta.foldedIds[key].map(String) : []);
+    const missingRows = (section, table) => stage.db.prepare(
+      `SELECT row_json FROM stage_rows WHERE section = ? AND id IS NOT NULL AND id <> '' ORDER BY idx`).all(section)
+      .map((r) => { try { return JSON.parse(r.row_json); } catch { return null; } })
+      .filter((row) => row && row.id !== undefined && row.id !== null && String(row.id) !== ''
+        && !database.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(String(row.id)));
+    const customers = missingRows('customers', 'customers');
+    const invoices = missingRows('invoices', 'invoices');
+    const invoiceIds = new Set(invoices.map((i) => String(i.id)));
+    // المستندات المربوطة تُدمج فقط مع فواتيرها المُدخلة (أو الموجودة أصلًا بلا
+    // مستندها) — لا يتيم جديد، ولا مستند لفاتورة ليست في الملف ولا القاعدة.
+    const linkedMissing = (section, table) => missingRows(section, table)
+      .filter((row) => {
+        const invId = String(row.invoiceId || '').trim();
+        if (!invId) return section === 'returns' ? false : true;
+        return invoiceIds.has(invId)
+          || !!database.prepare('SELECT 1 FROM invoices WHERE id = ?').get(invId);
+      });
+    const collections = linkedMissing('collections', 'collections');
+    const settlements = linkedMissing('customerSettlements', 'customer_settlements');
+    const returns = linkedMissing('returns', 'returns');
+    const preservedExisting = new Set(
+      preservedUnknownSectionInfo(database).map((i) => i.section));
+    const hasNewPreserved = (stage.unknownSections || [])
+      .some((s) => !preservedExisting.has(s));
+    if (!customers.length && !invoices.length && !collections.length && !settlements.length && !returns.length
+      && !hasNewPreserved) {
+      return { success: true, merged: { customers: 0, invoices: 0, collections: 0, customerSettlements: 0, returns: 0 },
+        message: '✓ نجح الاستيراد بالدمج: كل مستندات الأرشيف موجودة أصلًا — لم يتكرر شيء ولم يُحذف شيء.' };
+    }
+    let writeRevision = 0;
+    const run = database.transaction(() => {
+      const insCustomer = database.prepare(`INSERT INTO customers (id,sync_op_id,name,phone,address,region,notes,status,representative_id,opening_balance,opening_balance_date,created_at,updated_at,extra_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+      for (const c of customers) {
+        insCustomer.run(String(c.id), String(c.syncOpId || ''), c.name || '', c.phone || '', c.address || '',
+          c.region || '', c.notes || '', c.status || '', c.representativeId || null,
+          moneyOrNull(c.openingBalance) || 0, c.openingBalanceDate || null,
+          c.createdAt || new Date().toISOString(), c.updatedAt || '', entityExtraJsonForWrite('customers', c));
+      }
+      const insInvoice = database.prepare(`INSERT INTO invoices (id,number,customer_id,customer_name,items_json,subtotal,discount,total,notes,date,created_at,updated_at,printed_at,sync_op_id,extra_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+      for (const inv of invoices) {
+        insInvoice.run(String(inv.id), String(inv.number || ''), String(inv.customerId || ''), inv.customerName || '',
+          JSON.stringify(Array.isArray(inv.items) ? inv.items : []),
+          moneyOrNull(inv.subtotal) || 0, moneyOrNull(inv.discount) || 0, moneyOrNull(inv.total) || 0,
+          inv.notes || '', inv.date || '', inv.createdAt || '', inv.updatedAt || '',
+          inv.printedAt || '', String(inv.syncOpId || ''), entityExtraJsonForWrite('invoices', inv));
+      }
+      const insCol = database.prepare(`INSERT INTO collections (id,customer_id,customer_name,amount,invoice_id,date,notes,created_at,sync_op_id,extra_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`);
+      for (const c of collections) {
+        insCol.run(String(c.id), String(c.customerId || ''), c.customerName || '', moneyOrNull(c.amount) || 0,
+          String(c.invoiceId || ''), c.date || '', c.notes || '', c.createdAt || '', String(c.syncOpId || ''),
+          entityExtraJsonForWrite('collections', c));
+      }
+      const insSett = database.prepare(`INSERT INTO customer_settlements (id,customer_id,customer_name,amount,invoice_id,invoice_number,date,notes,created_at,updated_at,extra_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+      for (const st of settlements) {
+        insSett.run(String(st.id), String(st.customerId || ''), st.customerName || '', moneyOrNull(st.amount) || 0,
+          String(st.invoiceId || ''), String(st.invoiceNumber || ''), st.date || '', st.notes || '',
+          st.createdAt || '', st.updatedAt || '', entityExtraJsonForWrite('customerSettlements', st));
+      }
+      const insRet = database.prepare(`INSERT INTO returns (id,invoice_id,customer_id,customer_name,items_json,total,total_cost,cost_unknown,refund_amount,discount,date,notes,created_at,sync_op_id,cancelled,cash_not_returned,cancel_reason,cancelled_at,extra_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+      for (const r of returns) {
+        insRet.run(String(r.id), String(r.invoiceId || ''), String(r.customerId || ''), r.customerName || '',
+          JSON.stringify(Array.isArray(r.items) ? r.items : []),
+          moneyOrNull(r.total) || 0, r.costUnknown ? 0 : (moneyOrNull(r.totalCost) || 0),
+          r.costUnknown ? 1 : null, moneyOrNull(r.refundAmount), moneyOrNull(r.discount) || 0,
+          r.date || '', r.notes || '', r.createdAt || '', String(r.syncOpId || ''),
+          r.cancelled ? 1 : 0, moneyOrNull(r.cashNotReturned),
+          String(r.cancelReason || ''), String(r.cancelledAt || ''), entityExtraJsonForWrite('returns', r));
+      }
+      // فك الطي للمطويّ فعلًا فقط (معرّفاته مختومة في ملف الأرشيف): ملف
+      // تصدير عادي لم يُطوَ لا يمس الافتتاحي — طرح صافيّه كان بيخترع
+      // افتتاحيًا سالبًا ويصفّر رصيدًا حقيقيًا (فاتورة 1000 صارت رصيدها 0).
+      const foldedInvoices = foldedSet('invoices');
+      const foldedCollections = foldedSet('collections');
+      const foldedSettlements = foldedSet('customerSettlements');
+      const foldedReturns = foldedSet('returns');
+      const nets = new Map();
+      const addNet = (cid, v) => nets.set(String(cid), (nets.get(String(cid)) || 0) + v);
+      for (const inv of invoices) if (foldedInvoices.has(String(inv.id))) addNet(inv.customerId, moneyOrNull(inv.total) || 0);
+      for (const c of collections) if (foldedCollections.has(String(c.id))) addNet(c.customerId, -(moneyOrNull(c.amount) || 0));
+      for (const st of settlements) if (foldedSettlements.has(String(st.id))) addNet(st.customerId, -(moneyOrNull(st.amount) || 0));
+      for (const r of returns) {
+        if (!foldedReturns.has(String(r.id))) continue;
+        const live = !r.cancelled && !String(r.notes || '').includes('[ملغي');
+        if (live) addNet(r.customerId, -((moneyOrNull(r.total) || 0) - (moneyOrNull(r.refundAmount) || 0)));
+        const cash = archiveCashKeptOf({
+          total: r.total, refund_amount: r.refundAmount, cancelled: r.cancelled ? 1 : 0,
+          cash_not_returned: r.cashNotReturned, notes: r.notes
+        });
+        if (cash > 0) addNet(r.customerId, cash);
+      }
+      const upd = database.prepare('UPDATE customers SET opening_balance = COALESCE(opening_balance,0) - ? WHERE id = ?');
+      for (const [cid, net] of nets) {
+        if (Math.abs(net) < 0.0000001) continue;
+        // عميل أُدخل الآن من الأرشيف افتتاحيه من الملف قبل الطي أصلًا — لا فك له.
+        if (customers.some((c) => String(c.id) === cid)) continue;
+        upd.run(roundMoney2(net), cid);
+      }
+      try {
+        database.prepare('INSERT INTO audit_logs (id,action,entity,entity_id,details,timestamp) VALUES (?,?,?,?,?,?)')
+          .run('archive-merge-' + Date.now(), 'archive-merge', 'database', '',
+            `دمج أرشيف ${displayPath}: أُدخل ${invoices.length} فاتورة و${collections.length} تحصيل و${settlements.length} تسوية و${returns.length} مرتجع و${customers.length} عميل ناقص، بلا حذف أي صف حالي، وفُك طي الافتتاحي بصافي المطويّ فقط${archiveMeta ? '' : ' (ملف بلا بيانات طيّ: الافتتاحي لم يُمس)'}.`,
+            new Date().toISOString());
+      } catch { /* التدقيق لا يوقف الدمج */ }
+      // أقسام مستقبلية في الأرشيف: تُحفظ حرفيًا بلا دهس محفوظ قائم
+      applyPreservedFromStage(stage, database, { mergeOnly: true });
+      writeRevision = bumpWriteRevision(database, 'archive-merge');
+    });
+    attachStage(database, stage);
+    try {
+      withSeal(database, () => run());
+    } finally {
+      detachStage(database, stage);
+    }
+    try { writeDbSeal(database); } catch { /* الختم يتجدد */ }
+    return {
+      success: true, writeRevision,
+      merged: { customers: customers.length, invoices: invoices.length, collections: collections.length,
+        customerSettlements: settlements.length, returns: returns.length },
+      message: `✓ نجح الاستيراد بالدمج: رجع ${invoices.length} فاتورة و${collections.length} تحصيل و${settlements.length} تسوية و${returns.length} مرتجع من الأرشيف، بلا حذف أي بيانات حالية${archiveMeta ? ' وأرصدة العملاء كما هي' : '، والملف بلا بيانات طيّ فلم يُمس الرصيد الافتتاحي لأي عميل'}.`
+    };
+  } catch (e) {
+    const msg = (e && e.shopMessage) || String((e && e.message) || e);
+    return { success: false, error: msg, message: msg };
+  } finally {
+    closeStage(stage);
+  }
+}
 
 module.exports = {
   markLegacyPaidRow,
@@ -12232,6 +16345,10 @@ module.exports = {
   assessOpenCapacity,
   archivePreview,
   archiveOldYears,
+  archivePaidPreview,
+  archivePaidOldInvoices,
+  mergeArchiveFile,
+  paidArchiveCutoff,
   pendingUnsavedMarkerPath,
   cleanOrphanProductRows,
   collectAmbiguousMoneyRows,
@@ -12273,6 +16390,8 @@ module.exports = {
   importJsonFromFile,
   inspectJsonFileStreaming,
   redactSanitizedAuditDetails,
+  isSecretNamedKey,
+  safeModeInfo: () => safeModeAtWrite(),
   sanitizeSnapshotDatabase,
   profitPasswordMatches,
   importJson,
