@@ -1,0 +1,14 @@
+# 1.7.53 (CRLF class): source and guards are LF on every checkout — ubuntu gate
+# and windows build must see identical bytes, or exact-anchor guards fail en
+# masse and the build stamp diverges between gate-proven and shipped trees.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.PNG binary
+*.ico binary
+*.ttf binary
+*.dll binary
+*.exe binary
+*.agpbackup binary

@@ -118,8 +118,12 @@ function normalizeConfig(raw = {}) {
     lastBackupAt: typeof raw.lastBackupAt === 'string' ? raw.lastBackupAt : '',
     lastBackupFile: typeof raw.lastBackupFile === 'string' ? raw.lastBackupFile : '',
     lastBackupOk: typeof raw.lastBackupOk === 'boolean' ? raw.lastBackupOk : null,
+    lastBackupStale: typeof raw.lastBackupStale === 'boolean' ? raw.lastBackupStale : null,
     lastBackupStatus: typeof raw.lastBackupStatus === 'string' ? raw.lastBackupStatus : '',
-    lastError: typeof raw.lastError === 'string' ? raw.lastError : ''
+    lastError: typeof raw.lastError === 'string' ? raw.lastError : '',
+    // متوسط ١٧ (قرار المالك): تنبيه النسخة العادية بلا كلمة سر مرة واحدة فقط.
+    plainBackupNoticeShownAt: typeof raw.plainBackupNoticeShownAt === 'string' ? raw.plainBackupNoticeShownAt : '',
+    lastBackupEncrypted: typeof raw.lastBackupEncrypted === 'boolean' ? raw.lastBackupEncrypted : null
   };
 }
 
@@ -196,6 +200,13 @@ function saveConfig(cfg, userDataDir) {
 function recordAutoBackupFailure(userDataDir, reason) {
   try {
     const cfg = loadConfig(userDataDir);
+    // حالة «قديمة» المسمّاة (فشل مزامنة الشاشة قبل النسخ المجدول) لا
+    // تُطمس بحالة فشل عامة ولا يتقدّم تاريخ آخر نسخة ناجحة.
+    if (cfg.lastBackupStale === true && String(cfg.lastBackupStatus || '').includes('قديمة')) {
+      cfg.lastError = String(reason || cfg.lastError || 'خطأ غير معروف').slice(0, 400);
+      saveConfig(cfg, userDataDir);
+      return true;
+    }
     // الحقول موجودة في الإعداد من زمان (`lastBackupOk`/`lastBackupStatus`/`lastError`) —
     // المشكلة كانت إن محدش بيكتبها ولا بيقراها، مش إن مفيش مكان للحالة.
     cfg.lastBackupAt = new Date().toISOString();
@@ -209,13 +220,14 @@ function recordAutoBackupFailure(userDataDir, reason) {
   }
 }
 
-/** آخر نسخة نجحت — بتمسح أثر الفشل القديم. */
+/** آخر نسخة نجحت — بتمسح أثر الفشل القديم بلا طمس حالة النجاح المسمّاة. */
 function recordAutoBackupSuccess(userDataDir) {
   try {
     const cfg = loadConfig(userDataDir);
-    if (cfg.lastBackupOk !== false) return true;
+    if (cfg.lastBackupOk !== false && cfg.lastBackupStale !== true) return true;
     cfg.lastBackupOk = true;
-    cfg.lastBackupStatus = 'ok';
+    cfg.lastBackupStale = false;
+    if (!String(cfg.lastBackupStatus || '').includes('✓')) cfg.lastBackupStatus = 'ok';
     cfg.lastError = '';
     saveConfig(cfg, userDataDir);
     return true;
@@ -300,12 +312,14 @@ function getAutoBackupState(cfg) {
     };
   }
   if (!cfg.encryptAutoBackup || !cfg.autoBackupPasswordEnc) {
-    // Existing plain config migration: named prompt state, config preserved, no silent refusal/loss.
+    // متوسط ١٧ (قرار المالك 2026-12-31): بلا كلمة سر أرباح تُحفظ النسخة
+    // اليومية كاملة عادية مع تنبيه مرة واحدة — لا رفض يترك المحل بلا نسخة.
+    // وبكلمة سر مفعّلة للتشفير التلقائي تبقى مشفرة بها.
     return {
-      state: 'enabled-needs-password',
-      label: 'مُفعَّل — يحتاج كلمة سر البرنامج',
-      scheduling: false,
-      hint: 'النسخ التلقائي مُفعَّل من إعداد قديم بلا تشفير. لن تُؤخذ نسخة مكشوفة ولن يُلغى إعدادك: عيّن كلمة سر البرنامج وفعّل تشفير النسخ التلقائي بها ليكمل الجدول.'
+      state: 'enabled-plain',
+      label: 'مُفعَّل — نسخة كاملة غير مشفرة',
+      scheduling: true,
+      hint: 'النسخ التلقائي شغال وبيحفظ نسخة كاملة عادية (غير مشفرة) لأنه لا توجد كلمة سر مفعّلة لتشفيره. عيّن كلمة سر الأرباح وفعّل تشفير النسخ التلقائي بها لو عايز النسخ مشفرة.'
     };
   }
   return { state: 'enabled', label: 'مُفعَّل', scheduling: true, hint: '' };
@@ -313,7 +327,6 @@ function getAutoBackupState(cfg) {
 
 function isBackupDue(cfg, now = new Date()) {
   if (!cfg || !cfg.enabled || !cfg.backupPath) return false;
-  if (!cfg.encryptAutoBackup || !cfg.autoBackupPasswordEnc) return false;
   if (!isTimeWindowReached(cfg.scheduledTime, now)) return false;
 
   const today = todayStr(now);
@@ -348,9 +361,7 @@ function getNextScheduledBackupInfo(cfg, now = new Date()) {
     return {
       nextDateText: autoState.state === 'enabled-no-path'
         ? 'النسخ التلقائي مُفعَّل بس مفيش مجلد حفظ — الجدول مش هيشتغل'
-        : autoState.state === 'enabled-needs-password'
-          ? 'النسخ التلقائي مُفعَّل بس يحتاج كلمة سر البرنامج — الجدول مش هيشتغل لحد ما تتعيّن'
-          : 'النسخ التلقائي غير مُفعَّل',
+        : 'النسخ التلقائي غير مُفعَّل',
       nextIso: null,
       state: autoState.state
     };
@@ -491,6 +502,54 @@ async function runAutoBackupNow(ctx, options = {}) {
     return { ran: false, success: false, busy: true, error: 'توجد عملية نسخ/استعادة قيد التنفيذ حالياً', config: cfg };
   }
 
+  // نسخ مجدول: لا نسخة من قاعدة قد تنقصها آخر تغييرات الشاشة. نطلب من
+  // الواجهة مزامنة ناجحة وطابورًا فارغًا (success + drained) قبل أي أثر
+  // جانبي؛ غياب الواجهة/فشلها/عدم فراغ الطابور = لا ملف، لا ✓، وحالة
+  // «قديمة» مسمّاة بتاريخ آخر نسخة ناجحة كما هو. الاستثناء الوحيد
+  // الصريح: الوضع الآمن — مصدر النسخة قاعدة البيانات نفسها لا الشاشة —
+  // ويُسمّى في حالة النجاح، ولا يمرّ لو الواجهة بلّغت تغييرًا معلّقًا.
+  let safeModeDbSource = false;
+  if (options.scheduled === true) {
+    let flush = null;
+    let flushError = '';
+    if (ctx && typeof ctx.requestRendererFlush === 'function') {
+      try { flush = await ctx.requestRendererFlush(); }
+      catch (e) { flushError = String((e && e.message) || e || ''); }
+    }
+    const flushOk = !!(flush && flush.success === true && flush.drained === true);
+    if (flushOk && flush.safeMode === true) safeModeDbSource = true;
+    if (!flushOk) {
+      const unavailable = !flush || flush.unavailable === true || flush.timedOut === true;
+      let dbSafe = null;
+      try {
+        dbSafe = ctx && ctx.dbMod && typeof ctx.dbMod.safeModeInfo === 'function'
+          ? ctx.dbMod.safeModeInfo() : null;
+      } catch { dbSafe = null; }
+      if (unavailable && dbSafe) {
+        safeModeDbSource = true;
+      } else {
+        const reason = flushError
+          || (flush && flush.error)
+          || (!flush ? 'واجهة البرنامج غير متاحة لمزامنة آخر التغييرات'
+            : flush.success !== true ? 'مزامنة آخر تغييرات الشاشة فشلت'
+              : 'طابور حفظ الشاشة لم يفرغ في المهلة');
+        const lastOk = cfg.lastBackupDate
+          ? `آخر نسخة تلقائية ناجحة بتاريخ ${cfg.lastBackupDate}`
+          : 'لا توجد نسخة تلقائية ناجحة بعد';
+        const errMsg = `النسخة المجدولة لم تُؤخذ لأن ${reason} — النسخة الحالية قديمة (stale) ولا تحمل علامة نجاح. ${lastOk}.`;
+        cfg.lastBackupOk = false;
+        cfg.lastBackupStale = true;
+        cfg.lastError = errMsg;
+        cfg.lastBackupStatus = `قديمة (stale): ${errMsg}`;
+        const savedCfg = saveConfig(cfg, userDataDir);
+        return {
+          ran: false, success: false, stale: true, flushFailed: true,
+          error: errMsg, config: savedCfg
+        };
+      }
+    }
+  }
+
   if (ctx.appInstallDir && backupArchive.isPathInsideDir(cfg.backupPath, ctx.appInstallDir)) {
     const errMsg = 'مجلد الحفظ المحدد يقع داخل مجلد تثبيت البرنامج — اختر مجلداً خارجياً آمناً';
     cfg.lastBackupOk = false;
@@ -533,9 +592,11 @@ async function runAutoBackupNow(ctx, options = {}) {
     && !ctx.dbMod.profitPasswordMatches(autoPassword)) {
     return failBeforeFolder('النسخ التلقائي مرفوض: كلمة سر النسخ التلقائي المحفوظة لم تعد كلمة سر البرنامج الحالية (اتغيّرت أو جاءت من استيراد/استعادة). أعد تفعيل تشفير النسخ التلقائي بكلمة سر البرنامج الحالية من الإعدادات — لن نشفّر بالقديمة بصمت.', { passwordDesync: true });
   }
-  if (!autoPassword) {
-    return failBeforeFolder('النسخ التلقائي مرفوض: مفيش كلمة سر برنامج محفوظة لتشفيره. عيّن كلمة سر البرنامج من الإعدادات أولاً — النسخة التلقائية كاملة ومشفرة بها، ومش هتطلع منزوعة ولا مكشوفة.');
-  }
+  // متوسط ١٧: لا كلمة سر = نسخة كاملة عادية + تنبيه مرة واحدة (لا رفض).
+  const plainBackup = !autoPassword;
+  const plainBackupNotice = plainBackup && !cfg.plainBackupNoticeShownAt
+    ? 'تنبيه مرة واحدة: النسخة التلقائية اتحفظت كاملة عادية (غير مشفرة) لأنه لا توجد كلمة سر أرباح مفعّلة لتشفيرها. أي حد ياخد الملف يقدر يقرأه — عيّن كلمة سر الأرباح وفعّل تشفير النسخ التلقائي بها لو عايز النسخ مشفرة.'
+    : '';
 
   // AG-P1-ص8 (حكم الأب): لا يُنشأ مسار النسخ بصمت. `mkdir -p` على مجلد مشترك مفصول يُنشئ مجلداً على
   // القرص نفسه، فتُكتب «نسخة» على الجهاز الذي يفترض أن تنجو منه، ويُقال للمحل «نجحت» بعد أن قيل له
@@ -580,8 +641,11 @@ async function runAutoBackupNow(ctx, options = {}) {
     cfg.lastBackupAt = now.toISOString();
     cfg.lastBackupFile = fileName;
     cfg.lastBackupOk = true;
+    cfg.lastBackupStale = false;
     cfg.lastError = '';
-    cfg.lastBackupStatus = `نجحت آخر نسخة بتاريخ ${cfg.lastBackupDate}${autoPassword ? ' (مشفرة)' : ''}${folderCreated ? ' — أُنشئ مجلد النسخ في هذه النسخة' : ''}${removed ? ` — وحُذفت ${removed} نسخة قديمة فائضة عن حد (${cfg.retentionCount})` : ''}`;
+    cfg.lastBackupEncrypted = !!autoPassword;
+    if (plainBackup && plainBackupNotice) cfg.plainBackupNoticeShownAt = now.toISOString();
+    cfg.lastBackupStatus = `✓ نجح التصدير${safeModeDbSource ? ' (وضع آمن — مصدر النسخة قاعدة البيانات نفسها لا الشاشة)' : ''}: آخر نسخة تلقائية ناجحة بتاريخ ${cfg.lastBackupDate}${autoPassword ? ' (مشفرة)' : ' (كاملة غير مشفرة)'}${folderCreated ? ' — أُنشئ مجلد النسخ في هذه النسخة' : ''}${removed ? ` — وحُذفت ${removed} نسخة قديمة فائضة عن حد (${cfg.retentionCount})` : ''}`;
     const savedCfg = saveConfig(cfg, userDataDir);
     return {
       ran: true,
@@ -591,6 +655,9 @@ async function runAutoBackupNow(ctx, options = {}) {
       fileSize: res.fileSize,
       removed,
       manifest: res.manifest,
+      encrypted: !!autoPassword,
+      ...(safeModeDbSource ? { safeModeDbSource: true } : {}),
+      ...(plainBackupNotice ? { plainBackupNotice } : {}),
       config: savedCfg
     };
   } catch (err) {
@@ -610,7 +677,7 @@ async function maybeRunAutoBackupAsync(ctx, options = {}) {
   if (!isBackupDue(cfg, now)) {
     return { ran: false, due: false, config: cfg };
   }
-  return runAutoBackupNow(ctx, { ...options, now, manualTrigger: false });
+  return runAutoBackupNow(ctx, { ...options, now, manualTrigger: false, scheduled: true });
 }
 
 function sleepMs(ms) {

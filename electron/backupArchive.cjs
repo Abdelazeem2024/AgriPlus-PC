@@ -644,24 +644,38 @@ function trustedAllowanceForFile(userDataDir, filePath, buffer) {
  */
 function buildSanitizedPreferences(uiPreferences, backupConfig, opts = {}) {
   const includeSecrets = opts.includeSecrets === true;
+  // منقّح للمشاركة: كل نص حر معروف (backupPath/lastError/حالة/فئات/معرّفات)
+  // يمرّ بحجب العناوين السرية نفسه في db.cjs — مسار أو خطأ قد يحمل
+  // «password: …» متعدد الكلمات. الكامل/الداخلي حرفي كما هو.
+  const redactFreeText = (v) => {
+    const text = String(v == null ? '' : v);
+    if (opts.sanitizedShare !== true || !text) return text;
+    try {
+      return require('./db.cjs').redactSanitizedAuditDetails(text);
+    } catch {
+      // فشل تحميل المنقّح: إغلاق كامل، لا بديل أضعف يسرّب جذورًا
+      // عربية/فواصل لا يعرفها (رمز؛ … / pwd, …) في نسخة المشاركة.
+      return '[محذوف]';
+    }
+  };
   const safeBackupCfg = backupConfig ? {
     enabled: !!backupConfig.enabled,
-    frequency: backupConfig.frequency || 'daily',
-    scheduledTime: backupConfig.scheduledTime || 'upon_open',
+    frequency: redactFreeText(backupConfig.frequency || 'daily'),
+    scheduledTime: redactFreeText(backupConfig.scheduledTime || 'upon_open'),
     retentionCount: backupConfig.retentionCount || 15,
     backupBeforeRestore: backupConfig.backupBeforeRestore !== false,
     backupBeforeMigrate: backupConfig.backupBeforeMigrate !== false,
-    backupPath: backupConfig.backupPath || '',
+    backupPath: redactFreeText(backupConfig.backupPath || ''),
     encryptAutoBackup: !!backupConfig.encryptAutoBackup,
     ...(includeSecrets && backupConfig.autoBackupPasswordEnc
       ? { autoBackupPasswordEnc: String(backupConfig.autoBackupPasswordEnc) }
       : {}),
-    lastBackupDate: backupConfig.lastBackupDate || '',
-    lastBackupAt: backupConfig.lastBackupAt || '',
-    lastBackupFile: backupConfig.lastBackupFile || '',
+    lastBackupDate: redactFreeText(backupConfig.lastBackupDate || ''),
+    lastBackupAt: redactFreeText(backupConfig.lastBackupAt || ''),
+    lastBackupFile: redactFreeText(backupConfig.lastBackupFile || ''),
     lastBackupOk: typeof backupConfig.lastBackupOk === 'boolean' ? backupConfig.lastBackupOk : null,
-    lastBackupStatus: backupConfig.lastBackupStatus || '',
-    lastError: backupConfig.lastError || ''
+    lastBackupStatus: redactFreeText(backupConfig.lastBackupStatus || ''),
+    lastError: redactFreeText(backupConfig.lastError || '')
   } : undefined;
 
   const inviteCode = opts.sanitizedShare === true ? undefined : typeof uiPreferences?.inviteCode === 'string'
@@ -671,7 +685,7 @@ function buildSanitizedPreferences(uiPreferences, backupConfig, opts = {}) {
   // A9: فئات المصروفات المخصصة وحالة الإشعارات جزء من «كل شيء» — كانت
   // تعيش في localStorage بس، فالنسخة الكاملة ما كانتش كاملة.
   const cleanStrings = (v, max, cap) => Array.isArray(v)
-    ? Array.from(new Set(v.map((x) => String(x || '').trim()).filter(Boolean).map((x) => x.slice(0, cap)))).slice(-max)
+    ? Array.from(new Set(v.map((x) => redactFreeText(String(x || '').trim())).filter(Boolean).map((x) => x.slice(0, cap)))).slice(-max)
     : undefined;
   // B4: حد واحد في كل سطح (واجهة/كاش/أرشيف/استعادة): ٥٠٠ عنصر، ١٢٠ حرف.
   const expenseCustomCategories = cleanStrings(uiPreferences?.expenseCustomCategories, 500, 120);
@@ -679,8 +693,10 @@ function buildSanitizedPreferences(uiPreferences, backupConfig, opts = {}) {
   const seenNotificationIds = cleanStrings(uiPreferences?.seenNotificationIds, 500, 120);
 
   return {
-    darkMode: uiPreferences?.darkMode !== undefined ? !!uiPreferences.darkMode : true,
-    darkDefaultFlag: uiPreferences?.darkDefaultFlag || '1',
+    // منخفض ٣٩: غياب الاختيار الصريح = متابعة الجهاز؛ لا يُخترع داكن
+    // افتراضي في النسخة فيثبّت سمة جهاز الإنشاء على جهاز الاستعادة.
+    ...(typeof uiPreferences?.darkMode === 'boolean' ? { darkMode: uiPreferences.darkMode } : {}),
+    darkDefaultFlag: redactFreeText(uiPreferences?.darkDefaultFlag || '1'),
     ...(inviteCode ? { inviteCode } : {}),
     ...(expenseCustomCategories ? { expenseCustomCategories } : {}),
     ...(readNotificationIds ? { readNotificationIds } : {}),
@@ -1291,6 +1307,7 @@ async function createBackupArchive(ctx, options = {}) {
     let sourceStats;
     let logoDataUrl = '';
     let repLinkReport = null;
+    let sanitizedDropped = null;
     // D3 (قرار مالك): وضعان مسمّيان — اليدوي «نسخة كاملة مشفرة تشمل كل شيء» بلا أي
     // نزع، والداخلي (تلقائي/أمان قبل استعادة أو مسح أو إقرار ختم) كامل البيانات
     // والتكاليف لكن **منزوع الأسرار**: لا كود تفعيل ولا هاش كلمة سر أرباح ولا
@@ -1304,7 +1321,7 @@ async function createBackupArchive(ctx, options = {}) {
       repLinkReport = dbMod.clearOrphanRepresentativeLinks(snapDb);
       if (sanitizedArchive) {
         // H1: تنقية صنفية واحدة من db.cjs (كل جدول/عمود/JSON/sync/meta/license)
-        dbMod.sanitizeSnapshotDatabase(snapDb);
+        sanitizedDropped = dbMod.sanitizeSnapshotDatabase(snapDb)?.sanitizedDropped || null;
       }
       sourceStats = dbMod.inspectDatabaseIntegrityAndStats(snapDb);
       logoDataUrl = snapDb.prepare('SELECT logo FROM settings WHERE id = 1').get()?.logo || '';
@@ -1378,7 +1395,9 @@ async function createBackupArchive(ctx, options = {}) {
       isAuto: !!isAuto,
       appVersion,
       schemaVersion: sourceStats.schemaVersion,
-      companyName: sourceStats.companyName || '',
+      companyName: sanitizedArchive && dbMod.redactSanitizedAuditDetails
+        ? dbMod.redactSanitizedAuditDetails(sourceStats.companyName || '')
+        : (sourceStats.companyName || ''),
       encrypted: !!password,
       // D3: الوضع مسمّى في البيان نفسه، لا يُستنتج من اسم الملف.
       exportMode,
@@ -1394,6 +1413,7 @@ async function createBackupArchive(ctx, options = {}) {
       financialSummary: sanitizedArchive
         ? { ...sourceStats.financialSummary, totalStockReceiptsValue: null, stockReceiptsValueNote: 'منزوع في النسخة المنقّحة' }
         : sourceStats.financialSummary,
+      ...(sanitizedDropped ? { sanitizedDropped } : {}),
       hasLogo: sourceStats.hasLogo,
       attachments: attachmentsList,
       files: filesManifest,
@@ -1471,7 +1491,7 @@ async function createBackupArchive(ctx, options = {}) {
     rememberOwnArchive(ctx.userDataDir, destFilePath);
 
     const fileStat = fs.statSync(destFilePath);
-    onProgress({ step: 'done', progress: 100, message: 'تم إنشاء النسخة الاحتياطية والتحقق منها بنجاح' });
+    onProgress({ step: 'done', progress: 100, message: '✓ نجح التصدير: اتعملت النسخة الاحتياطية واتحقق منها' });
 
     // tip25: التحذيرات تُكتب في سجل النسخة نفسها (ملف صغير جنبها) — النسخة التلقائية بتمشي على
     // نفس الدالة وما فيش حد يقرأ نتيجتها، فالمحل عمره ما كان هيعرف إن رابطاً اتفضّى فيها.
@@ -1494,7 +1514,10 @@ async function createBackupArchive(ctx, options = {}) {
       // هل النسخة مشفّرة؟ المتصل يحتاج أن يعرف ليقول للمحل ماذا يحتاج لفتحها.
       encrypted: !!(password && String(password).length),
       // ما فُضّي في اللقطة: يُقال للمحل مع نتيجة النسخ، مش يُسكت عنه
-      warnings: dbMod.restoreLinkWarnings(repLinkReport)
+      warnings: (sanitizedDropped
+        ? [`النسخة المنقّحة أسقطت ${sanitizedDropped.unknownCount} حقلًا مجهولًا/مستقبليًا (${sanitizedDropped.unknownNames.slice(0, 12).join('، ')}${sanitizedDropped.unknownNames.length > 12 ? '…' : ''}) — أسماء فقط بلا قيم، والنسخة الكاملة تحتفظ بها حرفيًا.`]
+        : [])
+        .concat(dbMod.restoreLinkWarnings(repLinkReport))
         .concat(relationsUnmeasuredWarning(sourceStats) ? [relationsUnmeasuredWarning(sourceStats)] : [])
         .concat(orphanRowsWarning(sourceStats) ? [orphanRowsWarning(sourceStats)] : []),
       manifest: fullManifest
@@ -2943,7 +2966,7 @@ async function restoreBackupArchive(ctx, options = {}) {
         if (diff > 0) removedByTable[table] = diff;
       }
 
-      onProgress({ step: 'done', progress: 100, message: 'تمت الاستعادة والتحقق الكامل بنجاح!' });
+      onProgress({ step: 'done', progress: 100, message: '✓ نجح الاستيراد: تمت الاستعادة والتحقق الكامل' });
       return {
         success: true,
         // AG-P1-س2: المتصل يحتاج أن يعرف أن النسخة كانت مشفّرة (نفس ما يرجّعه create).
