@@ -4,7 +4,8 @@ import { useParams, Link } from 'react-router-dom';
 import { ArrowRight, Printer, FileDown } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { formatCurrency, formatDate, shopCurrency, todayLocalDate } from '../lib/utils';
-import { printRtlReport, exportReportPdf } from '../lib/pdf';
+import { printRtlReport, exportReportPdf, shareReportPdfWhatsapp } from '../lib/pdf';
+import { useWriteForm } from '../lib/useWriteForm';
 import { appAlert } from '../lib/dialogs';
 import { moneyMarkNodes } from '../components/MoneyMarkList';
 import { allMoneyMarks } from '../lib/moneyMarks';
@@ -15,6 +16,7 @@ import { toAmount } from '../lib/amounts';
 type Mode = 'summary' | 'detailed';
 
 export default function CustomerStatement() {
+  const submitWrite = useWriteForm();
   const { id } = useParams();
   const { data, resolveMoneyMark } = useApp();
   const [mode, setMode] = useState<Mode>('summary');
@@ -351,16 +353,13 @@ export default function CustomerStatement() {
     };
   };
 
-  const handlePrint = () => {
-    printRtlReport(buildReportOptions());
-  };
-
-  const handleExportPdf = async () => {
-    const res = await exportReportPdf(buildReportOptions(), `كشف-حساب-${customer.name}-${todayLocalDate()}.pdf`);
-    if (!res.success && !res.canceled) {
-      appAlert('تعذّر تصدير الملف: ' + (res.message || 'خطأ غير معروف'));
-    }
-  };
+  const handlePrint = () => submitWrite('statementPrint', async () => { await printRtlReport(buildReportOptions()); });
+  const handleExportPdf = () => submitWrite('statementPdf', async () => {
+    await exportReportPdf(buildReportOptions(), `كشف-حساب-${customer.name}-${todayLocalDate()}.pdf`);
+  });
+  const handleWhatsapp = () => submitWrite('statementWhatsapp', async () => {
+    await shareReportPdfWhatsapp(buildReportOptions(), `كشف-حساب-${customer.name}-${todayLocalDate()}.pdf`, customer.phone);
+  });
 
   return (
     <div className="space-y-6">
@@ -434,6 +433,9 @@ export default function CustomerStatement() {
           </button>
           <button onClick={handleExportPdf} className="flex items-center gap-2 bg-accent-bg text-white px-4 py-2 rounded-xl text-sm hover:bg-emerald-600">
             <FileDown className="w-4 h-4" /> تصدير PDF
+          </button>
+          <button onClick={handleWhatsapp} className="flex items-center gap-2 bg-emerald-600 text-white px-4 py-2 rounded-xl text-sm hover:bg-emerald-700">
+            واتساب
           </button>
         </div>
       </div>

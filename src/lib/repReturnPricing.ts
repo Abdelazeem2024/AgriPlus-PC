@@ -1,5 +1,5 @@
 import type { InventoryLayer } from '../types';
-import { consumeFifoLayers } from './accounting';
+import { consumeFifoLayers, isOpeningDocApproved } from './accounting';
 import { roundRateValue } from './amounts';
 
 export type RepReturnPreviewLine = {
@@ -19,7 +19,7 @@ export function repKnownLayers(data: any, repId: string, date: string): any[] {
       for (const it of rec.items || []) allowed.add(String(rec.id)+'|'+String(it.productId));
   }
   for (const doc of data?.openingInventoryDocs || []) {
-    if (doc.status === 'approved' && String(doc.date || doc.openingDate || '').slice(0,10) <= cutoff)
+    if (isOpeningDocApproved(doc) && String(doc.date || doc.openingDate || '').slice(0,10) <= cutoff)
       for (const it of doc.items || []) if (String(it.representativeId || '') === String(repId)) {
         allowed.add(String(doc.id)+'|'+String(it.productId)); allowed.add('opening:'+String(doc.id)+'|'+String(it.productId));
       }

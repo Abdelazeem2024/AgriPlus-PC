@@ -180,7 +180,7 @@ export default function RepPayments() {
             <NumberInput min={0} showStored value={amount} onChange={setAmount} onRawText={setAmountRaw}
               fieldLabel="مبلغ الدفعة" placeholder="المبلغ"
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary tabular-nums" />
-            <input type="date" value={date} onChange={e => setDate(e.target.value)}
+            <input type="date" lang="ar-EG" value={date} onChange={e => setDate(e.target.value)}
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
             <textarea value={notes} onChange={e => setNotes(e.target.value)} placeholder="ملاحظات" rows={2}
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />

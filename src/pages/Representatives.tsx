@@ -157,7 +157,7 @@ export default function Representatives() {
                 className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary mt-1" />
             </label>
             <label className="text-sm block">تاريخ السريان
-              <input type="date" value={form.openingBalanceDate} onChange={e => setForm({ ...form, openingBalanceDate: e.target.value })}
+              <input type="date" lang="ar-EG" value={form.openingBalanceDate} onChange={e => setForm({ ...form, openingBalanceDate: e.target.value })}
                 className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none mt-1" />
             </label>
             <div className="flex gap-3">

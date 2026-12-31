@@ -29,7 +29,7 @@ interface Pairing { code: string; expiresAt: string; qrDataUrl: string; url: str
 
 const FIELD_LABEL: Record<string, string> = {
   name: 'الاسم', unit: 'الوحدة', salePrice: 'سعر البيع', purchasePrice: 'سعر الشراء',
-  minStock: 'حد الطلب', notes: 'ملاحظات', phone: 'التليفون', address: 'العنوان', region: 'المنطقة'
+  minStock: 'حد الطلب', currentStock: 'رصيد المخزون (لم يُطبَّق من الهاتف)', notes: 'ملاحظات', phone: 'التليفون', address: 'العنوان', region: 'المنطقة'
 };
 
 export default function Sync() {

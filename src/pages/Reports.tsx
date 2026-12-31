@@ -10,6 +10,7 @@ import { Download, FileSpreadsheet, FileText, Calendar, X, History, ShieldCheck,
 import { exportToJSONAsync, exportJsonFileAsync, flushToSqlite } from '../db/storage';
 import { collectUiPreferences } from '../lib/uiPreferencesSync';
 import { appAlert, appConfirm } from '../lib/dialogs';
+import { requireFlushedBefore } from '../lib/flushGate';
 import MoneyMarksPanel from '../components/MoneyMarksPanel';
 import { useProfitUnlock } from '../components/ProfitGate';
 import { repIdFromLine } from '../lib/representativeAudit';
@@ -19,6 +20,7 @@ import { buildCostSheet } from '../lib/booksSheet';
 import { isInvertedPeriod, INVERTED_PERIOD_MESSAGE } from '../lib/periodRange';
 import { liveReturns } from '../lib/returnCancel';
 import { exportExcel } from '../lib/excelExport';
+import { customerDebtsReport, collectionsReport, customerReturnsReport, representativeBalancesReport, type ReportTable } from '../lib/reportRows';
 
 async function exportPdf(
   title: string,
@@ -54,6 +56,21 @@ async function exportPdf(
     currency: extra?.currency,
     subtitle: extra?.subtitle
   });
+}
+
+// متوسط ٢٠/٢١: طباعة وواتساب لأي جدول تقرير من نفس صفوفه.
+async function printTable(title: string, headers: string[], rows: (string | number)[][],
+  company: { name?: string; phone?: string; address?: string; logo?: string }, notes?: string[], subtitle?: string) {
+  const { printRtlReport } = await import('../lib/pdf');
+  await printRtlReport({ title, headers, rows, companyName: company.name, companyPhone: company.phone,
+    companyAddress: company.address, companyLogo: company.logo, notes, subtitle });
+}
+async function shareTableWhatsapp(title: string, headers: string[], rows: (string | number)[][],
+  fileName: string, company: { name?: string; phone?: string; address?: string; logo?: string },
+  notes?: string[], subtitle?: string) {
+  const { shareReportPdfWhatsapp } = await import('../lib/pdf');
+  await shareReportPdfWhatsapp({ title, headers, rows, companyName: company.name, companyPhone: company.phone,
+    companyAddress: company.address, companyLogo: company.logo, notes, subtitle }, fileName);
 }
 
 export default function Reports() {
@@ -464,10 +481,10 @@ export default function Reports() {
     setCostSheetPassword('');
     printCostSheet();
   };
-  const printCostSheet = () => exportPdf(costSheet.title, costSheet.headers,
+  const printCostSheet = () => submitWrite('oldReportPdf:costSheet', async () => { await exportPdf(costSheet.title, costSheet.headers,
     costSheet.rows,
     '', companyName, companyPhone, companyAddress, companyLogo,
-    costSheet.scope);
+    costSheet.scope); });
 
   // AG-P2 (tip24): إجماليات الصفحة تمرّ على قارئ واحد — السجل غير المقروء يُستبعد ويُعدّ ويُسمّى،
   // بدل reduce خام يحوّل الإجمالي إلى «ليس رقمًا» أو يلزق نصاً في رقم.
@@ -516,22 +533,21 @@ export default function Reports() {
   const totalRepReturns = repReturnValues.reduce((s: number, v) => s + (typeof v === 'number' ? v : 0), 0);
   const unknownRepReturns = repReturnValues.filter(v => typeof v !== 'number').length;
 
-  // «نسخ احتياطي JSON» مش نسخة احتياطية (مقاس): التصدير بيشيل `costAtSale` (حكم ١٢ ديسمبر —
-  // تكلفة الشراء ما تخرجش في ملف بيتنقل بين الناس)، فاستعادة الملف بتضيّع التكلفة والربح يطلع غلط.
-  // النسخة الكاملة هي `.agpbackup`. الاسم والتنبيه بيقولوا الحقيقة بدل ما يخدعوا.
-  const handleExportJSON = async () => {
+  // تصدير JSON هنا كامل حرفي غير مشفر (يشمل التكاليف والأسرار) — الاسم
+  // والتنبيه يقولان ذلك صراحة، لا «بدون تكاليف» كما كان مكتوبًا كذبًا.
+  const handleExportJSONInner = async () => {
     const go = appConfirm(
       'تحذير: ملف JSON كامل غير مشفر يشمل كل شيء — التكاليف والأرباح وكود التفعيل وكلمة سر البرنامج وتوكنات الربط. أي حد ياخد الملف يقدر يقرأها. متأكد؟'
     );
     if (!go) return;
     const defaultName = `agri-plus-full-${todayLocalDate()}.json`;
-    const flushRes = await flushToSqlite();
-    if (!flushRes.success) { appAlert('تعذّر مزامنة البيانات قبل التصدير: ' + (flushRes.error || '')); return; }
+    const gate = await requireFlushedBefore('التصدير', flushToSqlite);
+    if (!gate.ok) { appAlert(gate.message); return; }
     const fileRes = await exportJsonFileAsync('full', collectUiPreferences(darkMode), defaultName);
     if (fileRes) {
       if (fileRes.canceled) return;
       if (!fileRes.success) { appAlert('فشل تصدير JSON: ' + (fileRes.error || 'سبب غير معروف')); return; }
-      appAlert(`تم تصدير ملف JSON الكامل ✓\nالمسار: ${fileRes.filePath}\nفواتير: ${fileRes.sectionCounts?.invoices || 0}`);
+      appAlert(`✓ نجح التصدير: ملف JSON الكامل غير المشفر (يشمل التكاليف) ونجح فحص بصمات أقسامه بعد إعادة قراءته\nالمسار: ${fileRes.filePath}\nفواتير: ${fileRes.sectionCounts?.invoices || 0}`);
       return;
     }
     if ((data.invoices?.length || 0) > 20000) {
@@ -547,6 +563,8 @@ export default function Reports() {
     a.click();
     URL.revokeObjectURL(url);
   };
+
+  const handleExportJSON = () => submitWrite('reportExportJSON', async () => { await handleExportJSONInner(); });
 
   // AG-P2 (tip24): خانات الفلوس على الورق بتمرّ على نفس قارئ الشاشة — النص غير المقروء يظهر
   // «150-200» بين علامتين بدل ما يتطبع كأنه رقم، وبلوك الملاحظات بيقول المستبعد.
@@ -596,8 +614,8 @@ export default function Reports() {
     return notes;
   })();
 
-  const exportSalesExcel = () => {
-    exportExcel(
+  const exportSalesExcelInner = async () => {
+    await exportExcel(
       [['رقم الفاتورة', 'العميل', 'التاريخ', 'المجموع', 'الخصم', 'الصافي'], ...salesExcelRows,
         // ١١ ديسمبر: SUM في الإكسل بتتخطى النص **بصامت**، فمحاسب عنده فاتورة مستبعدة هيجمع
       // ويطلع إجمالي ناقص بلا كلمة. سطور الاستبعاد بتنزل في آخر الورقة — جزء من الإصلاح مش تحسين.
@@ -608,8 +626,8 @@ export default function Reports() {
     );
   };
 
-  const exportSalesPdf = () => {
-    exportPdf(
+  const exportSalesPdfInner = async () => {
+    await exportPdf(
       'تقرير المبيعات',
       ['رقم الفاتورة', 'العميل', 'التاريخ', 'المجموع', 'الخصم', 'الصافي'],
       salesRows,
@@ -634,8 +652,8 @@ export default function Reports() {
   );
 
   const maskedStockRows = () => profitVisible ? stockReport.rows : stockReport.rows.map(r => r.map((v, ci) => [4, 8, 11].includes(ci) ? 'مقفول' : v));
-  const exportStockExcel = () => {
-    exportExcel(
+  const exportStockExcelInner = async () => {
+    await exportExcel(
       [stockReport.headers, ...maskedStockRows()],
       'المخزون',
       `تقرير-المخزون-${todayLocalDate()}.xlsx`,
@@ -644,11 +662,11 @@ export default function Reports() {
   };
 
   // P6: المخزون PDF أفقي (12 عمود) بعرض أعمدة موصول، والفلوس بعملة المحل على الورق.
-  const exportStockPdf = () => {
+  const exportStockPdfInner = async () => {
     const moneyCols = new Set([4, 5, 8, 11]);
     const rows = maskedStockRows().map(r => r.map((v, ci) =>
       moneyCols.has(ci) && typeof v === 'number' ? formatCurrency(v, currency) : v));
-    exportPdf(
+    await exportPdf(
       'تقرير المخزون',
       stockReport.headers,
       rows,
@@ -708,10 +726,10 @@ export default function Reports() {
     ]);
   };
 
-  const exportMovementsExcel = async () => {
+  const exportMovementsExcelInner = async () => {
     let allRows: (string | number)[][];
     try { allRows = await loadAllMovementsRowsForExport(); } catch { return; }
-    exportExcel(
+    await exportExcel(
       [['التاريخ', 'الصنف', 'النوع', 'الكمية', 'المرجع', 'ملاحظات'],
        ...allRows.map(r => [String(r[0] || '').slice(0, 10), ...r.slice(1)])],
       'حركة المخزون',
@@ -720,7 +738,7 @@ export default function Reports() {
     );
   };
 
-  const exportMovementsPdf = async () => {
+  const exportMovementsPdfInner = async () => {
     let allRows: (string | number)[][];
     try { allRows = await loadAllMovementsRowsForExport(); } catch { return; }
     await exportPdf(
@@ -745,9 +763,9 @@ export default function Reports() {
   ]);
 
   const expenseRows = () => expensesInPeriod(data.expenses || [], fromDate || undefined, toDate || undefined);
-  const exportExpensesExcel = () => {
+  const exportExpensesExcelInner = async () => {
     const rows = expenseRows();
-    exportExcel(
+    await exportExcel(
       [['التاريخ', 'الفئة', 'المبلغ', 'المندوب', 'ملاحظات'],
        ...rows.map(e => {
          const read = readMoney(e.amount);
@@ -763,7 +781,7 @@ export default function Reports() {
   };
 
   // P6: المصروفات PDF كمان، بتاريخ منسق وفلوس بعملة المحل وإجماليات ما تنقسمش.
-  const exportExpensesPdf = () => {
+  const exportExpensesPdfInner = async () => {
     const rows = expenseRows();
     const paperRows: (string | number)[][] = rows.map(e => [
       formatDate(String(e.date || '')), e.category, moneyCellText(e.amount, currency),
@@ -772,7 +790,7 @@ export default function Reports() {
     const totalsStartIndex = paperRows.length;
     paperRows.push(['', 'الإجمالي', formatCurrency(periodExpenses.total, currency), '', '']);
     if (profitVisible) paperRows.push(['', 'صافي الربح بعد المصروفات', formatCurrency(periodProfitSummary.netProfit, currency), '', '']);
-    exportPdf(
+    await exportPdf(
       'تقرير المصروفات',
       ['التاريخ', 'الفئة', 'المبلغ', 'المندوب', 'ملاحظات'],
       paperRows,
@@ -784,8 +802,8 @@ export default function Reports() {
         totalsStartIndex, totalsRowIndex: paperRows.length - 1 }
     );
   };
-  const exportRepReturnsExcel = () => {
-    exportExcel(
+  const exportRepReturnsExcelInner = async () => {
+    await exportExcel(
       [['التاريخ', 'المندوب', 'الأصناف', 'القيمة', 'ملاحظات'], ...repReturnsExcelRows],
       'مرتجعات المندوبين',
       `مرتجعات-المندوبين-${todayLocalDate()}.xlsx`,
@@ -804,8 +822,8 @@ export default function Reports() {
   const settlementExclusionNotes = settlementsScope.excludedRecords > 0
     ? [`${settlementsScope.excludedRecords} تسوية عميل مبلغها غير مقروء — مستبعدة من الإجمالي وموسومة في الصف، ولم تُحسب صفراً.`]
     : [];
-  const exportSettlementsExcel = () => {
-    exportExcel(
+  const exportSettlementsExcelInner = async () => {
+    await exportExcel(
       [['التاريخ', 'العميل', 'مبلغ التسوية', 'ملاحظات'], ...settlementRows,
        ['', 'الإجمالي', totalSettlements, 'خصم من المديونية — ليست تحصيلاً نقدياً'],
        ...(settlementExclusionNotes.length ? [[], ...settlementExclusionNotes.map(n => [n])] : [])],
@@ -813,14 +831,14 @@ export default function Reports() {
       { currency, moneyColumns: [2] }
     );
   };
-  const exportSettlementsPdf = () => {
+  const exportSettlementsPdfInner = async () => {
     const paperRows: (string | number)[][] = settlementRows.map(r => [
       formatDate(String(r[0] || '')), r[1],
       typeof r[2] === 'number' ? formatCurrency(r[2], currency) : r[2], r[3]
     ]);
     const totalsStartIndex = paperRows.length;
     paperRows.push(['', 'الإجمالي', formatCurrency(totalSettlements, currency), 'خصم من المديونية — ليست تحصيلاً نقدياً']);
-    exportPdf(
+    await exportPdf(
       'تقرير تسويات العملاء',
       ['التاريخ', 'العميل', 'مبلغ التسوية', 'ملاحظات'],
       paperRows,
@@ -832,12 +850,12 @@ export default function Reports() {
         totalsStartIndex, totalsRowIndex: paperRows.length - 1 }
     );
   };
-  const exportRepReturnsPdf = () => {
+  const exportRepReturnsPdfInner = async () => {
     const paperRows = repReturnsExcelRows.map(r => [
       formatDate(String(r[0] || '')), r[1], r[2],
       typeof r[3] === 'number' ? formatCurrency(r[3], currency) : r[3], r[4]
     ]);
-    exportPdf(
+    await exportPdf(
       'تقرير مرتجعات المندوبين',
       ['التاريخ', 'المندوب', 'الأصناف', 'القيمة', 'ملاحظات'],
       paperRows,
@@ -851,6 +869,67 @@ export default function Reports() {
     );
   };
 
+  // ضغط متكرر: كل أزرار Excel/PDF القديمة ببوابة واحدة لكل تقرير —
+  // الضغطة الثانية أثناء الحفظ/الحوار لا تفتح تصديرًا ثانيًا.
+  const exportSalesExcel = () => submitWrite('oldReportExcel:exportSalesExcel', async () => { await exportSalesExcelInner(); });
+  const exportSalesPdf = () => submitWrite('oldReportPdf:exportSalesPdf', async () => { await exportSalesPdfInner(); });
+  const exportStockExcel = () => submitWrite('oldReportExcel:exportStockExcel', async () => { await exportStockExcelInner(); });
+  const exportStockPdf = () => submitWrite('oldReportPdf:exportStockPdf', async () => { await exportStockPdfInner(); });
+  const exportMovementsExcel = () => submitWrite('oldReportExcel:exportMovementsExcel', async () => { await exportMovementsExcelInner(); });
+  const exportMovementsPdf = () => submitWrite('oldReportPdf:exportMovementsPdf', async () => { await exportMovementsPdfInner(); });
+  const exportExpensesExcel = () => submitWrite('oldReportExcel:exportExpensesExcel', async () => { await exportExpensesExcelInner(); });
+  const exportExpensesPdf = () => submitWrite('oldReportPdf:exportExpensesPdf', async () => { await exportExpensesPdfInner(); });
+  const exportRepReturnsExcel = () => submitWrite('oldReportExcel:exportRepReturnsExcel', async () => { await exportRepReturnsExcelInner(); });
+  const exportRepReturnsPdf = () => submitWrite('oldReportPdf:exportRepReturnsPdf', async () => { await exportRepReturnsPdfInner(); });
+  const exportSettlementsExcel = () => submitWrite('oldReportExcel:exportSettlementsExcel', async () => { await exportSettlementsExcelInner(); });
+  const exportSettlementsPdf = () => submitWrite('oldReportPdf:exportSettlementsPdf', async () => { await exportSettlementsPdfInner(); });
+
+  // متوسط ٢١: التقارير الأربعة الناقصة — Excel/PDF/طباعة/واتساب من صفوف واحدة.
+  const company = { name: companyName, phone: companyPhone, address: companyAddress, logo: companyLogo };
+  const extraReports: { def: ReportTable; file: string; moneyColumns: number[]; subtitle?: string }[] = [
+    { def: customerDebtsReport(data), file: `مديونيات-العملاء-${todayLocalDate()}`, moneyColumns: [2] },
+    { def: collectionsReport(data, fromDate || undefined, toDate || undefined), file: `تقرير-التحصيلات-${todayLocalDate()}`, moneyColumns: [3], subtitle: periodLabel },
+    { def: customerReturnsReport(data, fromDate || undefined, toDate || undefined), file: `مرتجعات-العملاء-${todayLocalDate()}`, moneyColumns: [3, 4], subtitle: periodLabel },
+    { def: representativeBalancesReport(data), file: `أرصدة-المندوبين-${todayLocalDate()}`, moneyColumns: [2, 3, 4, 5, 6] }
+  ];
+  const extraReportCard = ({ def, file, moneyColumns, subtitle }: typeof extraReports[number]) => (
+    <div key={def.title} className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
+      <h3 className="font-bold flex items-center gap-2"><FileText className="w-5 h-5 text-secondary" /> {def.title}</h3>
+      <p className="text-xs text-slate-500">{def.count} سجل — الإجمالي {formatCurrency(def.total)}</p>
+      {def.notes.map((n, i) => <p key={i} className="text-xs text-amber-700 dark:text-amber-400">{n}</p>)}
+      <div className="flex gap-2 flex-wrap">
+        <button onClick={() => submitWrite('reportExcel:' + def.title, async () => {
+          await exportExcel([def.headers, ...def.rows], def.title, `${file}.xlsx`, { currency, moneyColumns });
+        })} className="flex-1 flex items-center justify-center gap-1 bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 py-2 rounded-xl text-sm">
+          <FileSpreadsheet className="w-4 h-4" /> Excel
+        </button>
+        <button onClick={() => submitWrite('reportPdf:' + def.title, async () => {
+          await exportPdf(def.title, def.headers, def.rows, `${file}.pdf`, companyName, companyPhone,
+            companyAddress, companyLogo, def.notes.length ? def.notes : undefined, undefined,
+            { currency, subtitle, identityLine: `${def.title}${subtitle ? ' — ' + subtitle : ''}` });
+        })} className="flex-1 flex items-center justify-center gap-1 bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300 py-2 rounded-xl text-sm">PDF</button>
+        <button onClick={() => submitWrite('reportPrint:' + def.title, async () => {
+          await printTable(def.title, def.headers, def.rows, company, def.notes.length ? def.notes : undefined, subtitle);
+        })} className="flex-1 flex items-center justify-center gap-1 bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 py-2 rounded-xl text-sm">طباعة</button>
+        <button onClick={() => submitWrite('reportWhatsapp:' + def.title, async () => {
+          await shareTableWhatsapp(def.title, def.headers, def.rows, `${file}.pdf`, company,
+            def.notes.length ? def.notes : undefined, subtitle);
+        })} className="flex-1 flex items-center justify-center gap-1 bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200 py-2 rounded-xl text-sm">واتساب</button>
+      </div>
+    </div>
+  );
+
+  const printWhatsappRow = (key: string, title: string, headers: string[],
+    getRows: () => (string | number)[][] | Promise<(string | number)[][]>, file: string, notes?: string[]) => (
+    <div className="flex gap-2">
+      <button onClick={() => submitWrite('print:' + key, async () => {
+        await printTable(title, headers, await getRows(), company, notes, periodLabel);
+      })} className="flex-1 flex items-center justify-center gap-1 bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 py-2 rounded-xl text-sm">طباعة</button>
+      <button onClick={() => submitWrite('whatsapp:' + key, async () => {
+        await shareTableWhatsapp(title, headers, await getRows(), file, company, notes, periodLabel);
+      })} className="flex-1 flex items-center justify-center gap-1 bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200 py-2 rounded-xl text-sm">واتساب</button>
+    </div>
+  );
   return (
     <div className="space-y-6">
       {(data as any).invoiceItemsReady === false && <div className="rounded-xl border border-amber-200 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-sm">جاري تحميل بنود الفواتير — أرقام التكلفة والربح تكتمل بعد لحظات.</div>}
@@ -922,7 +1001,7 @@ export default function Reports() {
           
         </div>
         <button onClick={handleExportJSON} className="flex items-center gap-2 bg-slate-800 text-white px-4 py-2.5 rounded-xl text-sm hover:bg-slate-700">
-          <Download className="w-4 h-4" /> تصدير بيانات JSON (بدون تكاليف)
+          <Download className="w-4 h-4" /> تصدير JSON كامل غير مشفر (يشمل التكاليف)
         </button>
       </div>
 
@@ -933,12 +1012,12 @@ export default function Reports() {
         </span>
         <div className="flex items-center gap-2">
           <label className="text-xs text-slate-400">من</label>
-          <input type="date" value={fromDate} onChange={e => setFromDate(e.target.value)}
+          <input type="date" lang="ar-EG" value={fromDate} onChange={e => setFromDate(e.target.value)}
             className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-sm outline-none focus:ring-2 focus:ring-secondary" />
         </div>
         <div className="flex items-center gap-2">
           <label className="text-xs text-slate-400">إلى</label>
-          <input type="date" value={toDate} onChange={e => setToDate(e.target.value)}
+          <input type="date" lang="ar-EG" value={toDate} onChange={e => setToDate(e.target.value)}
             className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent text-sm outline-none focus:ring-2 focus:ring-secondary" />
         </div>
         {hasDateFilter && (
@@ -1006,6 +1085,7 @@ export default function Reports() {
               PDF
             </button>
           </div>
+          {printWhatsappRow('sales', 'تقرير المبيعات', ['رقم الفاتورة', 'العميل', 'التاريخ', 'المجموع', 'الخصم', 'الصافي'], () => salesRows, `تقرير-المبيعات-${todayLocalDate()}.pdf`, salesExclusionNotes)}
         </div>
 
         <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
@@ -1030,6 +1110,7 @@ export default function Reports() {
               PDF
             </button>
           </div>
+          {printWhatsappRow('expenses', 'تقرير المصروفات', ['التاريخ', 'الفئة', 'المبلغ', 'المندوب', 'ملاحظات'], () => expenseRows().map(e => [formatDate(String(e.date || '')), e.category, moneyCellText(e.amount, currency), e.representativeName || '', e.notes || '']), `تقرير-المصروفات-${todayLocalDate()}.pdf`)}
         </div>
 
         <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
@@ -1048,6 +1129,7 @@ export default function Reports() {
               PDF
             </button>
           </div>
+          {printWhatsappRow('stock', 'تقرير المخزون', stockReport.headers, () => maskedStockRows(), `تقرير-المخزون-${todayLocalDate()}.pdf`)}
         </div>
 
         <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
@@ -1065,6 +1147,7 @@ export default function Reports() {
               PDF
             </button>
           </div>
+          {printWhatsappRow('movements', 'كشف حركة المخزون', ['التاريخ', 'الصنف', 'النوع', 'الكمية', 'المرجع', 'ملاحظات'], async () => (await loadAllMovementsRowsForExport()).map(r => [formatDate(String(r[0] || '')), ...r.slice(1)]), `حركة-المخزون-${todayLocalDate()}.pdf`)}
           <button
             type="button"
             onClick={() => setActiveLogTab(prev => prev === 'movements' ? 'none' : 'movements')}
@@ -1089,8 +1172,10 @@ export default function Reports() {
               PDF
             </button>
           </div>
+          {printWhatsappRow('settlements', 'تقرير تسويات العملاء', ['التاريخ', 'العميل', 'مبلغ التسوية', 'ملاحظات'], () => settlementRows.map(r => [formatDate(String(r[0] || '')), r[1], typeof r[2] === 'number' ? formatCurrency(r[2], currency) : r[2], r[3]]), `تقرير-تسويات-العملاء-${todayLocalDate()}.pdf`, settlementExclusionNotes)}
         </div>
 
+        {extraReports.map(extraReportCard)}
         <div className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 space-y-3">
           <h3 className="font-bold flex items-center gap-2"><FileText className="w-5 h-5 text-orange-500" /> مرتجعات المندوبين</h3>
           <p className="text-xs text-slate-500">{filteredRepReturns.length} مرتجع</p>
@@ -1102,6 +1187,7 @@ export default function Reports() {
               PDF
             </button>
           </div>
+          {printWhatsappRow('repReturns', 'تقرير مرتجعات المندوبين', ['التاريخ', 'المندوب', 'الأصناف', 'القيمة', 'ملاحظات'], () => repReturnsExcelRows.map(r => [formatDate(String(r[0] || '')), r[1], r[2], typeof r[3] === 'number' ? formatCurrency(r[3], currency) : r[3], r[4]]), `مرتجعات-المندوبين-${todayLocalDate()}.pdf`)}
           <div className="rounded-xl border border-slate-200 dark:border-slate-600 p-3 space-y-1 text-xs" data-books-sheet="1">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <p className="font-semibold text-slate-700 dark:text-slate-200">{costSheet.title}</p>

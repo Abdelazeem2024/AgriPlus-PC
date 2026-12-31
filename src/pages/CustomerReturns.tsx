@@ -549,7 +549,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
                     العميل نفسه المسجلة؛ المجهول فقط بلا تاريخ بيع للعميل. */}
                 {!invoiceId && (
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1" data-return-unlinked-warning="1">
-                    بلا فاتورة: سعر الوحدة من آخر فاتورة بيع للعميل معروضًا للتأكيد أو التعديل، وبلا فاتورة سابقة القيمة اليدوية إجبارية. التكلفة من فواتير العميل المسجلة.
+                    بلا فاتورة: السعر من آخر فاتورة بيع للعميل — أكّده أو عدّله؛ بلا سابقة القيمة اليدوية إجبارية. التكلفة من فواتير العميل.
                   </p>
                 )}
               </div>
@@ -557,7 +557,7 @@ export default function CustomerReturns(props: { testSeam?: CustomerReturnsTestS
 
             <div>
               <label className="text-sm font-medium mb-1 block">التاريخ</label>
-              <input type="date" value={date} onChange={e => { setDate(e.target.value); setDateEdited(true); }}
+              <input type="date" lang="ar-EG" value={date} onChange={e => { setDate(e.target.value); setDateEdited(true); }}
                 className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
             </div>
 

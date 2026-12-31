@@ -39,7 +39,11 @@ export function readOpeningLineCost(item: any): OpeningLineCost {
   if (!read.ok) return { kind: 'invalid', raw: text, reason: read.reason };
   if (read.value === null || !Number.isFinite(read.value)) return { kind: 'invalid', raw: text };
   if (read.value < 0) return { kind: 'negative', raw: text };
-  if (read.value === 0) return flag === true ? { kind: 'zero', flagIgnored: true } : { kind: 'zero' };
+  if (read.value === 0) {
+    // متوسط ١٤: صفر صريح بدليله (هدية مؤكدة) تكلفة معروفة قيمتها صفر.
+    if (flag !== true && (item?.costKnownZero === true || flag === false)) return { kind: 'number', value: 0 };
+    return flag === true ? { kind: 'zero', flagIgnored: true } : { kind: 'zero' };
+  }
   // الوسم غلاب: رقم موجب + وسم = مجهول. الرقم بيتحفظ للرسالة بس، مش قيمة.
   if (flag === true) return { kind: 'unknown', storedValue: roundRateValue(read.value) };
   return { kind: 'number', value: roundRateValue(read.value) };

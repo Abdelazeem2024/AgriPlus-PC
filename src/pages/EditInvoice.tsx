@@ -254,7 +254,7 @@ export default function EditInvoice() {
           </div>
           <div>
             <label className="text-sm font-medium mb-1 block">التاريخ</label>
-            <input type="date" value={date} onChange={e => setDate(e.target.value)}
+            <input type="date" lang="ar-EG" value={date} onChange={e => setDate(e.target.value)}
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
           </div>
         </div>
@@ -359,7 +359,7 @@ export default function EditInvoice() {
               {/* PC-047: يوم الدفع خانة صريحة في التعديل كمان. */}
               <label className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
                 يوم الدفع:
-                <input type="date" value={paidDate} max={todayLocalDate()} onChange={(e) => setPaidDate(e.target.value)}
+                <input type="date" lang="ar-EG" value={paidDate} max={todayLocalDate()} onChange={(e) => setPaidDate(e.target.value)}
                   className="px-2 py-1 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none"
                   data-paid-date-input="1" />
               </label>
@@ -394,7 +394,7 @@ export default function EditInvoice() {
             {/* م6-أ: الرقم صح ومش مفهوم. التكلفة المحفوظة على السطر مش بتتغيّر بتعديل الكمية أو
                 السعر، فالربح بيتحرك بفرق السعر — والسطر ده بيقول كده للموظف بدل ما يسأل كل مرة. */}
             <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              تكلفة السطور محفوظة بسعر وقت البيع ومش بتتغيّر بتعديل الكمية أو السعر — الفرق في الصافي هو فرق سعر البيع، مش تكلفة جديدة.
+              التكلفة بسعر وقت البيع — ثابتة
             </div>
             {items.some((it: any) => it && (it.priceUnreadable === true || (typeof it.unitPrice === 'string' && !(Number(String(it.unitPrice).replace(/[^0-9.-]/g, '')) > 0)))) && (
               <div className="text-[11px] font-bold text-amber-700 dark:text-amber-300">إجمالي هذه الفاتورة غير معروف — فيها سطر بسعر غير مقروء</div>

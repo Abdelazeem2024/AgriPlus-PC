@@ -77,13 +77,13 @@ export default function Dashboard() {
     .sort((a, b) => Number(a.currentStock) - Number(b.currentStock));
 
   const cards = [
-    { label: 'العملاء', value: data.customers.length, icon: Users, color: 'bg-blue-500' },
-    { label: 'المندوبين', value: data.representatives.length, icon: UserCheck, color: 'bg-indigo-500' },
-    { label: 'الأصناف', value: data.products.length, icon: Package, color: 'bg-emerald-500' },
-    { label: 'إجمالي المبيعات', value: formatCurrency(totalSales), icon: TrendingUp, color: 'bg-green-600' },
-    { label: 'صافي التحصيلات', value: formatCurrency(totalCollections), icon: Wallet, color: 'bg-teal-500', note: [netCollectionsWarning(totalCollections), unreadableCollections(data.collections).count ? `${unreadableCollections(data.collections).count} تحصيل غير مقروء مستبعد — الإجمالي جزئي: ${unreadableCollections(data.collections).names.join(' · ')}` : ''].filter(Boolean).join(' ') || undefined },
-    { label: 'إجمالي المرتجعات', value: formatCurrency(totalReturns), icon: RotateCcw, color: 'bg-orange-500' },
-    { label: 'المصروفات', value: formatCurrency(expensesAll.total), icon: Wallet, color: 'bg-rose-500' }
+    { label: 'العملاء', to: '/customers', value: data.customers.length, icon: Users, color: 'bg-blue-500' },
+    { label: 'المندوبين', to: '/representatives', value: data.representatives.length, icon: UserCheck, color: 'bg-indigo-500' },
+    { label: 'الأصناف', to: '/products', value: data.products.length, icon: Package, color: 'bg-emerald-500' },
+    { label: 'إجمالي المبيعات', to: '/invoices', value: formatCurrency(totalSales), icon: TrendingUp, color: 'bg-green-600' },
+    { label: 'صافي التحصيلات', to: '/collections', value: formatCurrency(totalCollections), icon: Wallet, color: 'bg-teal-500', note: [netCollectionsWarning(totalCollections), unreadableCollections(data.collections).count ? `${unreadableCollections(data.collections).count} تحصيل غير مقروء مستبعد — الإجمالي جزئي: ${unreadableCollections(data.collections).names.join(' · ')}` : ''].filter(Boolean).join(' ') || undefined },
+    { label: 'إجمالي المرتجعات', to: '/customer-returns', value: formatCurrency(totalReturns), icon: RotateCcw, color: 'bg-orange-500' },
+    { label: 'المصروفات', to: '/expenses', value: formatCurrency(expensesAll.total), icon: Wallet, color: 'bg-rose-500' }
   ];
 
   // Band B: أحدث 5 بمسح واحد بلا نسخ/فرز كل الفواتير في كل عرض.
@@ -135,7 +135,7 @@ export default function Dashboard() {
           </div>
           <div>
             <p className="font-bold text-white">اسأل مساعد Agri Plus الذكي</p>
-            <p className="text-xs text-emerald-200/80 mt-0.5">أرباح، مديونيات، مخزون، مبيعات — بجملة عادية بالعربي</p>
+            
           </div>
         </div>
         <ArrowLeft className="relative w-5 h-5 text-emerald-200/60 group-hover:-translate-x-1 transition-transform shrink-0" />
@@ -162,7 +162,7 @@ export default function Dashboard() {
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         {cards.map((c, i) => (
-          <div key={i} className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 flex items-center gap-4">
+          <Link key={i} to={(c as any).to} data-dashboard-card={c.label} className="bg-surface rounded-2xl p-5 shadow-soft border border-slate-100 dark:border-slate-700 flex items-center gap-4 hover:shadow-md transition-shadow">
             <div className={`w-12 h-12 rounded-xl ${c.color} flex items-center justify-center text-white shrink-0`}>
               <c.icon className="w-6 h-6" />
             </div>
@@ -172,14 +172,14 @@ export default function Dashboard() {
               {/* قرار عبدالعظيم ١٤ ديسمبر: الصافي السالب بيظهر برسالته، مش مقصوص عند صفر. */}
               {(c as any).note && <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">{(c as any).note}</p>}
             </div>
-          </div>
+          </Link>
         ))}
       </div>
 
       {/* D2 (1.7.53): علم اختلاف الإجمالي على اللوحة — مبيعاتها على المخزَّن والفرق مسمّى. */}
       {(data as any).invoiceItemsReady === false && (
         <p className="text-xs text-amber-700 dark:text-amber-400" data-items-incomplete="dashboard">
-          بنود الفواتير تُحمَّل عند الحاجة — إجماليات اللوحة من رؤوس الفواتير، وفحص سطورها (وسوم/اختلافات) يكتمل في التقارير والأرباح.
+          بنود الفواتير تُحمَّل عند الحاجة
         </p>
       )}
       {(() => {

@@ -304,9 +304,9 @@ export default function NewInvoice() {
         </div>
 
         <div className="space-y-1">
-          <input type="date" value={date} onChange={e => { setDate(e.target.value); setDateEdited(true); }}
+          <input type="date" lang="ar-EG" value={date} onChange={e => { setDate(e.target.value); setDateEdited(true); }}
             className="w-full max-w-xs px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
-          {/* ١١ ديسمبر: صيغة `<input type="date">` من لوكال ويندوز مش من البرنامج — بـ`en-US`
+          {/* ١١ ديسمبر: صيغة `<input type="date" lang="ar-EG">` من لوكال ويندوز مش من البرنامج — بـ`en-US`
               بتظهر شهر/يوم وبـ`ar` يوم/شهر، فالمحل بيقرا يوم غلط وهو شايف رقم صح. السطر ده
               بيقول التاريخ بالحرف بنفس `formatDate` اللي الورق بيستخدمها، فالاثنين ما يتضاربوش. */}
           {/^\d{4}-\d{2}-\d{2}$/.test(date) && (
@@ -420,7 +420,7 @@ export default function NewInvoice() {
             {/* PC-047: يوم الدفع خانة صريحة — دفعة حصلت أمس/الشهر الماضي ما تتسجلش بتاريخ النهارده. */}
             <label className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
               يوم الدفع:
-              <input type="date" value={paidDate} max={todayLocalDate()} onChange={(e) => setPaidDate(e.target.value)}
+              <input type="date" lang="ar-EG" value={paidDate} max={todayLocalDate()} onChange={(e) => setPaidDate(e.target.value)}
                 className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none"
                 data-paid-date-input="1" />
             </label>

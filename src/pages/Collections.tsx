@@ -62,9 +62,22 @@ export default function Collections() {
     // ١٢ ديسمبر (قارئ B): تحصيل أكبر من المستحق ما بيتحفظش بصامت — بيتقال بالرقمين.
     // N1: سقف واحد وسؤال واحد — تأكيد تجاوز المستحق يغطي عدم الربط، لا سؤالان لنفس الحفظ.
     const overpay = collectionOverpayGate(Number(amountRead.value) || 0, getCustomerBalance(customer, data), data.settings.currency);
+    // عالٍ ١٠: متبقي الفاتورة المربوطة بعد تسوياتها — فاتورة 1000 عليها تسوية
+    // 400 متبقيها 600 لا 1000، وتحصيل أكبر منها يتسمّى ويتقسم (600 فاتورة +
+    // الزيادة على الحساب) بسؤال واحد مع تجاوز الرصيد لا سؤالين.
+    const linkedInvoice = invoiceId ? data.invoices.find(i => i.id === invoiceId) : null;
+    const linkedRemaining = linkedInvoice
+      ? invoiceRemaining(linkedInvoice, data.collections || [], data.returns || [], data.customerSettlements || []).remaining
+      : null;
+    const amountValue = Number(amountRead.value) || 0;
+    const linkedExcessNote = linkedInvoice && linkedRemaining !== null && amountValue > linkedRemaining + 0.005
+      ? `المبلغ ${formatCurrency(amountValue)} أكبر من متبقي الفاتورة ${linkedInvoice.number} (${formatCurrency(linkedRemaining)} بعد التسويات المربوطة بها). الزيادة ${formatCurrency(amountValue - linkedRemaining)} هتتسجل دفعة على الحساب، والفاتورة تتسجل بمتبقيها بس.\n`
+      : '';
     if (overpay) {
       if (overpay.kind === 'alert') { appAlert(overpay.message); return; }
-      if (!appConfirm((invoiceId ? '' : `التحصيل ده مش مربوط بفاتورة — هيتسجل دفعة على الحساب للعميل «${customer.name}».\n`) + overpay.message)) return;
+      if (!appConfirm(linkedExcessNote + (invoiceId ? '' : `التحصيل ده مش مربوط بفاتورة — هيتسجل دفعة على الحساب للعميل «${customer.name}».\n`) + overpay.message)) return;
+    } else if (linkedExcessNote) {
+      if (!appConfirm(linkedExcessNote + 'تحب تحفظ؟')) return;
     } else if (!invoiceId && !appConfirm(`التحصيل ده مش مربوط بفاتورة — هيتسجل دفعة على الحساب للعميل «${customer.name}». تحب تحفظ؟`)) return;
     // AG-P1-13: لا تُغلق النافذة ولا تُفرَّغ الحقول إلا بعد قبول الحفظ
     const ok = await write(() => addCollection({
@@ -162,7 +175,7 @@ export default function Collections() {
                   // بالكامل بتظهر وتتقبل الربط. الخيارات = اللي لسه عليه متبقي (نفس حساب الورق).
                   options={data.invoices
                     .filter(i => i.customerId === customerId)
-                    .map(i => ({ inv: i, remaining: invoiceRemaining(i, data.collections || [], data.returns || []).remaining }))
+                    .map(i => ({ inv: i, remaining: invoiceRemaining(i, data.collections || [], data.returns || [], data.customerSettlements || []).remaining }))
                     .filter(x => x.remaining > 0.005)
                     .map(x => ({ id: x.inv.id, label: x.inv.number, sub: `${formatCurrency(x.remaining)} متبقي` }))}
                   onQueryChange={() => setInvoiceId('')}
@@ -175,7 +188,7 @@ export default function Collections() {
             <NumberInput min={0} showStored value={amount} onChange={setAmount} onRawText={setAmountRaw}
               fieldLabel="مبلغ التحصيل" placeholder="المبلغ"
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary tabular-nums" />
-            <input type="date" value={date} onChange={e => setDate(e.target.value)}
+            <input type="date" lang="ar-EG" value={date} onChange={e => setDate(e.target.value)}
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
             <textarea value={notes} onChange={e => setNotes(e.target.value)} placeholder="ملاحظات" rows={2}
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />

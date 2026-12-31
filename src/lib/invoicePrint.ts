@@ -6,7 +6,9 @@ import { formatCurrency, formatMoney, formatDate, shopCurrency, todayLocalDate }
 import { getInvoiceUnreadablePriceLines, getCustomerBalance, collectCustomerUnreadableAmounts } from './accounting';
 import { readMoney } from './amounts';
 import { appAlert } from './dialogs';
+import { requireFlushedBefore } from './flushGate';
 import { buildReportHtml, type PrintReportOptions } from './pdf';
+import { whatsappShareUrl, whatsappAttachMessage, whatsappPhoneInvalid, WHATSAPP_PHONE_ERROR } from './whatsappShare';
 
 /**
  * المرحلة 4 · بند 14: ورقة فاتورة البيع.
@@ -631,7 +633,9 @@ export async function printInvoiceSheet(inv: Invoice, data: AppData): Promise<{ 
 }
 
 /** تصدير الورقة PDF: نفس قناة التصدير الموجودة (`export-html-to-pdf`). */
-export async function exportInvoiceSheetPdf(inv: Invoice, data: AppData): Promise<{ ok: boolean; message?: string }> {
+export async function exportInvoiceSheetPdf(inv: Invoice, data: AppData): Promise<{ ok: boolean; message?: string; path?: string; fileName?: string; verified?: boolean }> {
+  const gate = await requireFlushedBefore('التصدير');
+  if (!gate.ok) { appAlert(gate.message); return { ok: false, message: gate.message }; }
   const built = await buildInvoiceSheetHtml(inv, data, { forPrint: false });
   if (!built.ok || !built.html) {
     appAlert(built.message || 'ما ينفعش تتطبع الفاتورة دي.');
@@ -651,5 +655,25 @@ export async function exportInvoiceSheetPdf(inv: Invoice, data: AppData): Promis
     appAlert('تعذّر تصدير الملف: ' + (res.message || res.error || 'خطأ غير معروف'));
     return { ok: false, message: res.message || res.error };
   }
+  // متوسط ٢٢: ✓ بعد التحقق من الملف على القرص في العملية الرئيسية.
+  if (res?.verified && res?.path) {
+    appAlert(`✓ نجح التصدير: ${built.fileName}\nالمسار: ${res.path || ''}\nالحجم: ${res.fileSize || 0} بايت`);
+    return { ok: true, path: res.path, fileName: built.fileName, verified: true };
+  }
+  appAlert('لم ينجح التصدير: الملف لم يتحقق منه بنيويًا على القرص.');
+  return { ok: false, message: 'unverified report file' };
+}
+
+/** متوسط ٢٠: فاتورة واتساب — PDF مسمّى محفوظ ومتحقق منه، ثم واتساب برقم العميل للإرفاق. */
+export async function shareInvoiceWhatsapp(inv: Invoice, data: AppData): Promise<{ ok: boolean; message?: string }> {
+  const customer = (data.customers || []).find((c: any) => String(c.id) === String(inv.customerId));
+  if (whatsappPhoneInvalid(customer?.phone)) { appAlert(WHATSAPP_PHONE_ERROR); return { ok: false, message: WHATSAPP_PHONE_ERROR }; }
+  const res = await exportInvoiceSheetPdf(inv, data);
+  if (!res.ok || !res.verified || !res.path) return { ok: false, message: res.message || 'unverified report file' };
+  const url = whatsappShareUrl(customer?.phone, `فاتورة ${inv.number} — ملف PDF مرفق: ${res.fileName || ''}`);
+  const api = (window as any).electronAPI;
+  if (api?.openExternal) await api.openExternal(url);
+  else window.open(url, '_blank');
+  appAlert(whatsappAttachMessage(res.fileName || `فاتورة-${inv.number}.pdf`, res.path));
   return { ok: true };
 }

@@ -246,7 +246,7 @@ export default function Customers() {
                   بتأرّخ سطر «رصيد افتتاحي» في كشف الحساب. */}
               <div>
                 <label className="text-xs text-slate-500 block mb-1">تاريخ سريان الرصيد الافتتاحي</label>
-                <input type="date" value={form.openingBalanceDate || ''}
+                <input type="date" lang="ar-EG" value={form.openingBalanceDate || ''}
                   onChange={e => setForm({ ...form, openingBalanceDate: e.target.value })}
                   data-opening-balance-date="1"
                   className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary" />

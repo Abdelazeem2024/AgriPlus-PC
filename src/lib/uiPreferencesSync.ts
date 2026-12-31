@@ -22,9 +22,20 @@ function readList(key: string): string[] | undefined {
   } catch { return undefined; }
 }
 
-export function collectUiPreferences(darkMode: boolean): Record<string, unknown> {
+/** منخفض ٣٩: اختيار السمة الصريح وحده يُحفظ ويُزامن ويُنسخ. غياب
+ * `darkMode` من التخزين = متابعة الجهاز، فلا يخرج في أي حمولة كأنه
+ * اختيار مستخدم — وإلا ثبّتته الاستعادة على جهاز آخر. */
+export function explicitDarkModeChoice(): boolean | undefined {
+  try {
+    const v = localStorage.getItem('darkMode');
+    return v === null ? undefined : v === 'true';
+  } catch { return undefined; }
+}
+
+export function collectUiPreferences(_darkMode?: boolean): Record<string, unknown> {
+  const choice = explicitDarkModeChoice();
   return {
-    darkMode,
+    ...(choice !== undefined ? { darkMode: choice } : {}),
     darkDefaultFlag: localStorage.getItem('agri-dark-default-v175') || '1',
     inviteCode: localStorage.getItem('agp_reward_invite_code_v2') || undefined,
     expenseCustomCategories: readList('agri-expense-custom-categories'),
@@ -33,7 +44,7 @@ export function collectUiPreferences(darkMode: boolean): Record<string, unknown>
   };
 }
 
-export function syncUiPreferencesNow(darkMode: boolean): void {
+export function syncUiPreferencesNow(darkMode?: boolean): void {
   try {
     void (window as any).electronAPI?.syncUiPreferences?.(collectUiPreferences(darkMode));
   } catch { /* النسخ اليدوي يمرّر تفضيلاته مباشرة */ }

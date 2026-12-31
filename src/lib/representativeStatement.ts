@@ -68,8 +68,8 @@ export function buildRepresentativeStatement(
 
   const rows: Row[] = [];
   const allMismatches = documentTotalMismatches({
-    stockReceipts: (data.stockReceipts || []).filter((x: any) => x.representativeId === rep.id),
-    representativeReturns: (data.representativeReturns || []).filter((x: any) => x.representativeId === rep.id)
+    stockReceipts: (data.stockReceipts || []).filter((x: any) => String(x.representativeId ?? '') === String(rep.id)),
+    representativeReturns: (data.representativeReturns || []).filter((x: any) => String(x.representativeId ?? '') === String(rep.id))
   });
   const mismatchNote = (doc: any, kind: string) => {
     const m = allMismatches.find((x) => x.kind === kind && x.id === String(doc.id || ''));
@@ -119,7 +119,7 @@ export function buildRepresentativeStatement(
     return true;
   };
 
-  for (const rec of (data.stockReceipts || []).filter((s: any) => s.representativeId === rep.id)) {
+  for (const rec of (data.stockReceipts || []).filter((s: any) => String(s.representativeId ?? '') === String(rep.id))) {
     // tip25 (بند V): القيمة من التعريف الواحد، والسطر المستبعد يتسمّى في الكشف بدل ما يتسقّط بصمت.
     const breakdown = getStockReceiptValueBreakdown(rec, data.products);
     const val = breakdown.value;
@@ -138,7 +138,7 @@ export function buildRepresentativeStatement(
     });
   }
 
-  for (const ret of (data.representativeReturns || []).filter((r: any) => r.representativeId === rep.id)) {
+  for (const ret of (data.representativeReturns || []).filter((r: any) => String(r.representativeId ?? '') === String(rep.id))) {
     // tip25 (خطوة 1): قيمة المرتجع من التعريف الواحد، والسطر المستبعد يتسمّى في الكشف
     const retBreakdown = getRepresentativeReturnValueBreakdown(ret, data.products);
     const retExcluded = retBreakdown.unknownLines > 0
@@ -156,7 +156,7 @@ export function buildRepresentativeStatement(
     });
   }
 
-  for (const pay of (data.payments || []).filter((p: any) => p.representativeId === rep.id)) {
+  for (const pay of (data.payments || []).filter((p: any) => String(p.representativeId ?? '') === String(rep.id))) {
     rows.push({
       date: pay.date,
       type: 'دفعة',

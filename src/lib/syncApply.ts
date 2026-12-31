@@ -26,6 +26,8 @@ export interface SyncInvoiceInput {
     date: string;
   };
   paidAmount: number;
+  /** تحذير مقروء لو الخصم المرسل أكبر من البنود وقُصّ — لا قصّ صامت */
+  discountWarning?: string;
 }
 
 /**
@@ -86,9 +88,15 @@ export function syncInvoiceInput(op: SyncOp): SyncInvoiceInput {
   const p = op.payload || {};
   const items = lines(p.items);
   const subtotal = roundMoney(items.reduce((sum, it) => sum + it.total, 0));
-  // PDF16 (٦): لا قصّ صامت — الخصم يوصل المتجر كما أُرسل، وبوابة المتجر
-  // بتسأل صاحب المحل قبل تقييده بإجمالي البنود (نفس باب الشاشة).
-  const discount = Number(p.discount) || 0;
+  // متوسط ٣١ (دمج 1.7.67): خصم أكبر من البنود كان يُقصّ الإجمالي لصفر
+  // وحقل الخصم يفضل فوق البنود بلا تحذير مقروء. الخصم يُقيَّد بإجمالي
+  // البنود هنا (الحقل المحفوظ لا يتجاوز البنود أبداً) والفرق يُسمّى في
+  // تحذير يعرضه المتجر بعد الحفظ — لا قصّ صامت ولا حقل كاذب.
+  const wantedDiscount = Math.max(0, Number(p.discount) || 0);
+  const discount = Math.min(wantedDiscount, subtotal);
+  const discountWarning = wantedDiscount > subtotal
+    ? `خصم فاتورة من الموبايل ${wantedDiscount} أكبر من إجمالي بنودها ${subtotal} — اتقيّد الخصم إلى ${discount} والإجمالي صفر. راجع الفاتورة في الموبايل.`
+    : undefined;
   const paidAmount = Math.max(0, Number(p.paidAmount) || 0);
   return {
     invoice: {
@@ -101,7 +109,8 @@ export function syncInvoiceInput(op: SyncOp): SyncInvoiceInput {
       notes: String(p.notes || ''),
       date: dateOf(op, p.date)
     },
-    paidAmount
+    paidAmount,
+    ...(discountWarning ? { discountWarning } : {})
   };
 }
 

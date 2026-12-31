@@ -316,7 +316,7 @@ export default function StockReceipts() {
                     // tip25 (بند V): فاتورة v1 مستعادة ما فيهاش totalValue — قيمتها في سطورها.
                     // القراءة المباشرة كانت بتطبع 0.00 لمستند الملف بيقيّمه 14,000.
                     const v = (r as any).dataDamaged === true
-                      ? { value: null, source: 'damaged', unknownLines: 0, unknownNames: [], linesValue: 0, excluded: true }
+                      ? { value: null, source: 'damaged', unknownLines: 0, unknownNames: [], linesValue: 0, excluded: true, mismatch: 0 }
                       : getStockReceiptValueBreakdown(r as any, data.products || []);
                     // tip25 (حكم المالك 17:17): مستند فيه سطر مجهول قيمته مجهولة كلها — يُعرض
                     // «غير مقروء» مش مجموع جزئي ولا صفراً.
@@ -331,6 +331,11 @@ export default function StockReceipts() {
                         {v.source === 'unknown' && (
                           <span className="block text-[10px] font-normal text-amber-700 dark:text-amber-300" data-receipt-unknown-lines="1">
                             {v.unknownLines} سطر بتكلفة غير معروفة، فقيمة المستند غير مقروءة{v.unknownNames.length ? ` — ${v.unknownNames.join('، ')}` : ''}
+                          </span>
+                        )}
+                        {v.source === 'stored' && v.mismatch !== 0 && (
+                          <span className="block text-[10px] font-normal text-amber-700 dark:text-amber-300" data-receipt-total-mismatch="1">
+                            إجمالي المستند المخزَّن {formatCurrency(v.value || 0)} يخالف مجموع سطوره {formatCurrency(v.linesValue)} بفرق {formatCurrency(v.mismatch)} — الرصيد على المخزَّن، راجع المستند
                           </span>
                         )}
                         {v.source === 'stored' && v.unknownLines > 0 && (
@@ -382,7 +387,7 @@ export default function StockReceipts() {
               onPick={(id) => setRepId(id)}
             />
 
-            <input type="date" value={date} onChange={e => setDate(e.target.value)}
+            <input type="date" lang="ar-EG" value={date} onChange={e => setDate(e.target.value)}
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
 
             <div className="border border-slate-200 dark:border-slate-600 rounded-xl p-4 space-y-3">

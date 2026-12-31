@@ -282,7 +282,7 @@ export default function RepresentativeReturns() {
 
             <div>
               <label className="text-sm font-medium mb-1 block">التاريخ</label>
-              <input type="date" value={date} onChange={e => { setDate(e.target.value); setDateEdited(true); }}
+              <input type="date" lang="ar-EG" value={date} onChange={e => { setDate(e.target.value); setDateEdited(true); }}
                 className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
             </div>
 

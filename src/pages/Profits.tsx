@@ -443,12 +443,12 @@ export default function Profits() {
         </div>
         <div>
           <label className="text-xs text-slate-500 block mb-1">من تاريخ</label>
-          <input type="date" value={fromDate} onChange={e => setFromDate(e.target.value)}
+          <input type="date" lang="ar-EG" value={fromDate} onChange={e => setFromDate(e.target.value)}
             className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
         </div>
         <div>
           <label className="text-xs text-slate-500 block mb-1">إلى تاريخ</label>
-          <input type="date" value={toDate} onChange={e => setToDate(e.target.value)}
+          <input type="date" lang="ar-EG" value={toDate} onChange={e => setToDate(e.target.value)}
             className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
         </div>
         {(fromDate || toDate || customerQuery) && (
@@ -671,7 +671,7 @@ export default function Profits() {
 
       <div className="bg-surface rounded-2xl shadow-soft border border-slate-100 dark:border-slate-700 overflow-x-auto">
         <div className="flex items-center justify-between p-4 pb-2 flex-wrap gap-2">
-          <h3 className="font-bold">الربح حسب العميل (بعد خصم المرتجعات)</h3>
+          <h3 className="font-bold">الربح حسب العميل — قبل مصروفات المحل (بعد خصم المرتجعات)</h3>
           <span className="text-xs text-slate-400">
             {trimmedQuery ? `${filteredCustomerProfit.length} من أصل ${customerProfitSummary.length} عميل` : `${customerProfitSummary.length} عميل`}
           </span>
@@ -682,7 +682,7 @@ export default function Profits() {
               <th className="text-right p-3">العميل</th>
               <th className="text-right p-3">المبيعات</th>
               <th className="text-right p-3">قيمة المرتجعات</th>
-              <th className="text-right p-3">صافي الربح</th>
+              <th className="text-right p-3">ربح العميل قبل مصروفات المحل</th>
             </tr>
           </thead>
           <tbody>

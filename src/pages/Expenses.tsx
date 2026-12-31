@@ -137,9 +137,9 @@ export default function Expenses() {
             autoComplete="off"
             className="w-full pr-10 pl-4 py-2.5 rounded-xl bg-surface border border-slate-200 dark:border-slate-700 outline-none focus:ring-2 focus:ring-secondary text-sm" />
         </div>
-        <input type="date" value={fromDate} onChange={e => setFromDate(e.target.value)}
+        <input type="date" lang="ar-EG" value={fromDate} onChange={e => setFromDate(e.target.value)}
           className="px-3 py-2.5 rounded-xl bg-surface border border-slate-200 dark:border-slate-700 text-sm" />
-        <input type="date" value={toDate} onChange={e => setToDate(e.target.value)}
+        <input type="date" lang="ar-EG" value={toDate} onChange={e => setToDate(e.target.value)}
           className="px-3 py-2.5 rounded-xl bg-surface border border-slate-200 dark:border-slate-700 text-sm" />
       </div>
 
@@ -218,7 +218,7 @@ export default function Expenses() {
             <NumberInput min={0} showStored value={amount} onChange={setAmount} onRawText={setAmountRaw}
               fieldLabel="مبلغ المصروف" placeholder="المبلغ"
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none focus:ring-2 focus:ring-secondary tabular-nums" />
-            <input type="date" value={date} onChange={e => setDate(e.target.value)}
+            <input type="date" lang="ar-EG" value={date} onChange={e => setDate(e.target.value)}
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
             <textarea value={notes} onChange={e => setNotes(e.target.value)} placeholder="ملاحظات" rows={2}
               className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />

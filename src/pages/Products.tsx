@@ -3,7 +3,7 @@ import { useUnsavedWork } from '../lib/useUnsavedWork';
 import { useState } from 'react';
 import { Plus, Search, Pencil, Trash2, AlertTriangle } from 'lucide-react';
 import { useApp } from '../store/AppContext';
-import { collectUnknownCostLayers, getStockLayerDrift, getOpeningDocUnitsWithoutLayers, explainedShortfallByProduct as netExplainedShortfall } from '../lib/accounting';
+import { getStockLayerDrift, getOpeningDocUnitsWithoutLayers, explainedShortfallByProduct as netExplainedShortfall } from '../lib/accounting';
 import type { Product } from '../types';
 import { includesArabic } from '../lib/utils';
 import { appAlert } from '../lib/dialogs';
@@ -29,7 +29,7 @@ const emptyForm = {
 
 export default function Products() {
   const submitWrite = useWriteForm();
-  const { data, addProduct, updateProduct, deleteProduct } = useApp();
+  const { data, addProduct, updateProduct, deleteProduct, assignUnknownLayer } = useApp();
   const profitGate = useProfitUnlock();
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
@@ -41,6 +41,7 @@ export default function Products() {
   const [purchasePriceRaw, setPurchasePriceRaw] = useState<string | null>(null);
   const [salePriceRaw, setSalePriceRaw] = useState<string | null>(null);
   const [minStockRaw, setMinStockRaw] = useState<string | null>(null);
+  const [assignChoice, setAssignChoice] = useState<Record<string, { productId: string; cost: string; zero: boolean }>>({});
 
   // tip25 (بند E): رصيد الصنف مقابل مجموع كميات طبقاته — الفرق يُسمّى هنا على الصنف نفسه،
   // مش رقم إجمالي في تقرير تاني ما بيقراهوش اللي بيبيع.
@@ -181,20 +182,81 @@ export default function Products() {
       </div>
 
       {(() => {
-        const unknown = collectUnknownCostLayers(data.inventoryLayers || []);
-        if (unknown.count === 0) return null;
+        // متوسط ٢٨ (R4) + منخفض ٤٧ (R5): نصّان حسب المصدر وطريق إصلاح
+        // واحد — (أ) صنف معروف وتكلفة مجهولة من مستند، (ب) طبقة مرمّمة
+        // بلا صنف قابل للاستنتاج. لا يُطلب تعديل مستند بلا سطر أصلي.
+        const productIds = new Set(data.products.map(p => String(p.id)));
+        const assignable = (data.inventoryLayers || []).filter(l =>
+          Number(l.quantity) > 0 && ((l as any).costUnknown === true || !productIds.has(String(l.productId || ''))));
+        if (assignable.length === 0) return null;
+        const noProduct = assignable.filter(l => !productIds.has(String(l.productId || '')));
+        const knownProduct = assignable.filter(l => productIds.has(String(l.productId || '')));
+        const totalQty = assignable.reduce((s, l) => s + (Number(l.quantity) || 0), 0);
         return (
-          <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700 rounded-2xl p-4">
+          <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700 rounded-2xl p-4" data-unknown-layers="1">
             <p className="text-amber-800 dark:text-amber-200 font-bold">
-              {unknown.count} طبقة مخزون رجعت بتكلفة غير معروفة — {unknown.quantity} وحدة مستبعدة من قيمة المخزون ولم تُقيَّم صفراً
+              {assignable.length} طبقة مخزون بلا قيمة معروفة — {totalQty} وحدة مستبعدة من قيمة المخزون ولم تُقيَّم صفراً
             </p>
-            <p className="text-amber-700 dark:text-amber-400 text-xs mt-1">
-              النطاق: وحدات رجعت للرف بحذف أو تعديل مستند، وسطرها الأصلي لا يحمل تكلفة وقت البيع. الكمية معروفة فعادت، والقيمة مجهولة فلم تُختلق. صحّح تكلفة السطر الأصلي لتُقيَّم.
-            </p>
+            {knownProduct.length > 0 && (
+              <p className="text-amber-700 dark:text-amber-400 text-xs mt-1">
+                {knownProduct.length} طبقة صنفها معروف وتكلفتها غير معروفة من مستندها — أدخل تكلفتها هنا لتُقيَّم، بلا تغيير في رصيد الصنف.
+              </p>
+            )}
+            {noProduct.length > 0 && (
+              <p className="text-amber-700 dark:text-amber-400 text-xs mt-1">
+                {noProduct.length} طبقة مرمّمة بلا صنف قابل للاستنتاج بدليل وحيد — اختر صنفها وأدخل تكلفتها، فتدخل الكمية رصيد الصنف وقيمتها تقييم المخزون.
+              </p>
+            )}
+            {!profitGate.unlocked ? (
+              <p className="text-amber-700 dark:text-amber-400 text-xs mt-2">الإسناد مقفول — افتح بكلمة مرور الأرباح أولًا.</p>
+            ) : (
+              <div className="mt-3 space-y-2">
+                {assignable.slice(0, 50).map(l => {
+                  const known = productIds.has(String(l.productId || ''));
+                  const choice = assignChoice[String(l.id)] || {
+                    productId: known ? String(l.productId) : '',
+                    cost: Number(l.unitCost) > 0 ? String(l.unitCost) : '',
+                    zero: false
+                  };
+                  const setChoice = (patch: Partial<typeof choice>) =>
+                    setAssignChoice(prev => ({ ...prev, [String(l.id)]: { ...choice, ...patch } }));
+                  return (
+                    <div key={String(l.id)} className="flex flex-wrap items-center gap-2 text-sm" data-assign-layer={String(l.id)}>
+                      <span className="font-medium">
+                        {known ? (data.products.find(p => String(p.id) === String(l.productId))?.name || l.productId) : 'بلا صنف'}
+                        {' — '}{l.quantity} وحدة{l.date ? ` — ${l.date}` : ''}{l.receiptId ? ` — مستند ${l.receiptId}` : ''}
+                      </span>
+                      {!known && (
+                        <select value={choice.productId} onChange={e => setChoice({ productId: e.target.value })}
+                          className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-transparent text-sm">
+                          <option value="">اختر الصنف</option>
+                          {data.products.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                        </select>
+                      )}
+                      <input value={choice.cost} onChange={e => setChoice({ cost: e.target.value })}
+                        inputMode="decimal" placeholder="تكلفة الوحدة"
+                        className="w-32 px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-transparent text-sm tabular-nums" />
+                      <label className="flex items-center gap-1 text-xs">
+                        <input type="checkbox" checked={choice.zero} onChange={e => setChoice({ zero: e.target.checked })} />
+                        هدية بلا تكلفة
+                      </label>
+                      <button type="button"
+                        onClick={() => submitWrite('assignUnknownLayer:' + String(l.id), async write =>
+                          write(() => assignUnknownLayer(String(l.id), choice.productId, choice.zero ? 0 : Number(choice.cost), choice.zero)))}
+                        className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-sm font-bold">
+                        اربط بالصنف
+                      </button>
+                    </div>
+                  );
+                })}
+                {assignable.length > 50 && (
+                  <p className="text-xs text-amber-700 dark:text-amber-400">تظهر أول 50 طبقة — أسندها لتظهر الباقية.</p>
+                )}
+              </div>
+            )}
           </div>
         );
       })()}
-
       {(() => {
         const orphanLayers = stockDrift.orphanLayers || [];
         if (stockDrift.products === 0 && orphanLayers.length === 0) return null;

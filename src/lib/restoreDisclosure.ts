@@ -133,7 +133,7 @@ export function restoreSuccessMessage(input: {
 }): string {
   const c = input.counters || {};
   const lines = [
-    'تمت الاستعادة ✓',
+    '✓ نجح الاستيراد — تمت الاستعادة',
     `عملاء ${c.customers || 0} · أصناف ${c.products || 0} · فواتير ${c.invoices || 0} · حركات ${c.stockMovements || 0}`
   ];
   // ١١ ديسمبر (بند JDQ7): المسار كان بيتحط **جوّه الحوار**، وحوار ويندوز بيقصّ السطر الطويل

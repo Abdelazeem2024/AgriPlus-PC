@@ -8,7 +8,9 @@ import { isReadableLogoImage } from './logoImage';
 export { logoStatus } from './logoImage';
 import arabicFontUrl from '../assets/fonts/NotoNaskhArabic-Regular.ttf';
 import { appAlert } from './dialogs';
+import { requireFlushedBefore } from './flushGate';
 import { formatMoney } from './utils';
+import { whatsappShareUrl, whatsappAttachMessage, whatsappPhoneInvalid, WHATSAPP_PHONE_ERROR } from './whatsappShare';
 
 export function rtl(text: string | number | null | undefined): string {
   if (text == null) return '';
@@ -534,6 +536,7 @@ export async function printRtlReport(opts: PrintReportOptions): Promise<void> {
   }
   const res = await api.printHtmlReport(html, { orientation: opts.landscape ? 'landscape' : 'portrait' });
   if (res && res.success === false && res.message) appAlert(res.message);
+  else if (res && res.success === true) appAlert(`✓ نجحت الطباعة: ${opts.title}`);
 }
 
 /**
@@ -569,7 +572,10 @@ export function sanitizeReportFileName(raw: string | undefined | null, fallback 
   return base + '.pdf';
 }
 
-export async function exportReportPdf(opts: PrintReportOptions, suggestedFileName?: string): Promise<{ success: boolean; canceled?: boolean; path?: string; message?: string }> {
+export async function exportReportPdf(opts: PrintReportOptions, suggestedFileName?: string): Promise<{ success: boolean; canceled?: boolean; path?: string; message?: string; verified?: boolean; fileSize?: number }> {
+  // باب تصدير: لا ✓ على تقرير وطابور الحفظ لم يفرغ/المزامنة فشلت.
+  const gate = await requireFlushedBefore('التصدير');
+  if (!gate.ok) { appAlert(gate.message); return { success: false, message: gate.message }; }
   const html = await buildReportHtml(opts, false);
   warnIfFontMissing();
   const api = (window as any).electronAPI;
@@ -580,7 +586,43 @@ export async function exportReportPdf(opts: PrintReportOptions, suggestedFileNam
   }
   // ص15: الشاشة والقرص بنفس الاسم — التنضيف هنا على المقترح وعلى البديل المشتق من العنوان.
   const fileName = sanitizeReportFileName(suggestedFileName || opts.title || 'تقرير');
-  return api.exportHtmlToPdf(html, fileName, { orientation: opts.landscape ? 'landscape' : 'portrait' });
+  const res = await api.exportHtmlToPdf(html, fileName, { orientation: opts.landscape ? 'landscape' : 'portrait' });
+  // متوسط ٢٢: ✓ فقط بعد كتابة الملف وإعادة قراءته والتحقق منه في العملية
+  // الرئيسية (verified) — لا عند الضغط ولا عند الفشل/الإلغاء.
+  if (res?.success && res?.verified) {
+    appAlert(`✓ نجح التصدير: ${fileName}\nالمسار: ${res.path || ''}\nالحجم: ${res.fileSize || 0} بايت`);
+  } else if (res && !res.success && !res.canceled) {
+    appAlert('لم ينجح التصدير: ' + (res.message || res.error || 'سبب غير معروف'));
+  }
+  return res;
+}
+
+/**
+ * متوسط ٢٠: واتساب تقرير/كشف — PDF مسمّى يُحفظ ويُتحقق منه أولًا، ثم يُفتح
+ * واتساب (برقم العميل/المندوب إن وُجد) بنص يسمّي الملف ليُرفق يدويًا،
+ * لأن wa.me لا يقبل إرفاق ملف تلقائيًا. لا فتح واتساب عند فشل/إلغاء الحفظ.
+ */
+export async function shareReportPdfWhatsapp(
+  opts: PrintReportOptions,
+  suggestedFileName?: string,
+  phone?: string
+): Promise<{ success: boolean; canceled?: boolean; path?: string }> {
+  if (whatsappPhoneInvalid(phone)) { appAlert(WHATSAPP_PHONE_ERROR); return { success: false }; }
+  const fileName = sanitizeReportFileName(suggestedFileName || opts.title || 'تقرير');
+  const res = await exportReportPdf(opts, fileName);
+  // متوسط ٢٢: واتساب لا يُفتح إلا على ملف PDF محفوظ ومتحقق بنيويًا على
+  // القرص (verified + مسار) — نجاح حوار طباعة/تنزيل لا يكفي للإرفاق.
+  if (!res?.success || !res?.verified || !res?.path) {
+    if (res?.success) appAlert('لم يُفتح واتساب: ملف الـPDF لم يتحقق منه على القرص بعد — صدّره أولًا ثم شاركه.');
+    return { success: false, canceled: res?.canceled };
+  }
+  const text = `${opts.title} — ملف PDF مرفق: ${fileName}`;
+  const url = whatsappShareUrl(phone, text);
+  const api = (window as any).electronAPI;
+  if (api?.openExternal) await api.openExternal(url);
+  else window.open(url, '_blank');
+  appAlert(whatsappAttachMessage(fileName, res.path));
+  return res;
 }
 
 
@@ -668,7 +710,7 @@ export interface ExportArabicTablePdfOptions {
 export async function exportArabicTablePdf(opts: ExportArabicTablePdfOptions) {
   // P6: خيارات الأعمدة/الاتجاه كانت موجودة في المحرك ومش موصولة من هنا، والزر
   // المكتوب PDF كان بيفتح حوار طباعة. دلوقتي ملف PDF فعلي بنفس الخيارات.
-  await exportReportPdf({
+  return exportReportPdf({
     title: opts.title,
     companyName: opts.companyName,
     companyPhone: opts.companyPhone,

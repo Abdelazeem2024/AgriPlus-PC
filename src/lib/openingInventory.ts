@@ -11,12 +11,15 @@ import type {
   Representative,
   StockMovement
 } from '../types';
-import { consumeFifoLayers, pushInventoryLayer, settleShortfallParts, type ConsumedLayerPart } from './accounting';
+import { consumeFifoLayers, pushInventoryLayer, settleShortfallParts, isOpeningDocApproved, type ConsumedLayerPart } from './accounting';
 import { formatCurrency, generateId, normalizeArabic, todayLocalDate, roundMoney, roundRate4, getCurrentShopCurrency } from './utils';
 import { readRate, rateProblemMessage } from './amounts';
 import { readOpeningLineCost, openingLineValue } from './lineCost';
 import { readImportDate } from './importDates';
 import { stockDocumentLimitViolation, MAX_LINE_QUANTITY, MAX_LINE_VALUE } from './limits';
+import { requireFlushedBefore } from './flushGate';
+import { appAlert } from './dialogs';
+import { buildExcelSheetData } from './excelExport';
 
 // قارئ واحد للمال: التعريفات نفسها في amounts.ts و lineCost.ts، والمستوردين القدامى بيلاقوها هنا.
 import { formatRateReadings } from './amounts';
@@ -26,6 +29,7 @@ export type { RateReadReason } from './amounts';
 export type { OpeningLineCost } from './lineCost';
 
 export { roundMoney };
+export { isOpeningDocApproved } from './accounting';
 
 export function roundQty(n: number): number {
   // AG-P2-M84: قاعدة واحدة للتقريب (نصف بعيد عن الصفر) — من `utils`.
@@ -108,7 +112,7 @@ export function detectOpeningContextState(data: Pick<
   'products' | 'invoices' | 'stockReceipts' | 'stockMovements' | 'openingInventoryDocs'
 > & { oldestActivityDate?: string | null }): OpeningContextState {
   const docs = data.openingInventoryDocs || [];
-  const approvedDocs = docs.filter(d => d.status === 'approved');
+  const approvedDocs = docs.filter(d => isOpeningDocApproved(d));
   const draftDocs = docs.filter(d => d.status === 'draft');
 
   const invoiceCount = (data.invoices || []).length;
@@ -219,9 +223,8 @@ export function validateOpeningDocument(
     });
   }
 
-  const alreadyApproved = doc.status === 'approved' || (context?.existingDocs || []).some(
-    d => d.status === 'approved'
-  );
+  const alreadyApproved = doc.status === 'approved'
+    || (context?.existingDocs || []).some((d) => String(d.id) !== String(doc.id) && isOpeningDocApproved(d));
   if (alreadyApproved) {
     errors.push({
       severity: 'error',
@@ -595,7 +598,8 @@ export function applyOpeningInventoryToData(
       `opening:${approvedDoc.id}`,
       approvedDoc.openingDate,
       // التكلفة المجهولة تفضل مجهولة على الطبقة بدل ما تتسطّح صفراً وتُعدّ «مقيّمة»
-      item.costUnknown === true
+      item.costUnknown === true,
+      Number(unitCost) === 0 && ((item as any).costKnownZero === true || item.costUnknown === false)
     );
 
     const detailParts = [
@@ -715,7 +719,7 @@ export function applyOpeningAdjustmentToData(
   input: ApplyOpeningAdjustmentInput
 ): { ok: true; nextData: AppData; adjustment: OpeningInventoryAdjustment } | { ok: false; error: string } {
   const doc = (prevData.openingInventoryDocs || []).find(
-    d => d.id === input.docId && d.status === 'approved'
+    d => d.id === input.docId && isOpeningDocApproved(d)
   );
   if (!doc) {
     return { ok: false, error: 'مستند بضاعة أول المدة المعتمد غير موجود.' };
@@ -832,7 +836,8 @@ export function applyOpeningAdjustmentToData(
         `opening-adj:${adjId}`,
         input.date,
         // المجهولة تفضل مجهولة على الطبقة، زي باب الاعتماد بالظبط
-        (item as any).costUnknown === true
+        (item as any).costUnknown === true,
+        Number(item.unitCost) === 0 && ((item as any).costKnownZero === true || (item as any).costUnknown === false)
       );
       const newLayer: any = nextLayers.find((l: any) => !beforeIds.has(String(l.id)));
       if (newLayer && reduction > 0.000001) {
@@ -845,7 +850,7 @@ export function applyOpeningAdjustmentToData(
         nextInvoices = settleShortfallParts(nextInvoices, item.productId, [{
           layerId: String(newLayer.id), productId: item.productId, quantity: settleQty,
           unitCost: Number(item.unitCost) || 0,
-          costUnknown: (item as any).costUnknown === true || !(Number(item.unitCost) > 0),
+          costUnknown: (item as any).costUnknown === true || (!(Number(item.unitCost) > 0) && !((item as any).costKnownZero === true || (item as any).costUnknown === false)),
           date: String(input.date || ''),
           ...(typeof newLayer.seq === 'number' ? { seq: newLayer.seq } : {}),
           receiptId: `opening-adj:${adjId}`
@@ -1494,10 +1499,31 @@ export function buildOpeningTemplateRows(
   return { headers, rows };
 }
 
+/** منخفض ٣٦: كل ورقة Excel لأول المدة تمر بمحوّل التواريخ الواحد —
+ * تاريخ المستند والصلاحية والتسوية خلايا تاريخ حقيقية dd/mm/yyyy،
+ * لا نص ISO يقرأه Excel بلوكال الجهاز. أعمدة التاريخ مسماة صراحة
+ * فلا يتحول اسم صنف أو رقم تشغيلة يشبه تاريخًا. */
+export function buildOpeningTemplateSheetData(products: Product[] = [], hideFinancials = false) {
+  const { headers, rows } = buildOpeningTemplateRows(products, hideFinancials);
+  return buildExcelSheetData([headers, ...rows], { dateColumns: [8] });
+}
+
+function sheetFromExcelData(XLSX: any, data: ReturnType<typeof buildExcelSheetData>) {
+  const ws = XLSX.utils.aoa_to_sheet(data.aoa);
+  for (const cell of data.moneyCells) {
+    const addr = XLSX.utils.encode_cell(cell);
+    if (ws[addr]) ws[addr].z = data.moneyFormat;
+  }
+  for (const cell of data.dateCells) {
+    const addr = XLSX.utils.encode_cell(cell);
+    if (ws[addr]) ws[addr].z = cell.format;
+  }
+  return ws;
+}
+
 export async function downloadOpeningTemplateXlsx(products: Product[] = [], hideFinancials = false): Promise<void> {
   const XLSX = await import('xlsx');
-  const { headers, rows } = buildOpeningTemplateRows(products, hideFinancials);
-  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+  const ws = sheetFromExcelData(XLSX, buildOpeningTemplateSheetData(products, hideFinancials));
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'بضاعة أول المدة');
   XLSX.writeFile(wb, `نموذج-بضاعة-أول-المدة-${todayLocalDate()}.xlsx`);
@@ -1560,27 +1586,16 @@ export function downloadOpeningTemplateCsv(products: Product[] = [], hideFinanci
   URL.revokeObjectURL(url);
 }
 
-export async function exportOpeningDocToExcel(
+export function buildOpeningDocExcelSheets(
   doc: OpeningInventoryDocument,
   adjustments: OpeningInventoryAdjustment[] = [],
   hideFinancials = false
-): Promise<void> {
-  const XLSX = await import('xlsx');
+) {
   const headers = [
-    'رقم المستند',
-    'التاريخ',
-    'اسم الصنف',
-    'الوحدة',
-    'الكمية',
-    'سعر التكلفة',
-    'إجمالي التكلفة',
-    'الشركة',
-    'المندوب',
-    'رقم التشغيلة',
-    'تاريخ الصلاحية',
-    'ملاحظات'
+    'رقم المستند', 'التاريخ', 'اسم الصنف', 'الوحدة', 'الكمية',
+    'سعر التكلفة', 'إجمالي التكلفة', 'الشركة', 'المندوب',
+    'رقم التشغيلة', 'تاريخ الصلاحية', 'ملاحظات'
   ];
-
   const rows = doc.items.map(item => [
     doc.docNumber,
     doc.openingDate,
@@ -1595,17 +1610,13 @@ export async function exportOpeningDocToExcel(
     item.expiryDate || '',
     item.notes || ''
   ]);
-
-  const wb = XLSX.utils.book_new();
-  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-  // P13: خلايا الفلوس أرقام خام بتنسيق عملة المحل، مش نص.
-  const cur = getCurrentShopCurrency().replace(/"/g, '');
-  rows.forEach((r, ri) => [5, 6].forEach(ci => {
-    const addr = XLSX.utils.encode_cell({ r: ri + 1, c: ci });
-    if (ws[addr] && typeof r[ci] === 'number') ws[addr].z = `#,##0.00 "${cur}"`;
-  }));
-  XLSX.utils.book_append_sheet(wb, ws, 'بضاعة أول المدة');
-
+  const sheets = [{
+    name: 'بضاعة أول المدة',
+    // P13: خلايا الفلوس أرقام خام بتنسيق عملة المحل، مش نص.
+    data: buildExcelSheetData([headers, ...rows], {
+      currency: getCurrentShopCurrency(), moneyColumns: [5, 6], dateColumns: [1, 10]
+    })
+  }];
   if (adjustments.length > 0) {
     const adjHeaders = ['التاريخ', 'نوع التسوية', 'السبب', 'القائم بالتعديل', 'الصنف', 'الرصيد السابق', 'التعديل', 'الرصيد الجديد', 'التكلفة'];
     const adjRows: (string | number)[][] = [];
@@ -1624,13 +1635,34 @@ export async function exportOpeningDocToExcel(
         ]);
       }
     }
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([adjHeaders, ...adjRows]), 'التسويات والدفعات الإضافية');
+    sheets.push({
+      name: 'التسويات والدفعات الإضافية',
+      data: buildExcelSheetData([adjHeaders, ...adjRows], {
+        currency: getCurrentShopCurrency(), moneyColumns: [8], dateColumns: [0]
+      })
+    });
   }
+  return sheets;
+}
 
+export async function exportOpeningDocToExcel(
+  doc: OpeningInventoryDocument,
+  adjustments: OpeningInventoryAdjustment[] = [],
+  hideFinancials = false
+): Promise<void> {
+  const gate = await requireFlushedBefore('التصدير');
+  if (!gate.ok) { appAlert(gate.message); return; }
+  const XLSX = await import('xlsx');
+  const wb = XLSX.utils.book_new();
+  for (const sheet of buildOpeningDocExcelSheets(doc, adjustments, hideFinancials)) {
+    XLSX.utils.book_append_sheet(wb, sheetFromExcelData(XLSX, sheet.data), sheet.name);
+  }
   XLSX.writeFile(wb, `بضاعة-أول-المدة-${doc.docNumber}-${todayLocalDate()}.xlsx`);
 }
 
-export function exportOpeningDocToCsv(doc: OpeningInventoryDocument, hideFinancials = false): void {
+export async function exportOpeningDocToCsv(doc: OpeningInventoryDocument, hideFinancials = false): Promise<void> {
+  const gate = await requireFlushedBefore('التصدير');
+  if (!gate.ok) { appAlert(gate.message); return; }
   const headers = [
     'اسم الصنف',
     'الوحدة',

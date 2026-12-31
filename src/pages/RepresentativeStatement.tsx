@@ -3,8 +3,9 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { ArrowRight, FileText, Printer, FileDown } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { formatCurrency, formatDate, formatPhone, shopCurrency, todayLocalDate } from '../lib/utils';
-import { getStockReceiptValue, getStockReceiptValueBreakdown, getRepresentativeReturnValueBreakdown, statementDirectionLabel } from '../lib/accounting';
-import { printRtlReport, exportReportPdf } from '../lib/pdf';
+import { getStockReceiptValue, getStockReceiptValueBreakdown, getRepresentativeReturnValueBreakdown, statementDirectionLabel, isOpeningDocApproved } from '../lib/accounting';
+import { printRtlReport, exportReportPdf, shareReportPdfWhatsapp } from '../lib/pdf';
+import { useWriteForm } from '../lib/useWriteForm';
 import { buildRepresentativeStatement } from '../lib/representativeStatement';
 import { appAlert } from '../lib/dialogs';
 import { readUnitRate, readMoney } from '../lib/amounts';
@@ -17,6 +18,7 @@ import { visibleNotes } from '../lib/returnCancel';
  * الرصيد = الافتتاحي + أول المدة + المستلم − المرتجعات − المدفوعات
  */
 export default function RepresentativeStatement() {
+  const submitWrite = useWriteForm();
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { data } = useApp();
@@ -32,7 +34,7 @@ export default function RepresentativeStatement() {
     if (!rep) return [] as Array<{ id: string; productName: string; quantity: number; unitCost: number | null; docNumber: string; openingDate: string }>;
     const out: Array<{ id: string; productName: string; quantity: number; unitCost: number | null; docNumber: string; openingDate: string }> = [];
     for (const doc of (data.openingInventoryDocs || [])) {
-      if ((doc as any).status !== 'approved') continue;
+      if (!isOpeningDocApproved(doc)) continue;
       for (const it of ((doc as any).items || [])) {
         if (it.representativeId !== rep.id) continue;
         out.push({
@@ -126,19 +128,18 @@ export default function RepresentativeStatement() {
     };
   };
 
-  const handlePrint = () => {
+  const handlePrint = () => submitWrite('repStatementPrint', async () => {
     const opts = buildReportOptions();
-    if (opts) printRtlReport(opts);
-  };
-
-  const handleExportPdf = async () => {
+    if (opts) await printRtlReport(opts);
+  });
+  const handleExportPdf = () => submitWrite('repStatementPdf', async () => {
     const opts = buildReportOptions();
-    if (!opts) return;
-    const res = await exportReportPdf(opts, `كشف-حساب-مندوب-${rep.name}-${todayLocalDate()}.pdf`);
-    if (!res.success && !res.canceled) {
-      appAlert('تعذّر تصدير الملف: ' + (res.message || 'خطأ غير معروف'));
-    }
-  };
+    if (opts) await exportReportPdf(opts, `كشف-حساب-مندوب-${rep.name}-${todayLocalDate()}.pdf`);
+  });
+  const handleWhatsapp = () => submitWrite('repStatementWhatsapp', async () => {
+    const opts = buildReportOptions();
+    if (opts) await shareReportPdfWhatsapp(opts, `كشف-حساب-مندوب-${rep.name}-${todayLocalDate()}.pdf`, rep.phone);
+  });
 
   return (
     <div className="space-y-6 max-w-5xl">
@@ -158,12 +159,12 @@ export default function RepresentativeStatement() {
       <div className="flex flex-wrap gap-3 items-end">
         <div>
           <label className="text-xs text-slate-500 block mb-1">من تاريخ</label>
-          <input type="date" value={fromDate} onChange={e => setFromDate(e.target.value)}
+          <input type="date" lang="ar-EG" value={fromDate} onChange={e => setFromDate(e.target.value)}
             className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
         </div>
         <div>
           <label className="text-xs text-slate-500 block mb-1">إلى تاريخ</label>
-          <input type="date" value={toDate} onChange={e => setToDate(e.target.value)}
+          <input type="date" lang="ar-EG" value={toDate} onChange={e => setToDate(e.target.value)}
             className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-600 bg-transparent outline-none" />
         </div>
         {(fromDate || toDate) && (
@@ -179,6 +180,10 @@ export default function RepresentativeStatement() {
           className="mr-auto flex items-center gap-2 px-4 py-2 rounded-xl bg-accent-bg text-white text-sm hover:bg-emerald-600"
         >
           <FileDown className="w-4 h-4" /> تصدير PDF
+        </button>
+        <button onClick={handleWhatsapp}
+          className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm hover:bg-emerald-700">
+          واتساب
         </button>
       </div>
 
@@ -323,7 +328,7 @@ export default function RepresentativeStatement() {
           </div>
 
           <p className="text-xs text-slate-400 text-center">
-            الرصيد = الرصيد الافتتاحي + بضاعة أول المدة باسمه + البضاعة المستلمة − المرتجعات − المدفوعات
+            
           </p>
         </>
       )}

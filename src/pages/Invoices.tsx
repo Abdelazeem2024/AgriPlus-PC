@@ -9,7 +9,7 @@ import { moneyMarkNodes } from '../components/MoneyMarkList';
 import { getInvoiceUnreadablePriceLines } from '../lib/accounting';
 import { SAVING_STOPPED_NOTICE, savingStopped } from '../lib/licenseUi';
 import { appAlert } from '../lib/dialogs';
-import { printInvoiceSheet, exportInvoiceSheetPdf } from '../lib/invoicePrint';
+import { printInvoiceSheet, exportInvoiceSheetPdf, shareInvoiceWhatsapp } from '../lib/invoicePrint';
 import { Pager, usePaged } from '../components/Pager';
 import { ensureInvoiceItems } from '../db/storage';
 
@@ -25,6 +25,12 @@ export default function Invoices() {
   const handlePrintInvoice = (inv: (typeof data.invoices)[number]) => submitWrite('markPrinted:' + inv.id, async write => {
     try { await ensureInvoiceItems([inv.id], data); } catch (e: any) { appAlert(String(e?.message || e)); return; }
     const res = await printInvoiceSheet(inv, data);
+    if (res?.ok) await write(() => markInvoicePrinted(inv.id));
+    return res;
+  });
+  const handleWhatsappInvoice = (inv: (typeof data.invoices)[number]) => submitWrite('whatsappInvoice:' + inv.id, async write => {
+    try { await ensureInvoiceItems([inv.id], data); } catch (e: any) { appAlert(String(e?.message || e)); return; }
+    const res: any = await shareInvoiceWhatsapp(inv, data);
     if (res?.ok) await write(() => markInvoicePrinted(inv.id));
     return res;
   });
@@ -113,6 +119,9 @@ export default function Invoices() {
                     </button>
                     <button onClick={() => handleExportInvoicePdf(inv)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700" title="تصدير PDF">
                       <Download className="w-4 h-4 text-slate-500" />
+                    </button>
+                    <button onClick={() => handleWhatsappInvoice(inv)} className="p-1.5 rounded-lg hover:bg-emerald-50 dark:hover:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 text-xs font-bold" title="واتساب: حفظ PDF مسمّى ثم فتح واتساب للإرفاق">
+                      واتساب
                     </button>
                     <Link to={`/invoices/${inv.id}/edit`} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700" title="تعديل">
                       <Pencil className="w-4 h-4 text-slate-500" />
