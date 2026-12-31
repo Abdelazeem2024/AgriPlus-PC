@@ -64,6 +64,7 @@ fs.writeFileSync(pdfStub, [
   'globalThis.__PRINT_OPTS = null;',
   'export function printRtlReport(opts) { globalThis.__PRINT_OPTS = opts; return Promise.resolve(); }',
   'export function exportReportPdf(opts) { globalThis.__PRINT_OPTS = opts; return Promise.resolve({ success: true }); }',
+  'export function shareReportPdfWhatsapp(opts) { globalThis.__PRINT_OPTS = opts; return Promise.resolve({ success: true }); }',
   'export function buildReportHtml() { return Promise.resolve(""); }'
 ].join('\n'));
 
@@ -145,6 +146,7 @@ const statement = P.buildRepresentativeStatement(data.representatives[0], data, 
 const printBtn = nodes.find((n) => n && n.props && typeof n.props.onClick === 'function' && textOf(n).includes('طباعة'));
 assert.ok(printBtn, 'مفيش زر طباعة في الصفحة');
 printBtn.props.onClick();
+await new Promise((r) => setImmediate(r)); // useWriteForm: الضغطة بتتنفذ في microtask (منع الضغط المتكرر)
 const opts = globalThis.__PRINT_OPTS;
 assert.ok(opts, 'زر الطباعة ما بعتش خيارات للورق');
 const paperHtml = await PAPER.buildReportHtml(opts, false);

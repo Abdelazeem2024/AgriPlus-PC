@@ -85,8 +85,8 @@ const retQty = Number(ret2.items[0].quantity) || 0;
 const profit = (Number(inv2.total) - saleCost * qty) - (Number(ret2.total || 0) - returnCost * retQty);
 
 console.log(`  المقاس: تكلفة الفاتورة ${saleCost} · تكلفة المرتجع ${returnCost} · طبقات ${layerText} · تقييم ${valuation} · ربح ${profit}`);
-eq('١) تكلفة سطر البيع اتحدّثت لـ١٢٠', saleCost, 120);
-eq('٢) تكلفة المرتجع اتسعّرت من الفاتورة المصححة (١٢٠)', returnCost, 120);
+eq('١) عالي٤: تكلفة سطر البيع المختومة ١٠٠ ثابتة', saleCost, 100);
+eq('٢) عالي٤: تكلفة المرتجع المختومة ١٠٠ ثابتة', returnCost, 100);
 eq('٣) الطبقات كلها بالتكلفة الجديدة', layerText, '1×120 + 4×120');
 eq('٤) التقييم ٦٠٠', valuation, 600);
 eq('٥) الربح ٠ (مفيش ربح مخترَع من فرق التكلفة)', profit, 0);
@@ -103,7 +103,7 @@ const saleCost3 = Number(inv3.items[0].costAtSale || 0);
 const returnCost3 = Number(ret3.items[0].costAtSale || 0);
 const profit3 = (Number(inv3.total) - saleCost3 * Number(inv3.items[0].quantity)) - (Number(ret3.total || 0) - returnCost3 * Number(ret3.items[0].quantity));
 console.log(`  التصحيح التاني: فاتورة ${saleCost3} · مرتجع ${returnCost3} · تقييم ${val3} · ربح ${profit3}`);
-eq('٦) تصحيح تاني: المرتجع ١٣٠', returnCost3, 130);
+eq('٦) عالي٤: تصحيح تاني والمرتجع المختوم ١٠٠ ثابت', returnCost3, 100);
 eq('٧) تصحيح تاني: التقييم ٦٥٠', val3, 650);
 eq('٨) تصحيح تاني: الربح ٠', profit3, 0);
 

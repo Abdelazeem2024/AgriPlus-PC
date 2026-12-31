@@ -30,10 +30,14 @@ await test('س2ح.1 الجدار والحد على 2/4/8/16 جيجا', () => {
   });
   assert.equal(rows[0].wall, 446998);
   assert.equal(rows[0].limit, 335248);
-  assert.equal(rows[1].wall, 902900);
-  assert.equal(rows[1].limit, 677175);
-  assert.equal(rows[2].wall, 1814706);
-  assert.equal(rows[3].wall, 3638316);
+  // متوسط ١٨ (قرار المالك): الجدار مقفوف عند ٥٠٠ ألف والتحذير قبلها مهما كبرت الذاكرة،
+  // والجهاز الأضعف (2 جيجا فوق) جداره المقاس الأصغر يبقى كما هو.
+  assert.equal(rows[1].wall, 500000);
+  assert.equal(rows[1].limit, 375000);
+  assert.equal(rows[2].wall, 500000);
+  assert.equal(rows[2].limit, 375000);
+  assert.equal(rows[3].wall, 500000);
+  assert.equal(rows[3].limit, 375000);
   for (const r of rows) assert.equal(r.state, 'normal', 'حالة 300 ألف على ' + r.gb + ' جيجا');
 });
 

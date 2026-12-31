@@ -5,7 +5,7 @@
  * الترقية (كهربا، قرص، خطأ) بيسيب ملفاً نص مرقّى: ١٧ جدول أساسي مكتوبين، و`schema_version` لسه 1.
  *
  * الحارس بيفشل لو الملف بعد الفشل فيه أي جدول أساسي (يعني الإنشاء وقع برا المعاملة).
- * الطريقة: ملف قديم بـ`schema_version=1` وعليه قيد يرفض كتابة النسخة 4 في آخر الترقية،
+ * الطريقة: ملف قديم بـ`schema_version=1` وعليه قيد يرفض كتابة النسخة الحالية (تُقرأ من db.cjs) في آخر الترقية،
  * فبنشغّل `initDatabase` وبنقرأ الملف بعدها باتصال مستقل.
  */
 import assert from 'node:assert/strict';
@@ -57,7 +57,9 @@ await test('فشل في آخر الترقية ما بيسيبش جدولاً أ�
   fs.mkdirSync(dataDir, { recursive: true });
   const dbPath = path.join(dataDir, 'agri-plus.db');
   const seed = new DatabaseSync(dbPath);
-  seed.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL CHECK (value <> '4'));");
+  const currentSchema = (fs.readFileSync(path.join(ROOT, 'electron/db.cjs'), 'utf8').match(/CURRENT_SCHEMA_VERSION = '(\d+)'/) || [])[1];
+  assert.ok(currentSchema && currentSchema !== '1', 'رقم المخطط الحالي مش مقروء من db.cjs');
+  seed.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL CHECK (value <> '${currentSchema}'));`);
   seed.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', '1')").run();
   seed.prepare("INSERT INTO meta (key, value) VALUES ('invoice_seq', '0')").run();
   seed.close();
@@ -65,7 +67,7 @@ await test('فشل في آخر الترقية ما بيسيبش جدولاً أ�
   const db = loadDbAt(userData);
   let threw = false;
   try { db.initDatabase(); } catch { threw = true; }
-  assert.equal(threw, true, 'الترقية ما رمتش رغم قيد يمنع كتابة النسخة 4');
+  assert.equal(threw, true, 'الترقية ما رمتش رغم قيد يمنع كتابة النسخة الحالية');
 
   const after = new DatabaseSync(dbPath);
   const tables = after.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);

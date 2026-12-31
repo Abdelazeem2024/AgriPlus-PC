@@ -346,15 +346,23 @@ await act(async () => { okB = await apiB.addInvoice(inv('c2', 'عميل آجل',
 await wait(700);
 const afterBoth = (db.loadAllData().invoices || []).length;
 must('النسخة الأولى بتحفظ عادي', okA === true, 'okA=' + okA);
-// المقاس (١٧ ديسمبر): النسختين بيكتبوا في نفس القاعدة، ومفيش إشعار للنسخة التانية إن
-// فيه تعديل حصل — بياناتها قديمة لحد ما تعيد التحميل. مش عيب محسوم: اختبار «نفس الفاتورة
-// من الاتنين» لسه ما اتعملش، وبيحتاج عمليتين منفصلتين (Electron) مش اتنين في نفس العملية.
-openDefects.push({
-  label: 'نسختين مفتوحتين: تعديل متزامن',
-  measured: 'النسختين حفظوا (فواتير ' + beforeBoth + ' ⇒ ' + afterBoth + ') · مفيش إشعار للنسخة التانية · شاشتھا قديمة لحد إعادة التحميل',
-  expected: 'لازم يتقاس: مين بيكسب على نفس الفاتورة، وهل التاني بيتقاله'
-});
-console.log('  ⚠ نسختين مفتوحتين: الاتنين حفظوا · إشعارات=' + JSON.stringify(alerts).slice(0, 80) + ' · فواتير ' + beforeBoth + '⇒' + afterBoth);
+// عقد النسختين (إصلاح محفوظ): مزوّدان في نفس عملية JS = نافذة واحدة
+// بنفس هوية الكاتب وخط الأساس، فحفظهما معًا سلوك النافذة الواحدة الصحيح.
+// النسخة الحقيقية التانية (عملية تانية على نفس القاعدة) يمنعها قفل
+// instanceLease على مجلد القاعدة، ولو وصلت لحفظ قديم يرفضه رقم
+// المراجعة — الاتنين مقاسين بعمليتين في guard-1767-extra-two-defects.
+must('نفس النافذة: فاتورتان اتسجلوا بلا ضياع', afterBoth === beforeBoth + 2, beforeBoth + '⇒' + afterBoth);
+{
+  const diskNow = db.loadAllData();
+  const stalePayload = JSON.parse(JSON.stringify(diskNow));
+  stalePayload.__loadRevision = Number(diskNow.__loadRevision) - 1;
+  stalePayload.__writerId = 'workday-other-instance';
+  stalePayload.customers = stalePayload.customers.map((c) => c.id === 'c2' ? { ...c, name: 'اسم قديم من نسخة تانية' } : c);
+  const staleRes = db.saveAllData(stalePayload);
+  must('حفظ نسخة قديمة برقم مراجعة أقدم اترفض مسمّى', staleRes && staleRes.success === false && staleRes.staleRevision === true, JSON.stringify(staleRes).slice(0, 200));
+  must('الرفض ما كتبش فوق الأحدث', (db.loadAllData().customers.find((c) => c.id === 'c2') || {}).name === 'عميل آجل');
+}
+console.log('  نسختين: نفس النافذة حفظت فاتورتين ' + beforeBoth + '⇒' + afterBoth + ' · حفظ قديم من كاتب تاني اترفض بالمراجعة');
 const apiB2 = await reopen();
 const seenByB = ACC.getProfitSummary(db.loadAllData().invoices || [], db.loadAllData().returns || [], db.loadAllData().products || []);
 console.log('   النسخة التانية بعد إعادة التحميل بتشوف المبيعات=' + seenByB.sales + ' (نفس القاعدة)');

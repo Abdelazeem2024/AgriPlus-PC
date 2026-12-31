@@ -24,12 +24,15 @@ async function test(name, fn) {
 
 const bundle = path.join(os.tmpdir(), `pdffn-${process.pid}.mjs`);
 esbuild.buildSync({
-  entryPoints: [path.join(ROOT, 'src/lib/pdf.ts')],
+  // بوابة المزامنة قبل التصدير: الحارس بيسجّل مزامنة ناجحة فارغة الطابور زي ما
+  // storage.ts بيعمل في البرنامج، عشان المقاس يفضل اسم الملف/تحذير الخط.
+  stdin: { contents: `export * from ${JSON.stringify(path.join(ROOT, 'src/lib/pdf.ts'))}; export { registerFlush } from ${JSON.stringify(path.join(ROOT, 'src/lib/flushGate.ts'))};`, resolveDir: ROOT, loader: 'ts' },
   bundle: true, format: 'esm', platform: 'node', outfile: bundle, logLevel: 'silent',
   external: ['react', 'react-dom'], define: { 'process.env.NODE_ENV': '"production"' },
   loader: { '.ttf': 'empty', '.otf': 'empty', '.woff': 'empty', '.woff2': 'empty', '.png': 'empty', '.jpg': 'empty', '.svg': 'text' }
 });
 const P = await import(bundle);
+P.registerFlush(async () => ({ success: true, drained: true }));
 
 /** نسخة العملية الرئيسية — بتتستخرج من الملف نفسه وبتتنفّذ، مش بنقارن نص. */
 function mainSanitizer() {

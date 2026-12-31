@@ -229,7 +229,7 @@ async function importFile(tag, file) {
   eq(saved.total, 0, '٦ الإجمالي صفر');
   const sync = src('src/lib/syncApply.ts');
   ok(!sync.includes('Math.min(Math.max(0, discount), subtotal)'), '٦ syncApply بلا قص صامت');
-  ok(!sync.includes('discountWarning'), '٦ لا حقل تحذير ميت في syncApply — التأكيد في المتجر');
+  ok(sync.includes('discountWarning') && src('src/store/AppContext.tsx').includes('discountWarning'), '٦ متوسط٣١: تحذير الخصم حي ويعرضه المتجر');
   ok(src('src/pages/NewInvoice.tsx').includes('data-discount-over-subtotal'), '٦ تحذير inline في فاتورة جديدة');
   ok(src('src/pages/EditInvoice.tsx').includes('data-discount-over-subtotal'), '٦ تحذير inline في تعديل فاتورة');
 }

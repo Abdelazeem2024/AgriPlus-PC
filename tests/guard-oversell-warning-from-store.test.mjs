@@ -85,9 +85,10 @@ const recItem = (rec.items || [])[0] || {};
 const breakdown = LIB.getStockReceiptValueBreakdown(rec, data.products || []);
 
 eq('٦) الاستلام اتسجل', !!okReceipt, true);
-eq('٧) والمستند موسوم «تكلفة غير معروفة»', { costUnknown: rec.costUnknown === true, unknownLines: rec.unknownLines }, { costUnknown: true, unknownLines: 1 });
-eq('٨) والسطر موسوم كمان', recItem.costUnknown === true, true);
-eq('٩) والقيمة الرسمية غير معروفة (مش صفر)', breakdown.value, null);
+// متوسط ١٤ (قرار المالك): الصفر الصريح هدية معروفة، والصفر العاري/الفراغ مجهول.
+eq('٧) والمستند مش موسوم مجهول (هدية صريحة)', { costUnknown: rec.costUnknown === true }, { costUnknown: false });
+eq('٨) والسطر موسوم صفر معروف', recItem.costKnownZero === true && recItem.costUnknown !== true, true);
+eq('٩) والقيمة الرسمية صفر معروف (مش مجهولة)', breakdown.value, 0);
 
 
 // ٣) بوابة الفاتورة (سقف ٥٠٬٠٠٠) من مسار غير شاشي — كانت في الشاشة بس

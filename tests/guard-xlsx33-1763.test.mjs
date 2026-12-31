@@ -114,12 +114,16 @@ check(app.includes('هيرجّع الفاتورة مفتوحة بمتبقي'), '
 check(app.includes("settlementDateRead") && app.includes('تاريخ التسوية'), 'item8 settlement future-date gate missing');
 check(app.includes('الصفر أو الفراغ ما بيتحفظش'), 'unlinked return zero-value gate missing');
 check(app.includes('الكمية المرتجعة أكبر من المتبقي'), 'item17 unlinked over-return explicit confirm missing');
-check(app.includes('سيبقى التحصيل كما هو'), 'item14 paid-invoice delete warning missing');
+// عالٍ ٩ دمج 1.7.67: حذف فاتورة مسددة بتحصيل مربوط ممنوع مسمّى (كان تحذيرًا يترك يتيمًا)
+check(app.includes('لا يمكن حذف الفاتورة') && app.includes('invoiceDeleteLinks'), 'item14/high9 paid-invoice delete refusal missing');
 const dbSrc = src('electron/db.cjs');
 check(dbSrc.includes("'profit_pw_fail_count', 'profit_pw_locked_until'") && dbSrc.includes("'profit_recovery_fail_count', 'profit_recovery_locked_until'"), 'item7/new12 device meta keys not unified');
 check(dbSrc.includes('MIN_PROFIT_PASSWORD_LENGTH = 4'), 'profits password min4 changed');
-check(dbSrc.includes('preservedCost !== null ? preservedCost : lc.costAtSale'), 'item12 staged costAtSale preservation missing');
-check(src('src/db/storage.ts').includes('preservedCost !== null ? preservedCost : lc.costAtSale'), 'item12 UI costAtSale preservation missing');
+// item12 تقوّى (تحقق عالي٤): الحفظ لم يعد رقماً فقط — mergeReallocatedLineCost
+// يحفظ الرقم والشرائح معاً والمجهول لا يُملأ عند الاستيراد (fillUnknown:false).
+// الإثبات السلوكي في guard-1767-verifier-high4-13-medium14-30.
+check(dbSrc.includes('mergeReallocatedLineCost(it, lc, { fillUnknown: false })'), 'item12 staged stamped preservation missing');
+check(src('src/db/storage.ts').includes('mergeReallocatedLineCost(it, lc, { fillUnknown: false })'), 'item12 UI stamped preservation missing');
 check(dbSrc.includes('resolveLayerSeqs'), 'item27 layer seq minimal renumber missing');
 check(dbSrc.includes('وضع تصدير غير معروف في الملف'), 'item30 unknown-mode warning missing (text path)');
 check(dbSrc.includes('filledAbsentStock') || dbSrc.includes('أرصدة أصناف كانت غايبة'), 'item3 missing-stock fill missing');

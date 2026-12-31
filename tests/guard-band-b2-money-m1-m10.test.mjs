@@ -5,7 +5,7 @@
  * M3: مرتجع ٤٠٠/مسترد ٤٠٠ اتعدّل لـ٢٠٠/٢٠٠ والكاش مع العميل ⇒ محتجز ٢٠٠ بوسم مطابق.
  * M4: أول مدة ١٠×١٠٠ باسم مندوب ⇒ دَين على المحل له ١٠٠٠ في رصيده والورقة تسمّيه دَينًا.
  * M5: بند ٢×٣٠٠ بإجمالي مرسل ٥٨٠ ⇒ رفض صريح بالاسم و٥٨٠ و٦٠٠، إنشاءً وتعديلًا.
- * M6: استلام رجعي ٥×٨٣ يعيد تسعير فاتورة ٢×١٣٩ ⇒ إشعار وتدقيق: ٢٧٨ ← ١٦٦.
+ * M6: استلام رجعي ٥×٨٣ لا يعيد تسعير فاتورة مختومة ٢×١٣٩ (قرار الختم ٣٠ ديسمبر) ⇒ التكلفة ١٣٩ ثابتة ولا إشعار إعادة تسعير.
  * M7: فرق −١٨٠ وعجز ٣×٦٠ ⇒ العجز هو السبب؛ فرق −٢٣٠ ⇒ جزء ١٨٠ وباقي −٥٠.
  * M8: مرتجع مندوب فوق المستلم بلا اسم في المدخل ⇒ الرسالة باسم «أحمد» لا undefined.
  * M10: فاتورة ٤٠٠ ودفع ٥٠٠ ⇒ «رصيد دائن للعميل 100» في البلوك والرول، لا «المتبقي -100».
@@ -198,7 +198,7 @@ await test('M5: إجمالي بند ٥٨٠ مقابل ٢×٣٠٠=٦٠٠ يُرف
   ), null);
 });
 
-await test('M6: استلام رجعي يعيد تسعير فاتورة — إشعار وتدقيق بالرقم وقبل/بعد، وغير المتحرك لا يُسمّى', async () => {
+await test('M6: استلام رجعي لا يعيد تسعير فاتورة مختومة — التكلفة ثابتة ولا إشعار إعادة تسعير', async () => {
   const m = await mountAppProvider({ bundlePath, initialData: base({
     products: [
       { id: 'p1', name: 'مبيد', unit: 'عبوة', purchasePrice: 139, salePrice: 300, minStock: 0, currentStock: 0, createdAt: D, updatedAt: D },
@@ -213,14 +213,16 @@ await test('M6: استلام رجعي يعيد تسعير فاتورة — إش�
   await m.settle(120);
   assert.equal(await m.ctx().addStockReceipt({ representativeId: 'r1', representativeName: 'أحمد', date: '2026-12-01', items: [{ productId: 'p1', productName: 'مبيد', quantity: 5, unitCost: 83 }], paidAmount: 0, notes: '' }), true);
   await m.settle(150);
-  assert.equal(m.ctx().data.invoices.find((i) => i.id === 'i9').items[0].costAtSale, 83);
+  // قرار الختم: ٢×١٣٩ مختومة عند البيع؛ الاستلام الرجعي ٨٣ يبني طبقاته
+  // ولا يحرّك ربح فاتورة قائمة، فلا إشعار/تدقيق إعادة تسعير.
+  const line9 = m.ctx().data.invoices.find((i) => i.id === 'i9').items[0];
+  assert.equal(line9.costAtSale, 139);
+  assert.deepEqual(line9.consumedLayers.map((l) => [l.quantity, l.unitCost]), [[2, 139]]);
   const notice = String(m.ctx().saveNotice || '');
-  assert.match(notice, /INV-9/);
-  assert.match(notice, /278 ← 166/);
+  assert.doesNotMatch(notice, /278 ← 166/);
   assert.doesNotMatch(notice, /INV-10/);
   const audit = (m.saveCalls.at(-1).auditLogs || []).map((a) => String(a.details || '')).join(' | ');
-  assert.match(audit, /INV-9/);
-  assert.match(audit, /278 ← 166/);
+  assert.doesNotMatch(audit, /278 ← 166/);
 });
 
 await test('M7: العجز سبب فقط عند المطابقة، وإلا جزء مسمّى + باقي', () => {

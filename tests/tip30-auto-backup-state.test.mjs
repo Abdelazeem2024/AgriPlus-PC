@@ -71,6 +71,6 @@ test('الرد للواجهة بيحمل الحالة المحسوبة (وظيف
   assert.ok(src.includes('autoBackupLabel: autoState.label'), 'الرد مش بيحمل النص');
 });
 
-test('إعداد قديم مكشوف: حالة ترحيل مسماة لا صمت', () => { const s=B.getAutoBackupState(plainWithPath); assert.equal(s.state,'enabled-needs-password'); assert.equal(s.scheduling,false); assert.ok(s.hint.includes('كلمة سر البرنامج')); });
+test('متوسط17 إعداد بلا كلمة سر: نسخة عادية مجدولة بتنبيه مسمى', () => { const s=B.getAutoBackupState(plainWithPath); assert.equal(s.state,'enabled-plain'); assert.equal(s.scheduling,true); assert.ok(s.hint.includes('غير مشفرة')); });
 console.log(`النتيجة: ${passed} ناجحة، ${failed} فاشلة`);
 process.exit(failed === 0 ? 0 : 1);

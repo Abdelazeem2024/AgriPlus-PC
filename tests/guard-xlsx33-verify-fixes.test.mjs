@@ -153,8 +153,10 @@ const { db, work } = loadDbModule({ tag: 'xlsx33verify' });
     '٢٧ مكرر واحد لا يعيد ترقيم الكل');
   eq(JSON.stringify(db.resolveLayerSeqs([10, null, 20])), JSON.stringify([10, 11, 20]),
     '٢٧ غائب بين جارين يأخذ عددًا حرًا بينهما');
-  eq(JSON.stringify(db.resolveLayerSeqs([10, 10, 11])), JSON.stringify([10, 10.5, 11]),
-    '٢٧ فجوة ضيقة: كسر بين الجارين يحفظ الترتيب والقيم');
+  // متوسط ٢٤ (D3) نسخ الكسر: عمود INTEGER لا كسور — فجوة مستحيلة
+  // تعيد ترقيم الصنف وحده 1..n بترتيب FIFO.
+  eq(JSON.stringify(db.resolveLayerSeqs([10, 10, 11])), JSON.stringify([1, 2, 3]),
+    '٢٧/متوسط٢٤ فجوة ضيقة: إعادة ترقيم الصنف بلا كسر');
   eq(JSON.stringify(db.resolveLayerSeqs([null, 0, -3])), JSON.stringify([1, 2, 3]),
     '٢٧ الكل غائب: ترتيب المصفوفة');
   eq(JSON.stringify(db.resolveLayerSeqs([30, 10, 10])), JSON.stringify([30, 10, 31]),

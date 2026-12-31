@@ -27,7 +27,7 @@ const lucideStub = w('lucide.js', 'const C = () => null;\nexport const ArrowRigh
 const jsxStub = w('jsx.js', 'export const Fragment = Symbol("Fragment");\nexport function jsx(type, props) { return { type, props: props || {} }; }\nexport const jsxs = jsx;\nexport const jsxDEV = jsx;\n');
 const appStub = w('app.js', 'export const useApp = () => ({ data: globalThis.__DATA, resolveMoneyMark: () => {} });\nexport default {};\n');
 const moneyMarkStub = w('mm.js', 'export const moneyMarkNodes = () => null;\n');
-const pdfStub = w('pdf.js', 'globalThis.__PRINT_OPTS = null;\nexport function printRtlReport(opts) { globalThis.__PRINT_OPTS = opts; return Promise.resolve(); }\nexport function exportReportPdf(opts) { globalThis.__PRINT_OPTS = opts; return Promise.resolve({ success: true }); }\n');
+const pdfStub = w('pdf.js', 'globalThis.__PRINT_OPTS = null;\nexport function printRtlReport(opts) { globalThis.__PRINT_OPTS = opts; return Promise.resolve(); }\nexport function exportReportPdf(opts) { globalThis.__PRINT_OPTS = opts; return Promise.resolve({ success: true }); }\nexport function shareReportPdfWhatsapp(opts) { globalThis.__PRINT_OPTS = opts; return Promise.resolve({ success: true }); }\n');
 const entry = w('entry.js', `export { default as CustomerStatement } from ${JSON.stringify(path.join(ROOT, 'src/pages/CustomerStatement.tsx'))};\nexport { formatCurrency } from ${JSON.stringify(path.join(ROOT, 'src/lib/utils.ts'))};\nexport { collectCustomerUnreadableAmounts } from ${JSON.stringify(path.join(ROOT, 'src/lib/accounting.ts'))};`);
 const pageBundle = path.join(dir, 'page.cjs');
 await esbuild.build({
@@ -100,7 +100,9 @@ const render = async (data) => {
   const nodes = collect(tree);
   const btn = nodes.find((n) => n && n.props && typeof n.props.onClick === 'function' && textOf(n).includes('طباعة'));
   assert.ok(btn, 'مفيش زر طباعة في كشف العميل');
+  globalThis.__PRINT_OPTS = null;
   btn.props.onClick();
+  await new Promise((r) => setImmediate(r)); // useWriteForm microtask
   const opts = globalThis.__PRINT_OPTS;
   assert.ok(opts, 'زر الطباعة ما بعتش خيارات');
   const paperText = stripTags(await PAPER.buildReportHtml(opts, false));

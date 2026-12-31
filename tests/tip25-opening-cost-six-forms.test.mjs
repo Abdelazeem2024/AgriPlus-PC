@@ -148,8 +148,13 @@ test('شكل (1): فاضي بلا وسم خالص → مجهول يُعتمد ب
   assert.equal(t.totalValuedAmount, 0);
 });
 
-test('شكل (4): صفر مكتوب → ZERO_COST', () => {
-  const { v } = shape({ unitCost: 0, costUnknown: false });
+test('شكل (4): صفر صريح (وسم معروف) → هدية معروفة؛ وصفر مع وسم مجهول → ZERO_COST', () => {
+  // متوسط ١٤ (قرار المالك): الصفر الصريح بدليله هدية معلومة، والصفر العاري/المتناقض مرفوض.
+  const gift = shape({ unitCost: 0, costUnknown: false });
+  assert.equal(gift.v.valid, true, 'الهدية الصريحة اترفضت: ' + JSON.stringify(gift.v.errors));
+  assert.equal(gift.t.unknownCostCount, 0);
+  assert.equal(gift.t.totalValuedAmount, 0);
+  const { v } = shape({ unitCost: 0, costUnknown: true });
   assert.equal(v.valid, false);
   assert.ok(v.errors.some(e => e.code === 'ZERO_COST'), 'مفيش ZERO_COST: ' + JSON.stringify(v.errors));
 });
@@ -265,10 +270,11 @@ test('استيراد: خلية فيها 150 وعمود «غير معروفة» =
 });
 
 const zeroRow = await importCsv(['سكر,كيس,10,0,,غير محدد,غير محدد,']);
-test('استيراد: صفر في الخلية → صف مرفوض برسالته، مش صفر مخزَّن', () => {
-  assert.equal(zeroRow.items.length, 0, 'الصفر اتقبل');
-  assert.equal(zeroRow.invalidRows.length, 1);
-  assert.match(zeroRow.invalidRows[0].reason, /صفر/, zeroRow.invalidRows[0].reason);
+test('استيراد: صفر مكتوب في الخلية → هدية صريحة معروفة (متوسط ١٤)، مش مجهول', () => {
+  assert.equal(zeroRow.invalidRows.length, 0, JSON.stringify(zeroRow.invalidRows));
+  assert.equal(zeroRow.items.length, 1, 'الصف الصريح اترفض');
+  assert.equal(zeroRow.items[0].unitCost, 0);
+  assert.notEqual(zeroRow.items[0].costUnknown, true, 'الهدية الصريحة اتوسمت مجهولة');
 });
 
 const garbledRow = await importCsv(['سكر,كيس,10,150-200,,غير محدد,غير محدد,']);

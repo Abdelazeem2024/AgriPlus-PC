@@ -76,7 +76,9 @@ test('سلّم واحد: الاستيراد والتحقق بيدّوا نفس �
     return { ok: rep.invalidRows.length === 0, reason: rep.invalidRows[0]?.reason || '' };
   };
   const validateVerdict = (cell) => {
-    const item = cell === '' ? line({ unitCost: null }) : line({ unitCost: cell });
+    // الخلية المكتوب فيها 0 صريحة = هدية معروفة (متوسط ١٤)؛ مقابلها في التحقق وسم «معروفة» صريح،
+    // أما الصفر العاري بلا وسم فمرفوض/مجهول (مقاس فوق) — الشكلان مش نفس الشكل.
+    const item = cell === '' ? line({ unitCost: null }) : (cell === 0 ? line({ unitCost: 0, costUnknown: false }) : line({ unitCost: cell }));
     const v = validate([item]);
     return { ok: v.errors.length === 0, reason: v.errors[0]?.message || '' };
   };

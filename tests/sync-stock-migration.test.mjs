@@ -88,7 +88,7 @@ await test('إعادة الفتح ما بتضاعفش صف الأساس', () => 
 
 await test('الإصدار بقى 4 والصفوف القديمة زي ما هي', () => {
   const database = db.initDatabase();
-  assert.equal(database.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, '4');
+  assert.equal(database.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value, db.CURRENT_SCHEMA_VERSION);
   const p4 = database.prepare("SELECT current_stock FROM products WHERE id='p4'").get();
   assert.equal(p4.current_stock, 1000000.75);
 });

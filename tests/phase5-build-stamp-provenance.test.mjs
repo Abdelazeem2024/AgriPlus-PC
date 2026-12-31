@@ -43,28 +43,39 @@ const inGitRepo = (() => { try { return git(['rev-parse', '--is-inside-work-tree
  * فكان بيقول «الزيب مش reproducible من محتواه» وهو بيقيس حساباً تاني غير اللي بُني بيه.
  */
 function computeSrcHash() {
-  const EXCLUDE = new Set(['electron/build-id.json', 'electron/integrity-manifest.json']);
+  // إعادة تنفيذ مستقلة لتعريف عالٍ ١٤: الشجرة المسلمة كلها على أي عمق
+  // (dist متداخلة ومخفي وروابط ومجلدات فارغة) عدا ما لا يُشحن أصلًا
+  // وdist الجذر المشتق وملفات الختم/البيان/سجل التسليمات.
+  const EXCLUDE = new Set(['electron/build-id.json', 'electron/integrity-manifest.json', 'release-versions.json']);
+  const DIRS = new Set(['node_modules', '.git', 'release', 'license-generator', 'evidence']);
+  const excluded = (rel) => {
+    const parts = rel.split('/');
+    if (parts.some((x) => DIRS.has(x))) return true;
+    for (let i = 0; i + 1 < parts.length; i++) if (parts[i] === 'tests' && parts[i + 1] === 'reviewer') return true;
+    if (rel === 'electron/.security-src' || rel.startsWith('electron/.security-src/')) return true;
+    return /(\.orig|\.rej|\.zip|\.pem|\.key)$|^\.env($|\.)|^\.(paper|jsdom-app|tmp|ssr-shell|print-truth)-|^__|^zz_probe/i.test(parts[parts.length - 1]);
+  };
   const walk = (dir, out) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name.startsWith('.')) continue;
       const full = path.join(dir, entry.name);
-      // نفس قاعدة `scripts/build-stamp.cjs`: `tests/reviewer` مش بيتشحن، فما يدخلش البصمة
-      if (entry.isDirectory() && path.relative(ROOT, full).split(path.sep).join('/') === 'tests/reviewer') continue;
-      if (entry.isDirectory()) walk(full, out);
-      else if (entry.isFile()) out.push(full);
+      const rel = path.relative(ROOT, full).split(path.sep).join('/');
+      if (excluded(rel) || rel === 'dist') continue;
+      if (entry.isSymbolicLink()) out.push({ rel, full, kind: 'symlink' });
+      else if (entry.isDirectory()) { out.push({ rel, full, kind: 'dir' }); walk(full, out); }
+      else if (entry.isFile()) out.push({ rel, full, kind: 'file' });
+      else out.push({ rel, full, kind: 'special' });
     }
     return out;
   };
-  const files = [...walk(path.join(ROOT, 'src'), []), ...walk(path.join(ROOT, 'electron'), []), ...walk(path.join(ROOT, 'tests'), [])]
-    .filter((f) => !EXCLUDE.has(path.relative(ROOT, f).split(path.sep).join('/')))
-    .sort();
+  const entries = walk(ROOT, []).filter((e) => !EXCLUDE.has(e.rel))
+    .sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   const h = crypto.createHash('sha256');
-  for (const f of files) {
-    h.update(path.relative(ROOT, f).split(path.sep).join('/'));
-    h.update('\0');
-    // 1.7.53: نفس تطبيع CRLF في build-stamp.cjs — الهوية ما تتغيّرش بنهايات السطور
-    const bytes = fs.readFileSync(f);
-    h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8'));
+  for (const e of entries) {
+    h.update(e.rel); h.update('\0'); h.update(e.kind); h.update('\0');
+    if (e.kind === 'file') {
+      const bytes = fs.readFileSync(e.full);
+      h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8'));
+    } else if (e.kind === 'symlink') h.update(fs.readlinkSync(e.full));
     h.update('\0');
   }
   return h.digest('hex');

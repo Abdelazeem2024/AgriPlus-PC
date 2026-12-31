@@ -27,7 +27,7 @@ function keypairFromSeed(seedHex) {
   return { priv, pubHex };
 }
 
-export function canonicalAnnouncements(list) {
+export function canonicalAnnouncements(list, meta) {
   const norm = (list || []).map(a => {
     const item = {
       body: String(a.body || ''),
@@ -36,12 +36,20 @@ export function canonicalAnnouncements(list) {
       title: String(a.title || '')
     };
     if (a.imageUrl) item.imageUrl = String(a.imageUrl);
+    if (a.expiresAt) item.expiresAt = String(a.expiresAt);
     return item;
   });
+  if (meta && (meta.seq !== undefined || meta.expiresAt)) {
+    return JSON.stringify({
+      announcements: norm,
+      ...(meta.expiresAt ? { expiresAt: String(meta.expiresAt) } : {}),
+      ...(meta.seq !== undefined ? { seq: Number(meta.seq) } : {})
+    });
+  }
   return JSON.stringify(norm);
 }
 
-export function signAnnouncements(list, seedHex) {
+export function signAnnouncements(list, seedHex, meta) {
   const seenIds = new Set();
   const announcements = (list || []).map(i => {
     const item = {
@@ -54,6 +62,7 @@ export function signAnnouncements(list, seedHex) {
     if (item.date.length > 40) throw new Error('تاريخ الإعلان أطول من 40 حرف');
     if (seenIds.has(item.id)) throw new Error('id إعلان مكرر: ' + item.id);
     seenIds.add(item.id);
+    if (i.expiresAt) item.expiresAt = String(i.expiresAt);
     if (i.imageUrl) {
       const imageUrl = String(i.imageUrl);
       if (!/^https:\/\/abdelazeem2024\.github\.io\/[^\s|]+$/i.test(imageUrl) || imageUrl.length > 500) {
@@ -64,8 +73,14 @@ export function signAnnouncements(list, seedHex) {
     return item;
   });
   const { priv, pubHex } = keypairFromSeed(seedHex);
-  const signature = crypto.sign(null, Buffer.from(canonicalAnnouncements(announcements), 'utf8'), priv).toString('hex');
-  return { file: { announcements, signature }, pubHex };
+  const cleanMeta = meta && (meta.seq !== undefined || meta.expiresAt)
+    ? { ...(meta.expiresAt ? { expiresAt: String(meta.expiresAt) } : {}), ...(meta.seq !== undefined ? { seq: Number(meta.seq) } : {}) }
+    : undefined;
+  if (cleanMeta && cleanMeta.seq !== undefined && (!Number.isSafeInteger(cleanMeta.seq) || cleanMeta.seq <= 0)) {
+    throw new Error('seq الإعلانات لازم عدد صحيح موجب يزيد كل نشر');
+  }
+  const signature = crypto.sign(null, Buffer.from(canonicalAnnouncements(announcements, cleanMeta), 'utf8'), priv).toString('hex');
+  return { file: { announcements, ...(cleanMeta || {}), signature }, pubHex };
 }
 
 const isMain = process.argv[1] && import.meta.url === new URL('file://' + process.argv[1]).href;
@@ -85,7 +100,12 @@ if (isMain) {
     process.exit(2);
   }
   const input = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
-  const { file, pubHex } = signAnnouncements(input.announcements || input.items || [], fs.readFileSync(keyPath, 'utf8'));
+  if (!Number.isSafeInteger(input.seq) || input.seq <= 0) {
+    console.error('ملف الإدخال لازم يحمل seq عددًا صحيحًا موجبًا يزيد كل نشر (منع إعادة ملف قديم)');
+    process.exit(2);
+  }
+  const { file, pubHex } = signAnnouncements(input.announcements || input.items || [], fs.readFileSync(keyPath, 'utf8'),
+    { seq: input.seq, ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}) });
   fs.writeFileSync(outPath, JSON.stringify(file, null, 2) + '\n');
   console.log('اتكتب: ' + outPath);
   console.log('المفتاح العام المقابل: ' + pubHex);

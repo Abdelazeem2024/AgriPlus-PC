@@ -67,8 +67,8 @@ test('ب1) مجلد البيانات مش قابل للكتابة: العدّا�
 test('ب2) النسخة التانية (بعد حارس النسخة الواحدة) ما تعدّش: main.cjs بيمرّر boot:gotSingleInstanceLock', () => {
   const src = fs.readFileSync('electron/main.cjs', 'utf8');
   // بند 2 (حكم 19:48): نداء واحد عند الإقلاع، بيمرّر العلم، وبيكتب النتيجة في كاش العملية.
-  assert.match(src, /checkIntegrityCached\(\{ boot: gotSingleInstanceLock \}\)/);
-  assert.ok(src.indexOf('const gotSingleInstanceLock') < src.indexOf('checkIntegrityCached({ boot: gotSingleInstanceLock })'));
+  assert.match(src, /checkIntegrityCached\(\{ boot: gotSingleInstanceLock && gotInstanceLease \}\)/); // 1.7.68: الإقلاع للنسخة صاحبة قفل المثيل + قفل مجلد القاعدة معاً
+  assert.ok(src.indexOf('const gotSingleInstanceLock') < src.indexOf('checkIntegrityCached({ boot: gotSingleInstanceLock && gotInstanceLease })'));
   const s = shop('b2'); integrity.generateManifest(o(s));
   const bad = path.join(s.dir, 'locked.json'); fs.writeFileSync(bad, '{ تالف', 'utf8');
   for (let k = 0; k < 4; k++) integrity.checkIntegrity(o(s, { manifestPath: bad, boot: false }));

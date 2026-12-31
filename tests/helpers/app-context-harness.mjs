@@ -25,7 +25,7 @@ export function makeLocalStorage() {
   };
 }
 
-function installGlobals({ localStorageImpl, onAlert, onConfirm }) {
+function installGlobals({ localStorageImpl, onAlert, onConfirm, matchMedia }) {
   const listeners = { window: [], document: [] };
   const win = {
     electronAPI: null,
@@ -35,7 +35,8 @@ function installGlobals({ localStorageImpl, onAlert, onConfirm }) {
     alert: (m) => onAlert && onAlert(String(m)),
     confirm: (m) => { if (onConfirm) onConfirm(String(m)); return true; },
     setInterval: setInterval,
-    clearInterval: clearInterval
+    clearInterval: clearInterval,
+    ...(matchMedia ? { matchMedia } : {})
   };
   const doc = {
     documentElement: { classList: { toggle: () => {}, add: () => {}, remove: () => {} }, style: {} },
@@ -92,7 +93,7 @@ export async function mountAppProvider(opts = {}) {
   const alerts = [];
   const confirms = [];
   const storage = opts.storage || makeLocalStorage();
-  const env = installGlobals({ localStorageImpl: storage, onAlert: (m) => alerts.push(m), onConfirm: (m) => confirms.push(m) });
+  const env = installGlobals({ localStorageImpl: storage, onAlert: (m) => alerts.push(m), onConfirm: (m) => confirms.push(m), matchMedia: opts.matchMedia });
   const stub = require(STUB_PATH);
   stub.__resetHooks();
 
@@ -148,6 +149,7 @@ export async function mountAppProvider(opts = {}) {
     // tip25-ج: الحوار يُسجَّل كما يُعرض — جملة لم يلتقطها أحد جملة لا يمكن مراجعتها
     showConfirmSync: (m) => { confirms.push(typeof m === 'object' && m ? JSON.stringify(m) : String(m)); return true; }
   };
+  if (opts.electronAPI) Object.assign(api, opts.electronAPI);
   env.win.electronAPI = api;
 
   function pump() {

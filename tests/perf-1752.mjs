@@ -1,5 +1,6 @@
 // قياس أداء 1.7.52: فتح رؤوس، حفظ تفاضلي، بحث، استعلام — 50k/100k فاتورة.
 import fs from 'node:fs';
+import assert from 'node:assert/strict';
 import path from 'node:path';
 import { loadDbModule } from './helpers/db-harness.mjs';
 
@@ -48,6 +49,15 @@ for (const target of [50000, 100000]) {
     __delta: { tables: { invoices: { upsert: [{ ...one, notes: 'تعديل ثان ' + target }], deleteIds: [], total: target } }, settings: open.r.settings, license: open.r.license, trialStart: open.r.trialStart },
     __writerId: 'perf'
   }, {}));
+  // منخفض ٤٤: قياس بتأكيدات — صحة الأعداد والحفظ وحدود زمن واسعة
+  // (تكشف انهيار أداء لا تذبذب جهاز): فتح 100k رؤوس < 60ث، حفظ تفاضلي < 30ث.
+  assert.equal(headers, target, `رؤوس ${target} كاملة`);
+  assert.equal(itemsFetch.r && Object.keys(itemsFetch.r).length, 2000, 'بنود 2000 فاتورة');
+  assert.ok(delta.r && delta.r.success === true, 'حفظ تفاضلي أول نجح: ' + JSON.stringify(delta.r).slice(0, 200));
+  assert.ok(delta2.r && delta2.r.success === true, 'حفظ تفاضلي ثانٍ نجح');
+  assert.ok(open.ms < 60000, `فتح رؤوس ${target} في ${open.ms}ms فوق حد 60ث`);
+  assert.ok(delta.ms < 30000 && delta2.ms < 30000, `حفظ تفاضلي ${delta.ms}/${delta2.ms}ms فوق حد 30ث`);
+  assert.ok(search.ms < 10000, `بحث ${target} في ${search.ms}ms فوق حد 10ث`);
   console.log(JSON.stringify({
     target, headers, openHeadersMs: open.ms, items2000Ms: itemsFetch.ms,
     searchMs: search.ms, searchRows: search.r.length, queryMs: query.ms,
@@ -58,4 +68,5 @@ for (const target of [50000, 100000]) {
 }
 console.log('userData', userData);
 
+console.log('perf-1752: assertions passed (50k/100k)');
 if (globalThis.__agriCheck) globalThis.__agriCheck(true, false);

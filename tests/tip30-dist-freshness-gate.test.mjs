@@ -19,25 +19,12 @@ function test(name, fn) {
   catch (e) { console.log('  ✗', name); console.log('     ', e && e.message ? e.message : e); failed++; }
 }
 
-// قرار المالك (١١/١٢): الختم بيغطي src + electron (ومستثني ملفات الختم نفسها).
-// الحساب هنا لازم يطابق `scripts/build-stamp.cjs` بالحرف، وإلا البوابة بتحمر على باندل سليم.
-function srcHashOf(dir, electronDir = null) {
-  const h = crypto.createHash('sha256');
-  const files = [];
-  const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const f = path.join(d, e.name); if (e.isDirectory()) walk(f); else if (e.isFile()) files.push(f); } };
-  walk(dir);
-  if (electronDir) walk(electronDir);
-  const skip = new Set(['electron/build-id.json', 'electron/integrity-manifest.json']);
-  const kept = files
-    .map((f) => ({ f, rel: path.relative(path.dirname(dir), f).split(path.sep).join('/') }))
-    .filter(({ rel }) => !skip.has(rel));
-  for (const { f } of kept.sort((a, b) => (a.rel < b.rel ? -1 : 1))) {
-    h.update(path.relative(path.dirname(dir), f).split(path.sep).join('/'));
-    // 1.7.53: نفس تطبيع CRLF في build-stamp.cjs
-    const bytes = fs.readFileSync(f);
-    h.update('\0'); h.update(bytes.includes(0) ? bytes : Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8')); h.update('\0');
-  }
-  return h.digest('hex');
+// الختم بيغطي الشجرة المسلمة كلها (عالٍ ١٤) — الحساب من مصدره الواحد
+// scripts/build-stamp.cjs نفسه، لا نسخة مكررة في الحارس تنحرف عنه.
+import { createRequire } from 'node:module';
+const { srcHash: stampSrcHash } = createRequire(import.meta.url)('../scripts/build-stamp.cjs');
+function srcHashOf(dir) {
+  return stampSrcHash(path.dirname(dir));
 }
 
 function fixture({ bundle, srcNewerThanDist = false, buildId = 'BUILD-ID-XYZ', srcHash = null, breakSrcHash = false }) {
@@ -47,7 +34,7 @@ function fixture({ bundle, srcNewerThanDist = false, buildId = 'BUILD-ID-XYZ', s
   const dist = path.join(dir, 'dist'); fs.mkdirSync(path.join(dist, 'assets'), { recursive: true });
   fs.writeFileSync(path.join(electron, 'main.cjs'), '// main');
   fs.writeFileSync(path.join(src, 'app.tsx'), '// app');
-  const hash = srcHash || srcHashOf(src, electron);
+  const hash = srcHash || srcHashOf(src);
   fs.writeFileSync(path.join(electron, 'build-id.json'), JSON.stringify({ buildId, srcHash: breakSrcHash ? 'deadbeefdeadbeef' : hash }));
   fs.writeFileSync(path.join(dist, 'index.html'), '<html></html>');
   fs.writeFileSync(path.join(dist, 'assets', 'index-abc.js'), bundle);

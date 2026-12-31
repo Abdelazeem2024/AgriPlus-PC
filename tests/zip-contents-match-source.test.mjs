@@ -10,6 +10,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const CANONICAL = require(path.join(process.cwd(), 'scripts/gitattributes-gate.cjs')).CANONICAL_GITATTRIBUTES;
 
 const ROOT = process.cwd();
 const SCRIPT = path.join(ROOT, 'scripts', 'verify-zip-contents.mjs');
@@ -37,20 +40,27 @@ test('زيب ناقص ملف ⇒ فشل باسم الملف', () => {
   // مصدر صغير: مجلد فيه ملفين، والزيب فيه واحد
   const src = path.join(dir, 'src');
   fs.mkdirSync(path.join(src, 'electron'), { recursive: true });
+  fs.writeFileSync(path.join(src, '.gitattributes'), CANONICAL);
   fs.writeFileSync(path.join(src, 'electron', 'license.cjs'), 'x');
   fs.writeFileSync(path.join(src, 'electron', 'db.cjs'), 'y');
-  fs.writeFileSync(path.join(dir, 'only.cjs'), 'z');
-  execFileSync('zip', ['-qj', zip, path.join(dir, 'only.cjs')], { cwd: dir });
+  execFileSync('zip', ['-q', zip, '.gitattributes', 'electron/license.cjs'], { cwd: src });
   const r = run([zip, '--source', src]);
   assert.equal(r.code, 1, 'الزيب الناقص عدّى: ' + r.out);
-  assert.ok(r.out.includes('electron/license.cjs'), 'الفشل مش بيسمّي الملف الناقص: ' + r.out);
+  assert.ok(r.out.includes('electron/db.cjs'), 'الفشل مش بيسمّي الملف الناقص: ' + r.out);
 });
 
 test('زيب مطابق ⇒ نجاح', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zipverify2-'));
   const src = path.join(dir, 'src');
   fs.mkdirSync(path.join(src, 'electron'), { recursive: true });
+  fs.mkdirSync(path.join(src, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(src, '.gitattributes'), CANONICAL);
   fs.writeFileSync(path.join(src, 'electron', 'license.cjs'), 'x');
+  fs.copyFileSync(path.join(ROOT, 'scripts/build-stamp.cjs'), path.join(src, 'scripts/build-stamp.cjs'));
+  const stamp = require(path.join(src, 'scripts/build-stamp.cjs'));
+  const hash = stamp.srcHash(src);
+  fs.writeFileSync(path.join(src, 'electron/build-id.json'),
+    JSON.stringify({ buildId: '1.7.67-' + hash.slice(0, 12), srcHash: hash, commit: '' }) + '\n');
   const zip = path.join(dir, 'ok.zip');
   execFileSync('zip', ['-qr', zip, '.'], { cwd: src });
   const r = run([zip, '--source', src]);

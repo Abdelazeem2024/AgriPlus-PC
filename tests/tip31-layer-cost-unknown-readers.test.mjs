@@ -64,9 +64,9 @@ test('isKnownUnitCost: الصفر والوسم مش تكلفة معروفة', ()
 test('المصدر: كل قارئ لـ`layer.unitCost` بيفحص الوسم أو بيعامل الصفر كمجهول', () => {
   const src = fs.readFileSync(path.join(ROOT, 'src/lib/accounting.ts'), 'utf8');
   // نقط الاستهلاك اللي بتاخد `l.unitCost` مباشرة — كل واحدة لازم يكون جنبها فحص الوسم
-  assert.match(src, /costUnknown === true \|\| !\(Number\(layer\.unitCost\) > 0\)/, 'استهلاك FIFO بلا فحص وسم');
-  assert.match(src, /const unknown = \(l as any\)\.costUnknown === true \|\| !\(cost > 0\)/, 'أحداث التقييم بلا فحص وسم');
-  assert.match(src, /isKnownUnitCost\(l\?\.unitCost, l\?\.costUnknown\)/, 'قراءة الطبقة في القيمة بلا فحص وسم');
+  assert.match(src, /const layerUnknown = !costValueIsKnown\(layer, layer\.unitCost\)/, 'استهلاك FIFO بلا فحص وسم'); // الوسم + الصفر الصريح المعروف (هدية) عبر costValueIsKnown
+  assert.match(src, /if \(!isKnownUnitCost\(l\?\.unitCost, l\?\.costUnknown, l\)\)/, 'أحداث التقييم بلا فحص وسم');
+  assert.match(src, /isKnownUnitCost\(l && l\.unitCost, l && l\.costUnknown, l\)/, 'قراءة الطبقة في القيمة بلا فحص وسم');
 });
 
 for (const [name, fn] of tests) {

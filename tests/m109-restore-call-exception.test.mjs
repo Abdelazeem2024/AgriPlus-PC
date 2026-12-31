@@ -64,6 +64,17 @@ export const alerts = [];
 export const appAlert = (m) => { alerts.push(String(m)); };
 export const appConfirm = () => true;
 `);
+// بوابة المزامنة قبل الاستعادة (flushGate) بتنده flushToSqlite الحقيقية — في الحارس
+// المزامنة ناجحة وطابورها فارغ، عشان المقاس يفضل استثناء نداء الاستعادة نفسه.
+fs.writeFileSync(path.join(dir, 'storage-stub.js'), `
+export const flushToSqlite = async () => ({ success: true, drained: true });
+export const exportToJSONAsync = async () => ({ success: true });
+export const exportJsonFileAsync = async () => ({ success: true });
+export const importFromJSONAsync = async () => ({ success: true });
+export const absentTablesInImportJson = () => [];
+export const importPreview = async () => ({ success: true });
+export const WEB_JSON_MAX_BYTES = 64 * 1024 * 1024;
+`);
 fs.writeFileSync(path.join(dir, 'entry.js'), `
 export { default as BackupRestoreSection } from ${JSON.stringify(path.join(ROOT, 'src/components/BackupRestoreSection.tsx'))};
 export { alerts } from './dialogs-stub.js';
@@ -83,6 +94,7 @@ await esbuild.build({
       b.onResolve({ filter: /^lucide-react$/ }, () => ({ path: path.join(dir, 'lucide-stub.js') }));
       b.onResolve({ filter: /store\/AppContext$/ }, () => ({ path: path.join(dir, 'appctx-stub.js') }));
       b.onResolve({ filter: /lib\/dialogs$/ }, () => ({ path: path.join(dir, 'dialogs-stub.js') }));
+      b.onResolve({ filter: /db\/storage$/ }, () => ({ path: path.join(dir, 'storage-stub.js') }));
     }
   }]
 });

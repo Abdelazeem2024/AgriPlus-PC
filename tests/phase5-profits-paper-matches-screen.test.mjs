@@ -43,6 +43,7 @@ export function exportPdf(title, headers, rows, fileName, companyName, companyPh
 }
 export async function printRtlReport(opts) { calls.push({ title: opts && opts.title, notes: (opts && opts.notes) || [] }); }
 export async function exportReportPdf(opts) { calls.push({ title: opts && opts.title, notes: (opts && opts.notes) || [] }); }
+export async function shareReportPdfWhatsapp(opts) { calls.push({ title: opts && opts.title, notes: (opts && opts.notes) || [] }); return { success: true }; }
 // الاسم اللي \`Reports.exportPdf\` بينادي عليه فعلاً هو \`exportArabicTablePdf\` — والستَب كان
 // بيرجّع نجاح من غير ما يسجّل، فالحارس كان بيقول «مفيش نداء» وهو مش شايف النداء (١١ ديسمبر).
 export async function exportArabicTablePdf(opts) {

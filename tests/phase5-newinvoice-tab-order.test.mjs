@@ -63,8 +63,8 @@ await test('من السعر لزرار «إضافة صنف» = ضغطة Tab وا
 // نفسها في `Sidebar.tsx`، فالرابط الناقص لسه بيفشل والقايمة الجديدة ما بتكسرش الحارس.
 const sidebarLinkCount = (() => {
   const src = fs.readFileSync(path.join(ROOT, 'src', 'components', 'Sidebar.tsx'), 'utf8');
-  const block = src.slice(src.indexOf('const links = ['), src.indexOf('];', src.indexOf('const links = [')));
-  return (block.match(/to:\s*'/g) || []).length;
+  // الشريط فيه قايمة رئيسية + روابط سفلية (مكافآت/ترخيص/إعدادات) — العدد كل روابط الملف.
+  return (src.match(/\{ to: '/g) || []).length;
 })();
 
 await test('روابط الشريط الجانبي بعد حقول الشاشة، مش قبلها', () => {

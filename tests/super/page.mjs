@@ -41,7 +41,7 @@ export function jsx(type, props) { return { type, props: props || {} }; }
 export const jsxs = jsx; export const jsxDEV = jsx;`);
   const entry = path.join(dir, 'entry.js');
   fs.writeFileSync(entry, `export { default as Page } from ${JSON.stringify(path.join(TREE, 'src', 'pages', pageName + '.tsx'))};`);
-  fs.writeFileSync(path.join(dir, 'noop.js'), 'export const printRtlReport = () => {}; export const exportReportPdf = async () => {}; export default {};');
+  fs.writeFileSync(path.join(dir, 'noop.js'), 'export const printRtlReport = () => {}; export const exportReportPdf = async () => {}; export const shareReportPdfWhatsapp = async () => ({ success: true }); export default {};');
   const out = path.join(dir, 'page.cjs');
   await esbuild.build({
     entryPoints: [entry], bundle: true, format: 'cjs', platform: 'node', outfile: out, jsx: 'automatic', logLevel: 'silent',
